@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 
 import { createConfigureExec } from "../../postfix-relay/lib/postfix-relay-configure.mjs";
 import { resolveSiteAccessSettings } from "./deployments.mjs";
-import { groupUsesModsecurity, modsecurityProfilePath } from "./nginx-waf-policies.mjs";
+import { AUTH_BEARER_HASH_SCRIPT, groupUsesModsecurity, modsecurityProfilePath } from "./nginx-waf-policies.mjs";
 import {
   DEFAULT_SELF_SIGNED_CERT,
   DEFAULT_SELF_SIGNED_KEY,
@@ -22,6 +22,7 @@ import {
   hostNames,
   siteId,
   sitesNeedWebsocketMap,
+  retryAfterMapForSite,
 } from "./nginx-waf-render.mjs";
 import { certExistsOnHost } from "./letsencrypt.mjs";
 
@@ -171,6 +172,26 @@ export function configureModsecurityCrs(opts) {
  * @param {ReturnType<typeof import("./deployments.mjs").nginxWafGroupSettings>} opts.global
  * @param {Record<string, unknown>[]} opts.allSites
  */
+
+/**
+ * Install ngx_http_perl_module and upload the Authorization SHA-256 helper (never logs the token).
+ * @param {object} opts
+ * @param {ReturnType<typeof createConfigureExec>} opts.exec
+ * @param {import("../../../lib/host-provisioner.mjs").ProvisionLog} opts.log
+ */
+export function ensureAuthBearerHashSupport(opts) {
+  const { exec, log } = opts;
+  runChecked(
+    exec,
+    "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y libnginx-mod-http-perl",
+    log,
+  );
+  const scriptPath = join(packageLibDir, "..", "assets", "auth_bearer_hash.pl");
+  const script = readFileSync(scriptPath, "utf8");
+  runChecked(exec, "mkdir -p /etc/nginx/hdc", log);
+  uploadFile(exec, AUTH_BEARER_HASH_SCRIPT, script, log);
+}
+
 export function uploadHdcNginxGlobalInclude(opts) {
   const { exec, log, global, allSites } = opts;
   runChecked(exec, "mkdir -p /etc/nginx/hdc", log);
@@ -178,10 +199,16 @@ export function uploadHdcNginxGlobalInclude(opts) {
     blockCommonExploits: false,
     rateLimitZones: [],
   };
+  if (plan.authBearerHash) {
+    ensureAuthBearerHashSupport({ exec, log });
+  }
   const maps = renderHdcNginxMaps({
     websocketMapEnabled: sitesNeedWebsocketMap(allSites),
     blockCommonExploits: plan.blockCommonExploits,
     rateLimitZones: plan.rateLimitZones || [],
+    connLimitZones: plan.connLimitZones || [],
+    authBearerHash: plan.authBearerHash === true,
+    retryAfterMaps: (allSites || []).map(retryAfterMapForSite).filter(Boolean),
   });
   uploadFile(exec, WAF_MAPS_FILE, maps, log);
   const include = renderHdcNginxInclude({
@@ -211,6 +238,7 @@ export function installNginxWafBase(opts) {
     "openssh-client",
   ];
   if (dns01) pkgs.push("python3-certbot-dns-rfc2136");
+  if (global.groupPolicyPlan?.authBearerHash) pkgs.push("libnginx-mod-http-perl");
   runChecked(
     exec,
     `export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y ${pkgs.join(" ")}`,

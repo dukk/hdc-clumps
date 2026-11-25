@@ -218,13 +218,69 @@ export function renderRateLimitZones(zones) {
 }
 
 /**
+ * @param {Record<string, unknown>[]} zones
+ */
+export function renderConnLimitZones(zones) {
+  if (!zones.length) return "";
+  const lines = [];
+  for (const z of zones) {
+    const zoneName = String(z.zoneName);
+    const key = typeof z.key === "string" ? z.key : "$binary_remote_addr";
+    const zoneSize = typeof z.zoneSize === "string" ? z.zoneSize : "10m";
+    lines.push(`limit_conn_zone ${key} zone=${zoneName}:${zoneSize};`);
+  }
+  return `${lines.join("\n")}\n\n`;
+}
+
+/**
+ * perl_set that hashes Authorization with SHA-256 so limit_req never keys on the raw token.
+ * The raw header is not interpolated into logs from this variable.
+ */
+export function renderAuthBearerHashDirectives() {
+  return `perl_require /etc/nginx/hdc/auth_bearer_hash.pl;
+perl_set $hdc_auth_bearer_hash 'sub { hdc_auth_bearer_hash::key(shift) }';
+
+`;
+}
+
+/**
+ * @param {{ variable: string, defaultSeconds: number, rules: { pattern: string, seconds: number }[] }} map
+ */
+
+/**
+ * nginx map regex keys must be a single token: "~*^/login" is valid, "~* ^/login" is not
+ * ("invalid number of the map parameters"). Location blocks need the space; maps do not.
+ * @param {string} pattern
+ */
+export function normalizeRetryAfterPattern(pattern) {
+  return String(pattern).trim().replace(/^(~\*?)\s+/, "$1");
+}
+
+export function renderRetryAfterMap(map) {
+  const variable = map.variable.startsWith("$") ? map.variable : `$${map.variable}`;
+  const lines = [`map $uri ${variable} {`, `    default ${map.defaultSeconds};`];
+  for (const rule of map.rules || []) {
+    lines.push(`    ${escapeRegexDollars(normalizeRetryAfterPattern(rule.pattern))} ${rule.seconds};`);
+  }
+  lines.push("}", "");
+  return `${lines.join("\n")}\n`;
+}
+
+/**
  * @param {object} opts
  * @param {boolean} opts.websocketMapEnabled
  * @param {boolean} opts.blockCommonExploits
  * @param {Record<string, unknown>[]} opts.rateLimitZones
  */
 export function renderHdcNginxMaps(opts) {
-  const { websocketMapEnabled, blockCommonExploits, rateLimitZones } = opts;
+  const {
+    websocketMapEnabled,
+    blockCommonExploits,
+    rateLimitZones,
+    connLimitZones = [],
+    authBearerHash = false,
+    retryAfterMaps = [],
+  } = opts;
   const parts = ["# Managed by hdc nginx-waf — http maps and zones\n"];
   if (websocketMapEnabled) {
     parts.push(renderWebsocketUpgradeMap());
@@ -232,7 +288,14 @@ export function renderHdcNginxMaps(opts) {
   if (blockCommonExploits) {
     parts.push(renderExploitPathMap());
   }
+  if (authBearerHash) {
+    parts.push(renderAuthBearerHashDirectives());
+  }
+  for (const map of retryAfterMaps) {
+    parts.push(renderRetryAfterMap(map));
+  }
   parts.push(renderRateLimitZones(rateLimitZones));
+  parts.push(renderConnLimitZones(connLimitZones));
   return parts.join("");
 }
 
@@ -317,11 +380,20 @@ export function renderPolicyLocationDirectives(locPlan, geoVariable) {
   if (tc) {
     parts.push(`if (${geoVariable} = 0) { return ${tc.denyStatus}; }`);
   }
-  const rl = locPlan.rate_limit;
-  if (rl) {
+  const rateLimits = Array.isArray(locPlan.rate_limits)
+    ? locPlan.rate_limits
+    : locPlan.rate_limit
+      ? [locPlan.rate_limit]
+      : [];
+  for (const rl of rateLimits) {
     const burst = typeof rl.burst === "number" ? rl.burst : 20;
     const nodelay = rl.nodelay !== false ? " nodelay" : "";
     parts.push(`limit_req zone=${rl.zoneName} burst=${burst}${nodelay};`);
+  }
+  const cl = locPlan.conn_limit;
+  if (cl) {
+    const limit = typeof cl.limit === "number" ? cl.limit : 20;
+    parts.push(`limit_conn ${cl.zoneName} ${limit};`);
   }
   if (!parts.length) return "";
   return `\n        ${parts.join("\n        ")}`;
@@ -749,6 +821,108 @@ export function renderSiteUploadDirectives(site) {
  * @param {string} [opts.acmeChallengeProxy] peer only: proxy :80 ACME challenges to the cert-primary
  * @param {Record<string, Record<string, unknown>>} opts.policyCatalog
  */
+
+/**
+ * Whether a site (including its locations) uses rate or connection limits.
+ * @param {Record<string, unknown>} site
+ * @param {Record<string, Record<string, unknown>>} catalog
+ */
+export function siteUsesRequestLimits(site, catalog) {
+  const id = typeof site.id === "string" ? site.id.trim() : "site";
+  const sitePlan = resolveSitePolicyPlan(site, catalog, id);
+  if ((Array.isArray(sitePlan.rate_limits) && sitePlan.rate_limits.length) || sitePlan.rate_limit || sitePlan.conn_limit) {
+    return true;
+  }
+  const locations = Array.isArray(site.locations) ? site.locations.filter(isObject) : [];
+  for (let i = 0; i < locations.length; i++) {
+    const locPlan = resolveLocationPolicyPlan(site, locations[i], i, catalog, sitePlan);
+    if ((Array.isArray(locPlan.rate_limits) && locPlan.rate_limits.length) || locPlan.rate_limit || locPlan.conn_limit) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Server-level 429 / Retry-After / warn logging for a site that uses limit_req or limit_conn.
+ * @param {Record<string, unknown>} site
+ * @param {Record<string, Record<string, unknown>>} catalog
+ */
+export function renderRateLimitServerDirectives(site, catalog) {
+  if (!siteUsesRequestLimits(site, catalog)) return "";
+  const id = siteId(site);
+  const status = typeof site.rate_limit_status === "number" ? site.rate_limit_status : 429;
+  const connStatus = typeof site.conn_limit_status === "number" ? site.conn_limit_status : status;
+  const logLevel =
+    typeof site.rate_limit_log_level === "string" && site.rate_limit_log_level.trim()
+      ? site.rate_limit_log_level.trim()
+      : "warn";
+  const connLogLevel =
+    typeof site.conn_limit_log_level === "string" && site.conn_limit_log_level.trim()
+      ? site.conn_limit_log_level.trim()
+      : logLevel;
+  const locName = `@hdc_429_${id.replace(/-/g, "_")}`;
+  const lines = [
+    `error_log /var/log/nginx/error.log ${logLevel};`,
+    `limit_req_status ${status};`,
+    `limit_conn_status ${connStatus};`,
+    `limit_req_log_level ${logLevel};`,
+    `limit_conn_log_level ${connLogLevel};`,
+    `error_page ${status} = ${locName};`,
+  ];
+  return `\n    ${lines.join("\n    ")}\n`;
+}
+
+/**
+ * Named location that returns 429 and a Retry-After header (never logs the Authorization token).
+ * @param {Record<string, unknown>} site
+ */
+export function renderTooManyRequestsLocation(site) {
+  const id = siteId(site);
+  const retryVar = retryAfterVariableForSite(id);
+  const retryCfg = isObject(site.retry_after) ? site.retry_after : {};
+  const defaultSeconds = typeof retryCfg.default === "number" ? retryCfg.default : 2;
+  const locName = `@hdc_429_${id.replace(/-/g, "_")}`;
+  return `    location ${locName} {
+        internal;
+        default_type application/json;
+        add_header Retry-After ${retryVar} always;
+        add_header Content-Type application/json always;
+        return 429 '{"error":"too_many_requests"}\n';
+    }`;
+}
+
+/**
+ * @param {string} siteIdSlug
+ */
+export function retryAfterVariableForSite(siteIdSlug) {
+  return `$hdc_retry_after_${siteIdSlug.replace(/-/g, "_")}`;
+}
+
+/**
+ * @param {Record<string, unknown>} site
+ */
+export function retryAfterMapForSite(site) {
+  const id = typeof site.id === "string" ? site.id.trim() : "";
+  if (!id) return null;
+  const retryCfg = isObject(site.retry_after) ? site.retry_after : null;
+  if (!retryCfg) return null;
+  const rules = [];
+  if (Array.isArray(retryCfg.paths)) {
+    for (const pth of retryCfg.paths) {
+      if (!isObject(pth)) continue;
+      const pattern = typeof pth.pattern === "string" ? pth.pattern.trim() : "";
+      const seconds = typeof pth.seconds === "number" ? pth.seconds : 0;
+      if (pattern && seconds > 0) rules.push({ pattern, seconds });
+    }
+  }
+  return {
+    variable: retryAfterVariableForSite(id),
+    defaultSeconds: typeof retryCfg.default === "number" ? retryCfg.default : 2,
+    rules,
+  };
+}
+
 export function renderSiteVhost(opts) {
   const {
     site,
@@ -825,6 +999,10 @@ export function renderSiteVhost(opts) {
   };
 
   const serverDirectives = renderPolicyServerDirectives(sitePlan);
+  const rateLimitServer = renderRateLimitServerDirectives(site, catalog);
+  const tooManyLocation = siteUsesRequestLimits(site, catalog)
+    ? `\n${renderTooManyRequestsLocation(site)}`
+    : "";
   const serverDirectivesHttp80 =
     http01Acme && listen.includes(80)
       ? renderPolicyServerDirectives(sitePlan, { skipCloudflareOrigin: true })
@@ -899,8 +1077,8 @@ export function renderSiteVhost(opts) {
     blocks.push(`server {
     listen 80;
     listen [::]:80;
-    server_name ${names.join(" ")};${serverDirectivesHttp80}${httpProxiesOn80 ? uploadDirectives : ""}
-${acme}${cloudflareRealIp}${httpServe}
+    server_name ${names.join(" ")};${serverDirectivesHttp80}${rateLimitServer}${httpProxiesOn80 ? uploadDirectives : ""}
+${acme}${cloudflareRealIp}${httpServe}${httpProxiesOn80 ? tooManyLocation : ""}
 }
 `);
   }
@@ -919,19 +1097,19 @@ ${acme}${cloudflareRealIp}${httpServe}
     blocks.push(`server {
     listen 443 ssl${http2ListenSuffix};
     listen [::]:443 ssl${http2ListenSuffix};
-    server_name ${names.join(" ")};${serverDirectives}${uploadDirectives}
+    server_name ${names.join(" ")};${serverDirectives}${rateLimitServer}${uploadDirectives}
     ssl_certificate /etc/letsencrypt/live/${certName}/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/${certName}/privkey.pem;
     include /etc/letsencrypt/options-ssl-nginx.conf;
     ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
-${acme443}${cloudflareRealIp}${locBlocks.join("\n")}
+${acme443}${cloudflareRealIp}${locBlocks.join("\n")}${tooManyLocation}
 }
 `);
   } else if (!listen.includes(80)) {
     blocks.push(`server {
     listen ${listen[0]};
-    server_name ${names.join(" ")};${serverDirectives}${uploadDirectives}
-${locBlocks.join("\n")}
+    server_name ${names.join(" ")};${serverDirectives}${rateLimitServer}${uploadDirectives}
+${locBlocks.join("\n")}${tooManyLocation}
 }
 `);
   }
@@ -948,9 +1126,65 @@ ${locBlocks.join("\n")}
  * @param {string} geoVariable
  * @param {string} [wafNodeId]
  */
+
+/**
+ * Ensure nginx location modifiers (=, ^~, ~, ~*) are separated from the URI/regex.
+ * "location ~*^/login" is parsed as a prefix path, not a case-insensitive regex.
+ * @param {string} path
+ */
+export function normalizeLocationPath(path) {
+  const raw = String(path).trim();
+  const m = raw.match(/^(=|\^~|~\*?)(?:\s+)(.+)$/) || raw.match(/^(=|\^~|~\*?)(?=\S)(.*)$/);
+  if (m && m[2] !== "") return `${m[1]} ${m[2].trim()}`;
+  return raw;
+}
+
+
+/**
+ * In a ~ / ~* location, a bare "$" is parsed as an nginx variable, which
+ * breaks end-of-string anchors such as (/|$). Escape them for the config file.
+ * @param {string} path
+ */
+export function escapeRegexDollars(pattern) {
+  return String(pattern).replace(/([^\\]|^)\$/g, "$1\\$");
+}
+
+/**
+ * In a ~ / ~* location, a bare "$" is parsed as an nginx variable, which
+ * breaks end-of-string anchors such as (/|$). Escape them for the config file.
+ * @param {string} path
+ */
+export function escapeRegexMetaInLocationPath(path) {
+  const normalized = normalizeLocationPath(path);
+  if (!normalized.startsWith("~")) return normalized;
+  return escapeRegexDollars(normalized);
+}
+
 function renderLocationBlock(loc, proxyPass, upstreamParsed, locPlan, geoVariable, wafNodeId) {
-  const path = typeof loc.path === "string" && loc.path.trim() ? loc.path.trim() : "/";
+  const path = escapeRegexMetaInLocationPath(typeof loc.path === "string" && loc.path.trim() ? loc.path.trim() : "/");
   const policyLines = renderPolicyLocationDirectives(locPlan, geoVariable);
+  if (loc.return !== undefined && loc.return !== null && loc.return !== "") {
+    const code = Number(loc.return);
+    if (!Number.isInteger(code) || code < 200 || code > 599) {
+      throw new Error(`location ${path}: return must be an HTTP status 200-599`);
+    }
+    const type = typeof loc.default_type === "string" && loc.default_type.trim()
+      ? loc.default_type.trim()
+      : "";
+    const typeLine = type ? `\n        default_type ${type};` : "";
+    // return runs in the rewrite phase, before limit_req/limit_conn (preaccess).
+    // try_files =CODE runs later, so rate and connection limits still apply.
+    const hasLimits =
+      (Array.isArray(locPlan.rate_limits) && locPlan.rate_limits.length > 0) ||
+      locPlan.rate_limit ||
+      locPlan.conn_limit;
+    const terminal = hasLimits
+      ? `try_files /__hdc_waf_absent__ =${code};`
+      : `return ${code};`;
+    return `    location ${path} {${policyLines}${typeLine}
+        ${terminal}
+    }`;
+  }
   const headers = loc.proxy_headers !== false;
   const headerLines = headers ? renderProxyHeaders({ wafNodeId }) : "";
   const websocket = loc.websocket === true;

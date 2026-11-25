@@ -52,6 +52,11 @@ function warnOnce(key, msg) {
 export const DEFAULT_MODSECURITY_PROFILE_ID = "modsecurity-default";
 export const DEFAULT_INTERNAL_POLICY_ID = "internal-lan";
 
+/** nginx variable filled by perl_set; never holds the raw Authorization header. */
+export const AUTH_BEARER_HASH_VAR = "$hdc_auth_bearer_hash";
+export const AUTH_BEARER_HASH_SCRIPT = "/etc/nginx/hdc/auth_bearer_hash.pl";
+
+
 /**
  * @param {Record<string, unknown>} nw
  * @param {string[]} trustedCidrs
@@ -175,13 +180,17 @@ export function resolvePoliciesList(raw, catalog, context) {
 export function mergePoliciesByType(sitePolicies, locationPolicies) {
   /** @type {Map<string, Record<string, unknown>>} */
   const byType = new Map();
+  /** @type {Record<string, unknown>[]} */
+  const rateLimits = [];
   for (const p of sitePolicies) {
-    byType.set(String(p.type), p);
+    if (String(p.type) === "rate_limit") rateLimits.push(p);
+    else byType.set(String(p.type), p);
   }
   for (const p of locationPolicies) {
-    byType.set(String(p.type), p);
+    if (String(p.type) === "rate_limit") rateLimits.push(p);
+    else byType.set(String(p.type), p);
   }
-  return [...byType.values()];
+  return [...byType.values(), ...rateLimits];
 }
 
 /**
@@ -310,15 +319,55 @@ export function normalizeResolvedPolicies(policies, catalog, context) {
             : typeof p._ref === "string"
               ? p._ref.trim()
               : "hdc_rate";
-        out.rate_limit = {
+        const keySource =
+          typeof p.key_source === "string" && p.key_source.trim()
+            ? p.key_source.trim()
+            : "";
+        const rl = {
           type: "rate_limit",
           zoneName,
           key:
-            typeof p.key === "string" && p.key.trim() ? p.key.trim() : "$binary_remote_addr",
+            keySource === "auth_bearer_hash"
+              ? (typeof p.key === "string" && p.key.trim() ? p.key.trim() : AUTH_BEARER_HASH_VAR)
+              : typeof p.key === "string" && p.key.trim()
+                ? p.key.trim()
+                : "$binary_remote_addr",
+          keySource,
           rate: typeof p.rate === "string" && p.rate.trim() ? p.rate.trim() : "10r/s",
           burst: typeof p.burst === "number" ? p.burst : 20,
           nodelay: p.nodelay !== false,
           zoneSize: typeof p.zone_size === "string" ? p.zone_size : "10m",
+          status: typeof p.status === "number" ? p.status : 0,
+          logLevel:
+            typeof p.log_level === "string" && p.log_level.trim()
+              ? p.log_level.trim()
+              : "",
+          retryAfter: typeof p.retry_after === "number" ? p.retry_after : 0,
+        };
+        if (!Array.isArray(out.rate_limits)) out.rate_limits = [];
+        out.rate_limits.push(rl);
+        out.rate_limit = rl;
+        break;
+      }
+      case "conn_limit": {
+        const zoneName =
+          typeof p.zone_name === "string" && p.zone_name.trim()
+            ? p.zone_name.trim()
+            : typeof p._ref === "string"
+              ? p._ref.trim()
+              : "hdc_conn";
+        out.conn_limit = {
+          type: "conn_limit",
+          zoneName,
+          key:
+            typeof p.key === "string" && p.key.trim() ? p.key.trim() : "$binary_remote_addr",
+          limit: typeof p.limit === "number" && p.limit > 0 ? p.limit : 20,
+          zoneSize: typeof p.zone_size === "string" ? p.zone_size : "10m",
+          status: typeof p.status === "number" ? p.status : 0,
+          logLevel:
+            typeof p.log_level === "string" && p.log_level.trim()
+              ? p.log_level.trim()
+              : "",
         };
         break;
       }
@@ -472,6 +521,8 @@ export function collectGroupPolicyPlan(sites, catalog) {
   const modsecurityProfiles = new Map();
   /** @type {Map<string, Record<string, unknown>>} */
   const rateLimitZones = new Map();
+  /** @type {Map<string, Record<string, unknown>>} */
+  const connLimitZones = new Map();
   let blockCommonExploits = false;
   let usesModsecurity = false;
 
@@ -484,10 +535,8 @@ export function collectGroupPolicyPlan(sites, catalog) {
       modsecurityProfiles.set(String(ms.profileId), ms);
     }
     if (sitePlan.block_common_exploits) blockCommonExploits = true;
-    if (sitePlan.rate_limit) {
-      const rl = /** @type {Record<string, unknown>} */ (sitePlan.rate_limit);
-      rateLimitZones.set(String(rl.zoneName), rl);
-    }
+    addRateLimitZones(rateLimitZones, sitePlan);
+    addConnLimitZone(connLimitZones, sitePlan);
 
     const locations = Array.isArray(site.locations) ? site.locations.filter(isObject) : [];
     const locs = locations.length ? locations : [{ path: "/" }];
@@ -500,10 +549,8 @@ export function collectGroupPolicyPlan(sites, catalog) {
       } else if (locPlan.modsecurity && locPlan.modsecurity.enabled === false) {
         usesModsecurity = true;
       }
-      if (locPlan.rate_limit) {
-        const rl = /** @type {Record<string, unknown>} */ (locPlan.rate_limit);
-        rateLimitZones.set(String(rl.zoneName), rl);
-      }
+      addRateLimitZones(rateLimitZones, locPlan);
+      addConnLimitZone(connLimitZones, locPlan);
     }
   }
 
@@ -529,15 +576,44 @@ export function collectGroupPolicyPlan(sites, catalog) {
     }
   }
 
+  const rateLimitList = [...rateLimitZones.values()];
+  const connLimitList = [...connLimitZones.values()];
   return {
     modsecurityProfiles: [...modsecurityProfiles.entries()].map(([profileId, config]) => ({
       profileId,
       ...config,
     })),
-    rateLimitZones: [...rateLimitZones.values()],
+    rateLimitZones: rateLimitList,
+    connLimitZones: connLimitList,
+    authBearerHash: rateLimitList.some((z) => z.keySource === "auth_bearer_hash"),
     blockCommonExploits,
     usesModsecurity,
   };
+}
+
+/**
+ * @param {Map<string, Record<string, unknown>>} dest
+ * @param {Record<string, unknown>} plan
+ */
+function addRateLimitZones(dest, plan) {
+  const list = Array.isArray(plan.rate_limits)
+    ? plan.rate_limits
+    : plan.rate_limit
+      ? [plan.rate_limit]
+      : [];
+  for (const rl of list) {
+    dest.set(String(rl.zoneName), rl);
+  }
+}
+
+/**
+ * @param {Map<string, Record<string, unknown>>} dest
+ * @param {Record<string, unknown>} plan
+ */
+function addConnLimitZone(dest, plan) {
+  if (!plan.conn_limit) return;
+  const cl = /** @type {Record<string, unknown>} */ (plan.conn_limit);
+  dest.set(String(cl.zoneName), cl);
 }
 
 /**
