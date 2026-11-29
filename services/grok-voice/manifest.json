@@ -1,0 +1,31 @@
+{
+  "id": "grok-voice",
+  "title": "grok-voice (Twilio ConversationRelay voice gateway)",
+  "env_required": [],
+  "inventory_docs": [
+    "operations/inventory/systems/virtual/grok-voice-a.json",
+    "operations/inventory/services/grok-voice.json"
+  ],
+  "operation_report": {
+    "next_steps": [
+      "Publish the WAF vhost: `hdc run service nginx-waf maintain -- --group public --site grok-voice` (needs SSH to waf-a/waf-b).",
+      "Verify end to end: `hdc run service grok-voice query --` (LAN /healthz, each WAF node with SNI, public https).",
+      "Twilio webhooks, LLM key and multi-account are separate decisions; this clump never changes them."
+    ]
+  },
+  "verbs": {
+    "maintain": {
+      "script": "run.mjs"
+    },
+    "query": {
+      "script": "run.mjs"
+    },
+    "health": {
+      "script": "run.mjs"
+    }
+  },
+  "health": {
+    "path": "/healthz",
+    "port": 8080
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "schema_version": 2,
+  "defaults": {
+    "mode": "proxmox-lxc",
+    "grok_voice": {
+      "repo": "https://github.com/dukk/grok-voice",
+      "local_repo": "C:/dev/dukk/grok-voice",
+      "port": 8080,
+      "public_url": "https://voice.example.org",
+      "waf_site_id": "grok-voice",
+      "trust_proxy": ["10.0.0.40", "10.0.0.41"],
+      "env_file": "/etc/grok-voice/grok-voice.env"
+    }
+  },
+  "deployments": [
+    {
+      "system_id": "grok-voice-a",
+      "hostname": "grok-voice-a",
+      "proxmox": {
+        "host_id": "pve-b",
+        "lxc": { "vmid": 597, "ip": "10.0.0.29/24", "tags": "grok-voice" }
+      },
+      "configure": { "via": "ssh", "ssh": { "host": "10.0.0.29", "user": "root", "key": "~/.ssh/grok-voice-a" } }
+    }
+  ]
+}
