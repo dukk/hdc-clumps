@@ -26,7 +26,7 @@ import { createPostfixRelayVaultAccess } from "hdc/package/vault-deps.mjs";
 import { configurePostfixRelay } from "hdc/package/postfix-relay-configure.mjs";
 import { resolveConfigureTarget } from "hdc/package/configure-target.mjs";
 import { ensureWazuhLogCollection } from "hdc/package/wazuh-log-collection.mjs";
-import { resolvePostfixRelayWazuhLogCollection } from "hdc/package/wazuh-log-collection.mjs";
+import { resolvePostfixRelayWazuhLogCollection } from "../lib/wazuh-log-collection.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const target = basename(dirname(here));

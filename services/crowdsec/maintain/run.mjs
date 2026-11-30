@@ -24,7 +24,7 @@ import { syncCrowdsecBouncers } from "hdc/package/crowdsec-bouncer-sync.mjs";
 import { runOperationReportTail } from "hdc/package/operation-report.mjs";
 import { loadClumpConfigFromClumpRoot } from "hdc/package/clump-run-config.mjs";
 import { ensureWazuhLogCollection } from "hdc/package/wazuh-log-collection.mjs";
-import { resolveCrowdsecWazuhLogCollection } from "hdc/package/wazuh-log-collection.mjs";
+import { resolveCrowdsecWazuhLogCollection } from "../lib/wazuh-log-collection.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const target = basename(dirname(here));
