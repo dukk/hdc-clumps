@@ -260,7 +260,7 @@ export function renderRetryAfterMap(map) {
   const variable = map.variable.startsWith("$") ? map.variable : `$${map.variable}`;
   const lines = [`map $uri ${variable} {`, `    default ${map.defaultSeconds};`];
   for (const rule of map.rules || []) {
-    lines.push(`    ${escapeRegexDollars(normalizeRetryAfterPattern(rule.pattern))} ${rule.seconds};`);
+    lines.push(`    ${normalizeRetryAfterPattern(rule.pattern)} ${rule.seconds};`);
   }
   lines.push("}", "");
   return `${lines.join("\n")}\n`;
@@ -1139,29 +1139,18 @@ export function normalizeLocationPath(path) {
   return raw;
 }
 
-
 /**
- * In a ~ / ~* location, a bare "$" is parsed as an nginx variable, which
- * breaks end-of-string anchors such as (/|$). Escape them for the config file.
+ * Location path as written to the config. nginx does not interpolate variables in
+ * location regexes (or map regex keys), so "$" stays a bare end anchor. Writing
+ * "\\$" would make PCRE match a literal dollar sign and the location never match.
  * @param {string} path
  */
-export function escapeRegexDollars(pattern) {
-  return String(pattern).replace(/([^\\]|^)\$/g, "$1\\$");
-}
-
-/**
- * In a ~ / ~* location, a bare "$" is parsed as an nginx variable, which
- * breaks end-of-string anchors such as (/|$). Escape them for the config file.
- * @param {string} path
- */
-export function escapeRegexMetaInLocationPath(path) {
-  const normalized = normalizeLocationPath(path);
-  if (!normalized.startsWith("~")) return normalized;
-  return escapeRegexDollars(normalized);
+export function renderLocationPath(path) {
+  return normalizeLocationPath(path);
 }
 
 function renderLocationBlock(loc, proxyPass, upstreamParsed, locPlan, geoVariable, wafNodeId) {
-  const path = escapeRegexMetaInLocationPath(typeof loc.path === "string" && loc.path.trim() ? loc.path.trim() : "/");
+  const path = renderLocationPath(typeof loc.path === "string" && loc.path.trim() ? loc.path.trim() : "/");
   const policyLines = renderPolicyLocationDirectives(locPlan, geoVariable);
   if (loc.return !== undefined && loc.return !== null && loc.return !== "") {
     const code = Number(loc.return);
