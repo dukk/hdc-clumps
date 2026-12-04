@@ -13,14 +13,24 @@ The WAF vhost lives in the nginx-waf clump config (`deployment_groups[public].si
 |------|---------|-------------------|
 | `health` | Shared layered health (DNS / WAF / direct / guest) | no |
 | `query` | Strict end-to-end: LAN `/healthz` JSON, each WAF node with SNI (cert must not be `hdc-waf-default`), public HTTPS with strict TLS | no |
-| `maintain` | `query` checks; with `--deploy`, rebuild and re-install the app in the LXC first | only with `--deploy` |
+| `maintain` | `query` checks; with `--deploy`, rebuild and re-install the app in the LXC first; with `--sync-config`, add `outbound_allowlist` entries | only with `--deploy` / `--sync-config` |
 
 ```bash
 hdc run service grok-voice query --
 hdc run service grok-voice query -- --skip-public          # LAN + WAF only
 hdc run service grok-voice maintain -- --deploy --dry-run   # show build/copy/install steps
 hdc run service grok-voice maintain -- --deploy --repo C:/dev/dukk/grok-voice
+hdc run service grok-voice maintain -- --sync-config --dry-run   # show allowlist:add commands, no SSH
+hdc run service grok-voice maintain -- --sync-config --instance a
 ```
+
+### Outbound allowlist (`--sync-config`)
+
+`defaults.grok_voice.outbound_allowlist` is an array of `{ "pattern": "+E164" | "+prefix*", "note"?: "short text" }`.
+`--sync-config` runs `grok-voice-cli allowlist:list` over SSH, then `grok-voice-cli allowlist:add <pattern> --note <note>`
+for each pattern not already in the DB. It is add-only: entries removed from config stay in the DB (remove them with
+`grok-voice-cli` by hand), existing notes are not overwritten, and it never restarts the service, writes the env file,
+or touches a number's `allowed_callers`. Patterns and notes are validated and single-quoted for the remote shell.
 
 ### Publishing the site
 

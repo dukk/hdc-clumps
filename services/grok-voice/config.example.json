@@ -9,7 +9,8 @@
       "public_url": "https://voice.example.org",
       "waf_site_id": "grok-voice",
       "trust_proxy": ["10.0.0.40", "10.0.0.41"],
-      "env_file": "/etc/grok-voice/grok-voice.env"
+      "env_file": "/etc/grok-voice/grok-voice.env",
+      "outbound_allowlist": [{ "pattern": "+15555550100", "note": "example" }]
     }
   },
   "deployments": [
