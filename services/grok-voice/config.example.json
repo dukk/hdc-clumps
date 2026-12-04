@@ -10,7 +10,15 @@
       "waf_site_id": "grok-voice",
       "trust_proxy": ["10.0.0.40", "10.0.0.41"],
       "env_file": "/etc/grok-voice/grok-voice.env",
-      "outbound_allowlist": [{ "pattern": "+15555550100", "note": "example" }]
+      "outbound_allowlist": [{ "pattern": "+15555550100", "note": "example" }],
+      "managed_env": {
+        "plain": { "UI_USERNAME": "operator", "UI_TRANSFER_NUMBER": "+15555550101" },
+        "secret_vault_keys": {
+          "UI_PASSWORD_HASH": "HDC_GROK_VOICE_UI_PASSWORD_HASH",
+          "UI_TOTP_SECRET": "HDC_GROK_VOICE_UI_TOTP_SECRET",
+          "UI_SESSION_SECRET": "HDC_GROK_VOICE_UI_SESSION_SECRET"
+        }
+      }
     }
   },
   "deployments": [
