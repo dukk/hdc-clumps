@@ -2,7 +2,15 @@
 /**
  * Maintain nginx WAF: push site configs, optional cert renew/sync.
  *
- * Usage: hdc run service nginx-waf maintain -- [--sync-certs] [--renew-certs] [--skip-certs] [--site <id>] [--group <id>] [--instance <a|b|…>] [--skip-clamav] [--skip-guest-agent] [--skip-wazuh-log-collection] [--skip-disk-resize] [--dry-run]
+ * Usage: hdc run service nginx-waf maintain -- [--sync-certs] [--renew-certs] [--skip-certs] [--site <id>] [--group <id>] [--instance <a|b|…>] [--skip-clamav] [--skip-guest-agent] [--skip-wazuh-log-collection] [--skip-disk-resize] [--dry-run [--read-host] [--render-dir <path>]]
+ *
+ * Unknown or malformed flags are refused (exit 1) before anything runs; see lib/nginx-waf-dry-run.mjs.
+ *
+ * --dry-run changes nothing on any host: no SSH writes, uploads, reloads, restarts, package installs,
+ * guest-agent / disk / baseline / wazuh / cert steps, and no operation report. It renders every file the
+ * site push would write (into a local temp dir, or --render-dir) and lists symlinks, removals, package
+ * installs and reloads per node. With no --read-host it issues no remote command at all. --read-host adds
+ * strictly read-only remote reads (test -f, ls -1, cat) to diff rendered files against the live ones.
  *
  * --instance / --system-id limit every step (guest agent, disk, baseline, cert HA, sites) to that node.
  * With acme.cert_ha.enabled, every node gets the cert HA tool (leader-aware renew + peer sync, see
@@ -60,6 +68,7 @@ import { ensureWazuhLogCollection } from "hdc/package/wazuh-log-collection.mjs";
 import { resolveNginxWafWazuhLogCollection } from "../lib/wazuh-log-collection.mjs";
 import { createPackageVaultAccess } from "hdc/package/package-vault-access.mjs";
 import { runOperationReportTail } from "hdc/package/operation-report.mjs";
+import { MAINTAIN_USAGE, runMaintainDryRun, validateMaintainArgv } from "../lib/nginx-waf-dry-run.mjs";
 import { repoRoot } from "hdc/cli/paths.mjs";
 import { loadClumpConfigFromClumpRoot, tryLoadClumpConfigFromClumpRoot } from "hdc/package/clump-run-config.mjs";
 import { ensureQemuGuestAgentForDeploymentMaintain } from "../../../infrastructure/proxmox/lib/proxmox-qemu-guest-agent-for-deployment.mjs";
@@ -119,10 +128,19 @@ async function loadGroupSecrets(global, vault) {
 async function main() {
   errout.write(`[hdc] ${target} ${verb}: nginx WAF site sync and certificates (JSON on stdout).\n`);
 
+  const argv = process.argv.slice(2);
+  const argvCheck = validateMaintainArgv(argv);
+  if (!argvCheck.ok) {
+    const msg = `refusing to run: ${argvCheck.errors.join("; ")}. Usage: ${MAINTAIN_USAGE}`;
+    errout.write(`[hdc] ${target} ${verb}: ${msg}\n`);
+    process.stdout.write(`${JSON.stringify({ ok: false, target, verb, message: msg }, null, 2)}\n`);
+    process.exitCode = 1;
+    return;
+  }
+
   const cfg = readCfg();
-  const flags = parseArgvFlags(process.argv.slice(2));
-  const vaultAccess = createPackageVaultAccess();
-  await vaultAccess.unlock({});
+  const flags = parseArgvFlags(argv);
+  const dryRun = flagGet(flags, "dry-run", "dry_run") !== undefined;
   const syncCerts = flagGet(flags, "sync-certs") !== undefined;
   const renewCerts = flagGet(flags, "renew-certs") !== undefined;
   // --skip-certs: push sites only; never run certbot obtain/expand (e.g. verify ACME forwarding first).
@@ -141,6 +159,32 @@ async function main() {
     process.exitCode = 1;
     return;
   }
+
+  if (dryRun) {
+    errout.write(`[hdc] ${target} ${verb}: DRY RUN — no changes on any host.\n`);
+    const readHost = flagGet(flags, "read-host") !== undefined;
+    const result = runMaintainDryRun({
+      cfg,
+      flags,
+      groupContexts,
+      allGroups: resolveNginxWafGroups(cfg, {}),
+      siteFilter,
+      readHost,
+      renderDir: flagGet(flags, "render-dir") ?? "",
+      makeExec: configureExecFromDeployment,
+    });
+    errout.write(
+      `[hdc] ${target} ${verb}: dry run ${readHost ? "made read-only host reads" : "made no remote calls"}; rendered files in ${result.render_dir}\n`,
+    );
+    process.stdout.write(
+      `${JSON.stringify({ target, verb, ...result, generated_at: new Date().toISOString() }, null, 2)}\n`,
+    );
+    process.exitCode = result.ok ? 0 : 1;
+    return;
+  }
+
+  const vaultAccess = createPackageVaultAccess();
+  await vaultAccess.unlock({});
 
   const wazuhLogEntries = resolveNginxWafWazuhLogCollection(cfg);
 

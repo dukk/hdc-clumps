@@ -13,14 +13,40 @@ Nginx with ModSecurity (OWASP CRS), reverse proxy `sites[]`, catalog-driven secu
 | Verb | Purpose |
 |------|---------|
 | `deploy` | QEMU (optional) + nginx + ModSecurity + CRS; push sites; ACME on cert-primary per group |
-| `maintain` | Grow root disk when `defaults.proxmox.qemu.rootfs_gb` exceeds live size (`--skip-disk-resize`); re-push CRS and group sites; `--renew-certs`; `--sync-certs`; `--site <id>` (certificate scope only); `--group <id>` |
+| `maintain` | Grow root disk when `defaults.proxmox.qemu.rootfs_gb` exceeds live size (`--skip-disk-resize`); re-push CRS and group sites; `--renew-certs`; `--sync-certs`; `--site <id>` (certificate scope only); `--group <id>`; `--dry-run` (changes nothing, see [Dry run](#dry-run)). Unknown flags are refused. |
 | `query` | nginx, ModSecurity profiles, CRS rule count, policy summary per site, certs, upstream probes; `--live` adds vhost drift audit vs config |
 
 ```bash
 hdc run service nginx-waf maintain --
 hdc run service nginx-waf query --
 hdc run service nginx-waf maintain -- --group edge
+hdc run service nginx-waf maintain -- --group edge --site example-app --dry-run
 ```
+
+## Dry run
+
+`maintain -- … --dry-run` makes **zero changes on any host**: no uploads or writes, no `mkdir`/`ln`/`rm`/`chmod`,
+no `nginx -t`/reload/restart, no package installs, and none of the guest-agent, disk-resize, cert (obtain, renew,
+sync, cert HA), guest-baseline (users, ClamAV, crowdsec, wazuh, mail relay, resources) or wazuh-log steps. It also
+skips the vault unlock and does not write an operation report.
+
+It runs the real site-push code against a recording exec, so the output matches what a live run would push:
+
+- every file the push would write (vhosts, `waf-maps.conf`, `waf-global.conf`, ModSecurity profiles, default
+  site), rendered to a local temp dir (or `--render-dir <path>`) under `<system_id>/<remote path>`
+- per node: symlinks, removals, package installs, the `nginx -t` + reload it would run, and the skipped steps
+- **no remote command at all** by default (cert presence is assumed, stale-site pruning shows as not computed)
+- `--read-host` adds strictly read-only remote reads (`test -f`, `ls -1`, `cat`), so each file is reported as
+  `create` / `update` (with `added`/`removed` line counts) / `unchanged`, the live copy of a changed file is saved
+  beside the rendered one as `*.live`, and stale vhosts that would be pruned are listed. A guard refuses any
+  other command before it reaches the host.
+
+`nginx -t` against the rendered config is **not** run: the machine running hdc has no nginx with the hosts' modules, certs and
+CRS, and a remote test in a temp dir would need an upload. The live run still runs `nginx -t` before it reloads.
+
+`--site` only narrows certificate scope; all of the group's sites are rendered (and pushed on a live run), and
+stale-site pruning is off. Flags are validated before anything runs: an unknown or typo'd flag, `--flag=value`,
+a value flag with no value, or a stray argument exits 1 instead of running live.
 
 ## Config layout (schema v4)
 
@@ -128,7 +154,7 @@ Legacy `waf` / `access` fields still work for one release via normalize-time mig
 
 ## Common flags
 
-`--group <id>`, `--instance a|b`, `--destroy-existing`, `--skip-provision`, `--renew-certs`, `--sync-certs`, `--site <id>`, `--skip-disk-resize`, `--dry-run`.
+`--group <id>`, `--instance a|b`, `--destroy-existing`, `--skip-provision`, `--renew-certs`, `--sync-certs`, `--site <id>`, `--skip-disk-resize`, `--dry-run` (`maintain`: plus `--read-host`, `--render-dir <path>`). `maintain` refuses any flag it does not read.
 
 ## Related
 
