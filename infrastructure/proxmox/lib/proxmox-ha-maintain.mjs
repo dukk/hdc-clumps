@@ -29,9 +29,12 @@ import {
 import { pveFormBody, pveJsonRequest, pveDataArray } from "./pve-http.mjs";
 import { resolveClusterPveProfile } from "./pve-version.mjs";
 import {
+  applyHaRemovals,
   buildPve9NodeAffinityRule,
   haFailbackMatches,
+  haMaintainSkipsEmptyConfig,
   planHaIdPrune,
+  planHaResourcePrune,
   pve9ResourceFailback,
 } from "./proxmox-ha-rules.mjs";
 
@@ -530,10 +533,12 @@ export async function fetchPveHaResources(apiBase, authorization, rejectUnauthor
  * @param {(line: string) => void} opts.warn
  * @param {boolean} opts.dryRun
  * @param {boolean} opts.prune
+ * @param {boolean} [opts.pruneWhenEmpty] `--only ha`: prune even when desired resources and groups are empty
  * @param {import("hdc/cli/lib/vault-access.mjs").ReturnType<import("hdc/cli/lib/vault-access.mjs").createVaultAccess>} [opts.vault]
  */
 export async function runProxmoxHaMaintain(opts) {
   const { clumpRoot, log, warn, dryRun, prune, vault } = opts;
+  const pruneWhenEmpty = opts.pruneWhenEmpty === true;
   const root = opts.repoRoot || defaultRepoRoot();
   const loaded = loadProxmoxMaintainConfig(clumpRoot, warn, "HA maintain");
   if (!loaded) {
@@ -558,7 +563,7 @@ export async function runProxmoxHaMaintain(opts) {
   const replicationTargets = collectReplicationTargetsFromPackages(root, cfg);
   const replicationBySystem = new Map(replicationTargets.map((t) => [t.systemId, t]));
 
-  if (!targets.length && !Object.keys(haGroups).length) {
+  if (haMaintainSkipsEmptyConfig(pruneWhenEmpty, targets.length, Object.keys(haGroups).length)) {
     warn("HA maintain: no HA targets or groups configured — skip.");
     return { ok: true, skipped: false, results: [] };
   }
@@ -595,7 +600,7 @@ export async function runProxmoxHaMaintain(opts) {
     const clusterGroups = Object.entries(haGroups).filter(([, spec]) =>
       spec.nodes.some((hostId) => hostCluster.get(hostId) === clusterKey),
     );
-    if (!clusterTargets.length && !clusterGroups.length) continue;
+    if (haMaintainSkipsEmptyConfig(pruneWhenEmpty, clusterTargets.length, clusterGroups.length)) continue;
 
     const lead = members[0];
     log(
@@ -944,123 +949,69 @@ export async function runProxmoxHaMaintain(opts) {
     }
 
     if (prune) {
-      for (const resource of liveResources) {
-        const sid = typeof resource.sid === "string" ? resource.sid.trim() : "";
-        const comment = typeof resource.comment === "string" ? resource.comment.trim() : "";
-        if (!isHdcManagedHaComment(comment)) continue;
-        if (desiredSids.has(sid)) continue;
-        log(`HA resource ${JSON.stringify(sid)} not in config — prune${dryRun ? " [dry-run]" : ""}.`);
-        /** @type {Record<string, unknown>} */
-        const row = { sid, action: "prune", clusterKey, kind: "resource" };
-        if (dryRun) {
-          row.ok = true;
-          results.push(row);
-          continue;
+      /** @type {{ kind: string, id: string, nodes?: string, resources?: string }[]} */
+      const removals = planHaResourcePrune(liveResources, desiredSids).map((item) => ({
+        kind: item.kind,
+        id: item.id,
+      }));
+      if (useHaRules) {
+        const desiredRuleIds = new Set(clusterGroups.map(([groupId]) => groupId));
+        const rulePlan = planHaIdPrune(liveRules, "rule", desiredRuleIds, { pruneWhenEmpty });
+        if (rulePlan.skip) log(`HA rules: ${rulePlan.reason}.`);
+        for (const stale of rulePlan.stale) {
+          const rule = stale.row;
+          removals.push({
+            kind: "rule",
+            id: stale.id,
+            nodes: typeof rule.nodes === "string" ? rule.nodes : "",
+            resources: typeof rule.resources === "string" ? rule.resources : "",
+          });
         }
-        try {
+      } else {
+        const desiredGroupIds = new Set(clusterGroups.map(([groupId]) => groupId));
+        const groupPlan = planHaIdPrune(liveGroups, "group", desiredGroupIds, { pruneWhenEmpty });
+        if (groupPlan.skip) log(`HA groups: ${groupPlan.reason}.`);
+        for (const stale of groupPlan.stale) {
+          removals.push({ kind: "group", id: stale.id });
+        }
+      }
+      const applied = await applyHaRemovals({
+        dryRun,
+        log,
+        warn,
+        removals,
+        remove: async (item) => {
+          const path =
+            item.kind === "rule"
+              ? `/cluster/ha/rules/${encodeURIComponent(item.id)}`
+              : item.kind === "group"
+                ? `/cluster/ha/groups/${encodeURIComponent(item.id)}`
+                : `/cluster/ha/resources/${encodeURIComponent(item.id)}`;
           await pveJsonRequest(
             "DELETE",
             auth.host.apiBase,
-            `/cluster/ha/resources/${encodeURIComponent(sid)}`,
+            path,
             auth.authorization,
             auth.rejectUnauthorized,
             undefined,
           );
-          log(`HA resource ${JSON.stringify(sid)} pruned.`);
-          row.ok = true;
-        } catch (e) {
-          ok = false;
-          const err = /** @type {Error} */ (e).message || String(e);
-          warn(`HA resource ${JSON.stringify(sid)} prune failed: ${err}`);
-          row.ok = false;
-          row.error = err;
-        }
-        results.push(row);
-      }
-
-      if (useHaRules) {
-        const desiredRuleIds = new Set(clusterGroups.map(([groupId]) => groupId));
-        const rulePlan = planHaIdPrune(liveRules, "rule", desiredRuleIds);
-        if (rulePlan.skip) {
-          log(`HA rules: ${rulePlan.reason}.`);
-        }
-        for (const stale of rulePlan.stale) {
-          const rule = stale.row;
-          const nodes = typeof rule.nodes === "string" ? rule.nodes : "";
-          const resources = typeof rule.resources === "string" ? rule.resources : "";
-          log(
-            `HA rule ${JSON.stringify(stale.id)} not in config — prune${dryRun ? " [dry-run]" : ""} (nodes ${nodes || "—"}; resources ${resources || "—"}).`,
-          );
-          /** @type {Record<string, unknown>} */
-          const row = {
-            rule: stale.id,
-            group: stale.id,
-            action: "prune",
-            clusterKey,
-            kind: "rule",
-            nodes,
-            resources,
-          };
-          if (dryRun) {
-            row.ok = true;
-            results.push(row);
-            continue;
-          }
-          try {
-            await pveJsonRequest(
-              "DELETE",
-              auth.host.apiBase,
-              `/cluster/ha/rules/${encodeURIComponent(stale.id)}`,
-              auth.authorization,
-              auth.rejectUnauthorized,
-              undefined,
-            );
-            log(`HA rule ${JSON.stringify(stale.id)} pruned.`);
-            row.ok = true;
-          } catch (e) {
-            ok = false;
-            const err = /** @type {Error} */ (e).message || String(e);
-            warn(`HA rule ${JSON.stringify(stale.id)} prune failed: ${err}`);
-            row.ok = false;
-            row.error = err;
-          }
-          results.push(row);
-        }
-      } else {
-        const desiredGroupIds = new Set(clusterGroups.map(([groupId]) => groupId));
-        const groupPlan = planHaIdPrune(liveGroups, "group", desiredGroupIds);
-        if (groupPlan.skip) {
-          log(`HA groups: ${groupPlan.reason}.`);
-        }
-        for (const stale of groupPlan.stale) {
-          log(`HA group ${JSON.stringify(stale.id)} not in config — prune${dryRun ? " [dry-run]" : ""}.`);
-          /** @type {Record<string, unknown>} */
-          const row = { group: stale.id, action: "prune", clusterKey, kind: "group" };
-          if (dryRun) {
-            row.ok = true;
-            results.push(row);
-            continue;
-          }
-          try {
-            await pveJsonRequest(
-              "DELETE",
-              auth.host.apiBase,
-              `/cluster/ha/groups/${encodeURIComponent(stale.id)}`,
-              auth.authorization,
-              auth.rejectUnauthorized,
-              undefined,
-            );
-            log(`HA group ${JSON.stringify(stale.id)} pruned.`);
-            row.ok = true;
-          } catch (e) {
-            ok = false;
-            const err = /** @type {Error} */ (e).message || String(e);
-            warn(`HA group ${JSON.stringify(stale.id)} prune failed: ${err}`);
-            row.ok = false;
-            row.error = err;
-          }
-          results.push(row);
-        }
+        },
+      });
+      if (!applied.ok) ok = false;
+      for (const row of applied.results) {
+        results.push({
+          sid: row.kind === "resource" ? row.id : undefined,
+          rule: row.kind === "rule" ? row.id : undefined,
+          group: row.kind === "resource" ? undefined : row.id,
+          action: "prune",
+          clusterKey,
+          kind: row.kind,
+          ok: row.ok,
+          dryRun: row.dryRun,
+          error: row.error,
+          nodes: row.nodes,
+          resources: row.resources,
+        });
       }
     }
   }

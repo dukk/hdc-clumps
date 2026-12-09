@@ -81,7 +81,10 @@
         {
           "storage": "local-lvm-data",
           "type": "lvmthin",
-          "nodes": ["pve-a", "pve-b", "pve-d"]
+          "vgname": "pve-data",
+          "thinpool": "data",
+          "content": "images,rootdir",
+          "nodes": "pve-a,pve-b,pve-d"
         }
       ],
       "pvestatd": {

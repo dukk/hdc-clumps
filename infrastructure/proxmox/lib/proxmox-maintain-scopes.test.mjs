@@ -25,10 +25,15 @@ import {
 } from "./proxmox-maintain-exec.mjs";
 import { runScopedMaintainExec } from "./proxmox-maintain-scopes.mjs";
 import {
+  applyHaRemovals,
   buildPve9NodeAffinityRule,
+  haMaintainSkipsEmptyConfig,
+  haPruneDryRunMessage,
   planHaIdPrune,
+  planHaResourcePrune,
   pve9ResourceFailback,
 } from "./proxmox-ha-rules.mjs";
+import { storageIdsForApiEnsure, storageSpecForNodes } from "./proxmox-storage-maintain.mjs";
 import {
   PVESTATD_READ_CMD,
   PVESTATD_RELOAD_CMD,
@@ -41,10 +46,10 @@ import {
 import {
   LOCAL_LVM_DATA_STORAGE_ID,
   STORAGE_CFG_READ_CMD,
+  localLvmDataNodesFromConfig,
   pvesmSetNodesCommand,
   runLocalLvmDataNodesMaintain,
 } from "./proxmox-storage-nodes.mjs";
-import { storageSpecForNodes } from "./proxmox-storage-maintain.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const DROP_IN = readFileSync(join(here, "..", "files", "pvestatd.service.d", "restart.conf"), "utf8");
@@ -395,7 +400,7 @@ describe("PVE 9 HA nofailback and rule prune", () => {
     expect(affinity.nodes).toBe("pve-b,pve-c");
   });
 
-  it("plans a prune of prefer-pve-c and refuses to prune when config has no groups", () => {
+  it("plans a prune of prefer-pve-c and keeps the empty-set skip off the scoped path", () => {
     const live = [
       { rule: "hdc-dns", nodes: "pve-b,pve-c", resources: "vm:101" },
       { rule: "prefer-pve-c", nodes: "pve-b:1,pve-c:2", resources: "vm:101,ct:112" },
@@ -403,10 +408,119 @@ describe("PVE 9 HA nofailback and rule prune", () => {
     const plan = planHaIdPrune(live, "rule", new Set(["hdc-dns"]));
     expect(plan.skip).toBe(false);
     expect(plan.stale.map((s) => s.id)).toEqual(["prefer-pve-c"]);
-    const empty = planHaIdPrune(live, "rule", new Set());
-    expect(empty.skip).toBe(true);
-    expect(empty.stale).toEqual([]);
-    expect(empty.reason).toMatch(/not pruning/);
+    const unscoped = planHaIdPrune(live, "rule", new Set());
+    expect(unscoped.skip).toBe(true);
+    expect(unscoped.stale).toEqual([]);
+    const scoped = planHaIdPrune(live, "rule", new Set(), { pruneWhenEmpty: true });
+    expect(scoped.skip).toBe(false);
+    expect(scoped.stale.map((s) => s.id)).toEqual(["hdc-dns", "prefer-pve-c"]);
+  });
+});
+
+describe("scoped HA prune with an empty desired set", () => {
+  const liveResources = [
+    { sid: "vm:101", comment: "hdc-managed: bind-b" },
+    { sid: "vm:108", comment: "hdc-managed: bind-a" },
+    { sid: "ct:110", comment: "hdc-managed: pi-hole-a" },
+    { sid: "ct:112", comment: "hdc-managed: pi-hole-b" },
+    { sid: "vm:999", comment: "operator-owned" },
+  ];
+  const liveRules = [
+    { rule: "prefer-pve-c", nodes: "pve-b:1,pve-c:2", resources: "vm:101,ct:112" },
+    { rule: "hdc-dns", nodes: "pve-b,pve-c", resources: "vm:101,vm:108,ct:110,ct:112" },
+  ];
+
+  it("prunes managed resources and stale rules when nothing is desired", () => {
+    expect(haMaintainSkipsEmptyConfig(true, 0, 0)).toBe(false);
+    expect(haMaintainSkipsEmptyConfig(false, 0, 0)).toBe(true);
+    const resources = planHaResourcePrune(liveResources, new Set());
+    expect(resources.map((r) => r.id)).toEqual(["vm:101", "vm:108", "ct:110", "ct:112"]);
+    const rules = planHaIdPrune(liveRules, "rule", new Set(), { pruneWhenEmpty: true });
+    expect(rules.skip).toBe(false);
+    expect(rules.stale.map((s) => s.id)).toEqual(["prefer-pve-c", "hdc-dns"]);
+  });
+
+  it("dry-run prints each removal and does not delete", async () => {
+    const resources = planHaResourcePrune(liveResources, new Set());
+    const rules = planHaIdPrune(liveRules, "rule", new Set(), { pruneWhenEmpty: true });
+    const removals = [
+      ...resources.map((r) => ({ kind: r.kind, id: r.id })),
+      ...rules.stale.map((s) => ({ kind: "rule", id: s.id })),
+    ];
+    const lines = [];
+    const remove = vi.fn();
+    const applied = await applyHaRemovals({
+      dryRun: true,
+      log: (line) => lines.push(line),
+      removals,
+      remove,
+    });
+    expect(remove).not.toHaveBeenCalled();
+    expect(applied.ok).toBe(true);
+    expect(lines).toEqual([
+      "would remove ha resource vm:101",
+      "would remove ha resource vm:108",
+      "would remove ha resource ct:110",
+      "would remove ha resource ct:112",
+      "would remove rule prefer-pve-c",
+      "would remove rule hdc-dns",
+    ]);
+    expect(haPruneDryRunMessage("resource", "vm:101")).toBe("would remove ha resource vm:101");
+    expect(haPruneDryRunMessage("rule", "prefer-pve-c")).toBe("would remove rule prefer-pve-c");
+  });
+
+  it("live prune calls remove only for the planned objects", async () => {
+    const removals = [
+      ...planHaResourcePrune(liveResources, new Set()).map((r) => ({ kind: r.kind, id: r.id })),
+      ...planHaIdPrune([{ rule: "prefer-pve-c" }], "rule", new Set(["hdc-dns"])).stale.map((s) => ({
+        kind: "rule",
+        id: s.id,
+      })),
+    ];
+    const remove = vi.fn(async () => {});
+    const lines = [];
+    await applyHaRemovals({ dryRun: false, log: (line) => lines.push(line), removals, remove });
+    expect(remove.mock.calls.map((c) => c[0].id)).toEqual(["vm:101", "vm:108", "ct:110", "ct:112", "prefer-pve-c"]);
+    expect(lines.some((line) => line.startsWith("would remove"))).toBe(false);
+  });
+});
+
+describe("local-lvm-data target shape", () => {
+  const targetCfg = {
+    provision: {
+      storage: {
+        ids: ["nas-1", "nas-2", LOCAL_LVM_DATA_STORAGE_ID],
+        targets: [
+          {
+            storage: LOCAL_LVM_DATA_STORAGE_ID,
+            type: "lvmthin",
+            vgname: "pve-data",
+            thinpool: "data",
+            content: "images,rootdir",
+            nodes: "pve-a,pve-b,pve-d",
+          },
+        ],
+      },
+    },
+  };
+
+  it("reads nodes from the targets entry and applies only pvesm set", async () => {
+    expect(localLvmDataNodesFromConfig(targetCfg)?.nodes).toEqual(["pve-a", "pve-b", "pve-d"]);
+    expect(storageIdsForApiEnsure(targetCfg)).toEqual(["nas-1", "nas-2"]);
+    const exec = fakeExec({ storageCfg: STORAGE_CFG_OPEN });
+    const lines = [];
+    await runLocalLvmDataNodesMaintain({
+      cfg: targetCfg,
+      exec,
+      log: (line) => lines.push(line),
+      sshNodes: ["pve-a", "pve-b", "pve-c", "pve-d", "pve-h"],
+    });
+    const issued = cmds(exec);
+    expect(issued).toEqual([STORAGE_CFG_READ_CMD, SET_NODES]);
+    for (const cmd of issued) {
+      expect(STORAGE_DESTRUCTION_RE.test(cmd), cmd).toBe(false);
+      expect(cmd).not.toMatch(/\bpvesm\s+(add|remove)\b/);
+    }
   });
 });
 
@@ -442,6 +556,7 @@ describe("maintain/run.mjs wiring", () => {
   it("gates every Discord notify and does not restart pvestatd", () => {
     expect(src).not.toMatch(/systemctl restart pvestatd/);
     expect(src).toMatch(/prune: pruneFor\("ha"\)/);
+    expect(src).toMatch(/pruneWhenEmpty: Boolean\(onlyScopes\?\.has\("ha"\)\)/);
     expect(src).toMatch(/exec: sshExec\(\)/);
     const notifies = [...src.matchAll(/maybeNotifyOpsDiscordFromProxmoxMaintain\(/g)];
     expect(notifies.length).toBe(1);

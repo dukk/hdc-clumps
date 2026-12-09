@@ -64,7 +64,7 @@ hdc run infrastructure proxmox maintain -- --only pvestatd
 
 | Scope | What it does |
 |-------|----------------|
-| `ha` | Ensures HA resources and PVE 9 node-affinity rules from config. With prune (the default), deletes hdc-managed HA resources whose sid is not in config, and deletes HA rules (PVE 9) or HA groups (older PVE) whose id is not in `provision.ha.groups`. Dry-run prints each prune and does not delete. |
+| `ha` | Ensures HA resources and PVE 9 node-affinity rules from config. With prune (the default), deletes hdc-managed HA resources whose sid is not in config, and deletes HA rules (PVE 9) or HA groups (older PVE) whose id is not in `provision.ha.groups`. `--only ha` still prunes when that desired list and the group map are both empty. Dry-run prints `would remove ha resource <sid>` and `would remove rule <id>` and does not delete. |
 | `storage` | Ensures the NAS storage ids from config (API) and sets `nodes` on `local-lvm-data` with `pvesm set`. Does not grow LVM, remove storage, or remove volumes. |
 | `pvestatd` | Installs the restart drop-in on each selected hypervisor, runs `systemctl daemon-reload` only when the file changed, and `systemctl start pvestatd` only when the unit is inactive or failed. A running pvestatd is not restarted. |
 
@@ -201,7 +201,12 @@ Guests with HA should also have replication configured (maintain warns otherwise
 
 On **Proxmox VE 9+**, hdc uses **node-affinity rules** (`/cluster/ha/rules`) instead of legacy HA groups. HA resources are registered without a `group` field; the rule lists all managed resource sids. The rules API has no `nofailback` property. A group `nofailback: true` is written as `failback: 0` on each HA resource in that group (PVE's default `failback` is `1`, which fails back). The rule body does not include `nofailback`.
 
-Prune (default; `--no-prune` to skip) removes hdc-managed HA resources that are no longer in config, and removes HA rules (or legacy groups) whose id is not in `provision.ha.groups`. A stale rule such as `prefer-pve-c` is deleted when that id is absent from config. An empty `groups` object does not prune every rule. Dry-run prints `prune` and does not call DELETE. `--only ha` prunes only HA objects.
+Prune (default; `--no-prune` to skip) removes hdc-managed HA resources that are no longer in config, and removes HA rules (or legacy groups) whose id is not in `provision.ha.groups`. A stale rule such as `prefer-pve-c` is deleted when that id is absent from config. `--only ha` does this even when no deployment is an HA member and `provision.ha.groups` is empty: every hdc-managed HA resource and every rule that is not in config is planned for removal. A full maintain without `--only` still skips that completely empty case. Dry-run prints one line per removal and does not call DELETE:
+
+```text
+would remove ha resource vm:101
+would remove rule prefer-pve-c
+```
 
 Flags: `--skip-ha`, `--only ha`, `--dry-run`, `--no-prune`.
 
@@ -226,10 +231,17 @@ Missing file or `enabled: false` skips the step and does not write a unit. `daem
 Example (see [`config.example.json`](config.example.json)):
 
 ```json
-{ "storage": "local-lvm-data", "type": "lvmthin", "nodes": ["pve-a", "pve-b", "pve-d"] }
+{
+  "storage": "local-lvm-data",
+  "type": "lvmthin",
+  "vgname": "pve-data",
+  "thinpool": "data",
+  "content": "images,rootdir",
+  "nodes": "pve-a,pve-b,pve-d"
+}
 ```
 
-The live command is `pvesm set local-lvm-data --nodes pve-a,pve-b,pve-d`, once, on one node that can SSH. If the storage section is absent, the step skips and does not create it. If the node set already matches, it reports unchanged. Missing config skips with `missing config`. An explicit `nodes` list on any storage target is kept; targets without `nodes` still use every cluster member (NAS shared storage). `--only storage` does not run local-lvm growth.
+`nodes` may be a comma-separated string or an array. The id is not part of the NAS `storage.ids` list. The only command applied for this entry is `pvesm set local-lvm-data --nodes pve-a,pve-b,pve-d`, once, on one node that can SSH. Maintain does not create the storage, remove it, recreate it, or touch volumes. If the section is absent from `storage.cfg`, the step skips. If the node set already matches, it reports unchanged. Missing config skips with `missing config`. An explicit `nodes` list on any storage target is kept; targets without `nodes` still use every cluster member (NAS shared storage). `--only storage` does not run local-lvm growth.
 
 ## Guest startup order
 

@@ -904,6 +904,7 @@ async function main() {
           warn,
           dryRun,
           prune: pruneFor("ha"),
+          pruneWhenEmpty: Boolean(onlyScopes?.has("ha")),
           vault,
         });
         if (!haResult.ok) exitCode = 1;

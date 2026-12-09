@@ -1,6 +1,10 @@
 import { clusterConfigByKey, isProxmoxConfigObject, loadProxmoxHostsByCluster } from "./proxmox-config.mjs";
 import { loadProxmoxPackageConfig } from "./proxmox-package-config.mjs";
-import { nodesFieldForSpec, runLocalLvmDataNodesMaintain } from "./proxmox-storage-nodes.mjs";
+import {
+  LOCAL_LVM_DATA_STORAGE_ID,
+  nodesFieldForSpec,
+  runLocalLvmDataNodesMaintain,
+} from "./proxmox-storage-nodes.mjs";
 import {
   authorizeProxmoxForClusterMembers,
   proxmoxMaintainVerifyPaths,
@@ -59,9 +63,15 @@ export function storageMaintainEnabledFromConfig(cfg) {
 }
 
 /**
+ * Storage ids the API ensure path may create or update.
+ * `local-lvm-data` is nodes-only (`pvesm set --nodes`) and is never added or rewritten here.
  * @param {unknown} cfg
  * @returns {string[]}
  */
+export function storageIdsForApiEnsure(cfg) {
+  return storageIdsFromConfig(cfg).filter((id) => id !== LOCAL_LVM_DATA_STORAGE_ID);
+}
+
 export function storageIdsFromConfig(cfg) {
   if (!isProxmoxConfigObject(cfg)) return [...DEFAULT_STORAGE_IDS];
   const provision = cfg.provision;
@@ -275,6 +285,10 @@ export async function ensurePveStorageSpecs(opts) {
   for (const desired of desiredSpecs) {
     const id = typeof desired.storage === "string" ? desired.storage : "";
     if (!id) continue;
+    if (id === LOCAL_LVM_DATA_STORAGE_ID) {
+      log(`storage ${JSON.stringify(id)}: nodes-only via pvesm set — not creating or updating via API.`);
+      continue;
+    }
 
     const row = existing.find((r) => r.storage === id);
     const passwordKey =
@@ -371,7 +385,7 @@ export async function runProxmoxStorageMaintain(opts) {
     return { ok: true };
   }
 
-  const storageIds = storageIdsFromConfig(cfg);
+  const storageIds = storageIdsForApiEnsure(cfg);
   const configTargets = storageTargetsFromConfig(cfg);
   const discoverHostId = storageDiscoverHostIdFromConfig(cfg);
   const lxcStorage = lxcTemplateStorageFromConfig(cfg);
