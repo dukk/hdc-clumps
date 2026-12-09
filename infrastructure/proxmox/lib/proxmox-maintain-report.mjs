@@ -3,6 +3,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import { preferredClumpReportPath } from "hdc/cli/lib/private-repo.mjs";
 import { maybeNotifyOpsDiscordFromProxmoxMaintain } from "hdc/cli/lib/ops-discord-notify.mjs";
+import { maintainReportShouldNotify } from "./proxmox-maintain-argv.mjs";
 import {
   CRIT_PCT,
   WARN_PCT,
@@ -71,7 +72,12 @@ export function createMaintainReportContext(argv) {
     noPrune: argv.includes("--no-prune"),
     noReport: argv.includes("--no-report"),
     noDiscordNotify: argv.includes("--no-discord-notify"),
+    skipPvestatd: argv.includes("--skip-pvestatd"),
   };
+  const onlyIdx = argv.indexOf("--only");
+  if (onlyIdx >= 0 && argv[onlyIdx + 1] && !argv[onlyIdx + 1].startsWith("--")) {
+    flags.only = argv[onlyIdx + 1];
+  }
   const reportIdx = argv.indexOf("--report");
   if (reportIdx >= 0 && argv[reportIdx + 1]) {
     flags.reportPath = argv[reportIdx + 1];
@@ -136,6 +142,8 @@ export function splitMaintainSummaryFlags(flags) {
     ["--no-build-qemu", "noBuildQemu", flags.noBuildQemu],
     ["--no-prune", "noPrune", flags.noPrune],
     ["--no-report", "noReport", flags.noReport],
+    ["--no-discord-notify", "noDiscordNotify", flags.noDiscordNotify],
+    ["--skip-pvestatd", "skipPvestatd", flags.skipPvestatd],
   ];
   /** @type {string[]} */
   const set = [];
@@ -150,6 +158,12 @@ export function splitMaintainSummaryFlags(flags) {
     set.push(`--report (${reportPath})`);
   } else {
     notSet.push("--report");
+  }
+  const only = flags.only;
+  if (typeof only === "string" && only.trim()) {
+    set.push(`--only ${only.trim()}`);
+  } else {
+    notSet.push("--only");
   }
   return { set, notSet };
 }
@@ -635,7 +649,9 @@ export function writeMaintainReportFile(opts) {
   const dir = dirname(outPath);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   writeFileSync(outPath, markdown, "utf8");
-  maybeNotifyOpsDiscordFromProxmoxMaintain(ctx);
+  if (maintainReportShouldNotify(ctx)) {
+    maybeNotifyOpsDiscordFromProxmoxMaintain(ctx);
+  }
   return outPath;
 }
 

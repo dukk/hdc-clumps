@@ -1,7 +1,6 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-
 import { clusterConfigByKey, isProxmoxConfigObject, loadProxmoxHostsByCluster } from "./proxmox-config.mjs";
+import { loadProxmoxPackageConfig } from "./proxmox-package-config.mjs";
+import { nodesFieldForSpec, runLocalLvmDataNodesMaintain } from "./proxmox-storage-nodes.mjs";
 import {
   authorizeProxmoxForClusterMembers,
   proxmoxMaintainVerifyPaths,
@@ -141,11 +140,9 @@ function storageRowToSpec(row) {
  */
 export function storageSpecForNodes(spec, pveNodes) {
   const out = { ...spec };
-  if (pveNodes.length) {
-    out.nodes = pveNodes.join(",");
-  } else {
-    delete out.nodes;
-  }
+  const nodes = nodesFieldForSpec(spec, pveNodes);
+  if (nodes) out.nodes = nodes;
+  else delete out.nodes;
   return out;
 }
 
@@ -343,25 +340,30 @@ export async function ensurePveStorageSpecs(opts) {
  * @param {(line: string) => void} [opts.warn]
  * @param {import("hdc/cli/lib/vault-access.mjs").ReturnType<import("hdc/cli/lib/vault-access.mjs").createVaultAccess>} [opts.vault]
  * @param {boolean} [opts.dryRun]
- * @returns {Promise<{ ok: boolean }>}
+ * @param {{ run: (node: string, cmd: string) => { status: number, stdout: string, stderr: string } | Promise<{ status: number, stdout: string, stderr: string }> } | null} [opts.exec]
+ * @returns {Promise<{ ok: boolean, skipped?: boolean, nodes?: Record<string, unknown> }>}
  */
 export async function runProxmoxStorageMaintain(opts) {
-  const { clumpRoot, log, warn = log, vault, dryRun = false } = opts;
-  const configPath = join(clumpRoot, "config.json");
+  const { clumpRoot, log, warn = log, vault, dryRun = false, exec = null } = opts;
   const configRel = "clumps/infrastructure/proxmox/config.json";
-
-  if (!existsSync(configPath)) {
-    log(`Missing ${configRel} — copy config.example.json before maintain.`);
-    return { ok: false };
-  }
 
   /** @type {unknown} */
   let cfg;
+  /** @type {string} */
+  let configPath = configRel;
   try {
-    cfg = JSON.parse(readFileSync(configPath, "utf8"));
+    const loaded = loadProxmoxPackageConfig(clumpRoot);
+    cfg = loaded.data;
+    configPath = loaded.path;
+    log(`storage maintain: config ${configRel} (${loaded.source ?? "resolved"}).`);
   } catch (e) {
-    log(`Invalid JSON in ${configRel}: ${/** @type {Error} */ (e).message}`);
-    return { ok: false };
+    const msg = /** @type {Error} */ (e).message || String(e);
+    if (msg.includes("Missing")) {
+      log("storage maintain: missing config — skip.");
+      return { ok: true, skipped: true };
+    }
+    log(`storage maintain: ${msg}`);
+    return { ok: false, skipped: false };
   }
 
   if (!storageMaintainEnabledFromConfig(cfg)) {
@@ -397,6 +399,14 @@ export async function runProxmoxStorageMaintain(opts) {
 
   /** @type {Map<string, Record<string, unknown>>} */
   const sharedCanonicalById = new Map(configCanonicalById);
+
+  /** @type {string[]} */
+  const sshNodes = [];
+  for (const members of byCluster.values()) {
+    for (const m of members) {
+      if (m.pveNode) sshNodes.push(m.pveNode);
+    }
+  }
 
   let ok = true;
 
@@ -520,8 +530,18 @@ export async function runProxmoxStorageMaintain(opts) {
     if (!result.ok) ok = false;
   }
 
+  const nodesResult = await runLocalLvmDataNodesMaintain({
+    cfg,
+    exec,
+    dryRun,
+    log,
+    warn,
+    sshNodes,
+  });
+  if (!nodesResult.ok) ok = false;
+
   if (ok) log("NAS storage connections OK on all cluster groups.");
   else log("One or more storage checks failed — see warnings above.");
 
-  return { ok };
+  return { ok, skipped: false, nodes: nodesResult };
 }

@@ -13,7 +13,7 @@ HDC automation for Proxmox VE hypervisors: API provisioning (LXC/QEMU), host mai
 | Verb | Purpose |
 |------|---------|
 | `deploy` | Subcommands: create LXC, clone QEMU VM, list templates |
-| `maintain` | Host hygiene: templates, firewall, API token, service accounts, upgrades, scheduled backups, replication, HA, guest startup order, guest package tags, guest-agent report |
+| `maintain` | Host hygiene: templates, firewall, API token, service accounts, upgrades, scheduled backups, replication, HA, pvestatd drop-in, storage nodes, guest startup order, guest package tags, guest-agent report. `--only` limits the run to `ha`, `storage`, and/or `pvestatd` |
 | `query` | Cluster/guest snapshot (JSON on stdout); `--import-hardware --yes` upserts `operations/inventory/systems/pve-*.json` with `hardware[]` (API + SSH; OEM MSDM/SLIC presence) |
 
 ```bash
@@ -34,16 +34,41 @@ hdc help run infrastructure proxmox
 | `lxc-create` | deploy | `create-container` | Create LXC from ostemplate |
 | `qemu-clone` | deploy | `create-vm` | Full clone from QEMU template (`agent=1` after clone) |
 | `qemu-list-templates` | deploy | `list-templates` | List template VMIDs |
-| `verify-templates` | maintain | — | SSH keys, APT sources, firewall, templates, NAS storage, scheduled backup jobs, replication jobs, HA groups/resources, guest startup order, host upgrades, QEMU guest agent report |
+| `verify-templates` | maintain | — | SSH keys, APT sources, firewall, templates, NAS storage, `local-lvm-data` nodes, pvestatd drop-in, scheduled backup jobs, replication jobs, HA groups/resources/rules, guest startup order, host upgrades, QEMU guest agent report |
 | `cluster-snapshot` | query | — | Hypervisors and guests JSON |
 
 Bootstrap the local `hdc` user on Ubuntu hosts with `run infrastructure ubuntu maintain` or `users bootstrap-hdc` — not from `proxmox maintain`.
 
 ## Common flags
 
-Pass after `--` (varies by subcommand). Shared: `--dry-run`, `--no-report`, `--report <path>`.
+Pass after `--` (varies by subcommand). Shared: `--dry-run`, `--no-report`, `--report <path>`. Unknown flags are an error. `--dry-run` writes the local report (unless `--no-report`) and does not change hosts or post to Discord or any other notifier.
 
 Maintain `verify-templates` writes a report under `clumps/infrastructure/proxmox/reports/` in hdc-private when that repo is available, otherwise under public hdc.
+
+## Scoped maintain (`--only`)
+
+`--only` takes a comma-separated list of `ha`, `storage`, and `pvestatd`. Every other maintain step is skipped (backups, firewall, Postfix, local-lvm growth, baseline, and the rest). Prune runs only for a selected scope, and only when `--no-prune` is absent. An unknown scope is an error. `--only` does not combine with `--thin-overmap`, `--backups`, `--migrate`, `--repair-console`, or `--regen-cloudinit`, or with `--skip-*` for a scope that is included.
+
+Dry-run first:
+
+```bash
+hdc run infrastructure proxmox maintain -- --only ha --dry-run
+hdc run infrastructure proxmox maintain -- --only ha
+
+hdc run infrastructure proxmox maintain -- --only storage --dry-run
+hdc run infrastructure proxmox maintain -- --only storage
+
+hdc run infrastructure proxmox maintain -- --only pvestatd --dry-run
+hdc run infrastructure proxmox maintain -- --only pvestatd
+```
+
+| Scope | What it does |
+|-------|----------------|
+| `ha` | Ensures HA resources and PVE 9 node-affinity rules from config. With prune (the default), deletes hdc-managed HA resources whose sid is not in config, and deletes HA rules (PVE 9) or HA groups (older PVE) whose id is not in `provision.ha.groups`. Dry-run prints each prune and does not delete. |
+| `storage` | Ensures the NAS storage ids from config (API) and sets `nodes` on `local-lvm-data` with `pvesm set`. Does not grow LVM, remove storage, or remove volumes. |
+| `pvestatd` | Installs the restart drop-in on each selected hypervisor, runs `systemctl daemon-reload` only when the file changed, and `systemctl start pvestatd` only when the unit is inactive or failed. A running pvestatd is not restarted. |
+
+A maintain run without `--only` still runs every existing step, and also the pvestatd drop-in and the `local-lvm-data` node restriction.
 
 ## Scheduled backups
 
@@ -174,9 +199,37 @@ Per deployment:
 
 Guests with HA should also have replication configured (maintain warns otherwise). Initial replication sync must complete before HA failover is reliable.
 
-On **Proxmox VE 9+**, hdc uses **node-affinity rules** (`/cluster/ha/rules`) instead of legacy HA groups. HA resources are registered without a `group` field; the rule lists all managed resource sids.
+On **Proxmox VE 9+**, hdc uses **node-affinity rules** (`/cluster/ha/rules`) instead of legacy HA groups. HA resources are registered without a `group` field; the rule lists all managed resource sids. The rules API has no `nofailback` property. A group `nofailback: true` is written as `failback: 0` on each HA resource in that group (PVE's default `failback` is `1`, which fails back). The rule body does not include `nofailback`.
 
-Flags: `--skip-ha`, `--dry-run`, `--no-prune`.
+Prune (default; `--no-prune` to skip) removes hdc-managed HA resources that are no longer in config, and removes HA rules (or legacy groups) whose id is not in `provision.ha.groups`. A stale rule such as `prefer-pve-c` is deleted when that id is absent from config. An empty `groups` object does not prune every rule. Dry-run prints `prune` and does not call DELETE. `--only ha` prunes only HA objects.
+
+Flags: `--skip-ha`, `--only ha`, `--dry-run`, `--no-prune`.
+
+## pvestatd restart drop-in
+
+`proxmox maintain` installs `files/pvestatd.service.d/restart.conf` (`Restart=on-failure`) to `/etc/systemd/system/pvestatd.service.d/restart.conf` on every selected hypervisor. The hdc-private copy at `clumps/infrastructure/proxmox/files/pvestatd.service.d/restart.conf` wins when it exists; otherwise the package file is used. Optional config (either `provision.pvestatd` or `provision.storage.pvestatd`, which the public schema already allows):
+
+```json
+"pvestatd": { "enabled": true, "drop_in": "files/pvestatd.service.d/restart.conf" }
+```
+
+Missing file or `enabled: false` skips the step and does not write a unit. `daemon-reload` runs only when the installed text differs. `systemctl start pvestatd` runs only when `is-active` is `inactive` or `failed`. A healthy daemon is left running, so the new policy applies the next time the process exits.
+
+## local-lvm-data nodes
+
+`/etc/pve/storage.cfg` is cluster-wide. When `local-lvm-data` is already defined, maintain sets its `nodes` line from config and does not create the storage, remove it, remove volumes, or shrink anything. Node list, first match wins:
+
+1. `provision.storage.targets[]` entry with `"storage": "local-lvm-data"` and `nodes`
+2. `provision.storage.local_lvm_data.nodes`
+3. `pve_node` of hosts whose `local_lvm.pools[].storage_id` is `local-lvm-data`
+
+Example (see [`config.example.json`](config.example.json)):
+
+```json
+{ "storage": "local-lvm-data", "type": "lvmthin", "nodes": ["pve-a", "pve-b", "pve-d"] }
+```
+
+The live command is `pvesm set local-lvm-data --nodes pve-a,pve-b,pve-d`, once, on one node that can SSH. If the storage section is absent, the step skips and does not create it. If the node set already matches, it reports unchanged. Missing config skips with `missing config`. An explicit `nodes` list on any storage target is kept; targets without `nodes` still use every cluster member (NAS shared storage). `--only storage` does not run local-lvm growth.
 
 ## Guest startup order
 

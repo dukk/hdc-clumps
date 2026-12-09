@@ -28,6 +28,12 @@ import {
 } from "./proxmox-replication-maintain.mjs";
 import { pveFormBody, pveJsonRequest, pveDataArray } from "./pve-http.mjs";
 import { resolveClusterPveProfile } from "./pve-version.mjs";
+import {
+  buildPve9NodeAffinityRule,
+  haFailbackMatches,
+  planHaIdPrune,
+  pve9ResourceFailback,
+} from "./proxmox-ha-rules.mjs";
 
 const HA_RULE_COMPARE_KEYS = ["type", "nodes", "resources", "strict", "comment"];
 
@@ -42,7 +48,7 @@ export const DEFAULT_HA_DEFAULTS = {
   group: "",
 };
 
-const HA_RESOURCE_COMPARE_KEYS = ["state", "group", "max_restart", "max_relocate", "comment"];
+const HA_RESOURCE_COMPARE_KEYS = ["state", "group", "max_restart", "max_relocate", "comment", "failback"];
 const HA_GROUP_COMPARE_KEYS = ["nodes", "restricted", "nofailback", "comment"];
 
 /** @param {unknown} v */
@@ -331,7 +337,7 @@ export function buildHaGroupBody(groupId, spec, hostToNode) {
  * @param {object} target
  * @param {ReturnType<typeof resolveHaSpec>} spec
  * @param {string} guestType
- * @param {{ omitGroup?: boolean }} [opts]
+ * @param {{ omitGroup?: boolean, failback?: 0 | 1 }} [opts]
  */
 export function buildHaResourceBody(target, spec, guestType, opts = {}) {
   const sid = haResourceSid(guestType, target.vmid);
@@ -345,6 +351,9 @@ export function buildHaResourceBody(target, spec, guestType, opts = {}) {
   };
   if (!opts.omitGroup && spec.group) {
     body.group = spec.group;
+  }
+  if (opts.failback !== undefined) {
+    body.failback = opts.failback ? 1 : 0;
   }
   return body;
 }
@@ -396,8 +405,13 @@ export function haGroupsMatch(desired, live) {
 export function haResourcesMatch(desired, live) {
   for (const key of HA_RESOURCE_COMPARE_KEYS) {
     if (key === "group" && desired.group === undefined) continue;
+    if (key === "failback" && desired.failback === undefined) continue;
     const dVal = desired[key];
     const lVal = live[key];
+    if (key === "failback") {
+      if (!haFailbackMatches(dVal, lVal)) return false;
+      continue;
+    }
     if (key === "max_restart" || key === "max_relocate") {
       if (String(dVal ?? "").trim() !== String(lVal ?? "").trim()) return false;
       continue;
@@ -435,15 +449,15 @@ export function buildHaNodeAffinityRuleBody(groupId, spec, hostToNode, resourceS
     .map((hostId) => hostToNode.get(hostId) ?? hostId)
     .filter(Boolean)
     .join(",");
-  const resources = [...resourceSids].sort().join(",");
-  return {
-    type: "node-affinity",
-    rule: groupId,
+  // PVE 9 node-affinity rules have no nofailback field. The flag is stored on each
+  // HA resource as failback (0 when the group sets nofailback).
+  return buildPve9NodeAffinityRule({
+    groupId,
     nodes,
-    resources,
-    strict: spec.restricted ? 1 : 0,
-    comment: spec.comment ?? `hdc-managed group ${groupId}`,
-  };
+    resourceSids,
+    restricted: spec.restricted,
+    comment: spec.comment,
+  });
 }
 
 /**
@@ -746,7 +760,11 @@ export async function runProxmoxHaMaintain(opts) {
       groupSet.add(String(row.sid));
 
       const resolvedTarget = { ...target, vmid };
-      const desired = buildHaResourceBody(resolvedTarget, target.ha, guestType, { omitGroup: useHaRules });
+      const groupSpec = haGroups[target.ha.group];
+      const desired = buildHaResourceBody(resolvedTarget, target.ha, guestType, {
+        omitGroup: useHaRules,
+        failback: useHaRules ? pve9ResourceFailback(groupSpec?.nofailback) : undefined,
+      });
       const sid = String(desired.sid);
       const live = liveResourcesBySid.get(sid);
 
@@ -931,9 +949,9 @@ export async function runProxmoxHaMaintain(opts) {
         const comment = typeof resource.comment === "string" ? resource.comment.trim() : "";
         if (!isHdcManagedHaComment(comment)) continue;
         if (desiredSids.has(sid)) continue;
-        log(`HA resource ${JSON.stringify(sid)} stale — will delete${dryRun ? " [dry-run]" : ""}.`);
+        log(`HA resource ${JSON.stringify(sid)} not in config — prune${dryRun ? " [dry-run]" : ""}.`);
         /** @type {Record<string, unknown>} */
-        const row = { sid, action: "delete", clusterKey, kind: "resource" };
+        const row = { sid, action: "prune", clusterKey, kind: "resource" };
         if (dryRun) {
           row.ok = true;
           results.push(row);
@@ -948,16 +966,101 @@ export async function runProxmoxHaMaintain(opts) {
             auth.rejectUnauthorized,
             undefined,
           );
-          log(`HA resource ${JSON.stringify(sid)} deleted.`);
+          log(`HA resource ${JSON.stringify(sid)} pruned.`);
           row.ok = true;
         } catch (e) {
           ok = false;
           const err = /** @type {Error} */ (e).message || String(e);
-          warn(`HA resource ${JSON.stringify(sid)} delete failed: ${err}`);
+          warn(`HA resource ${JSON.stringify(sid)} prune failed: ${err}`);
           row.ok = false;
           row.error = err;
         }
         results.push(row);
+      }
+
+      if (useHaRules) {
+        const desiredRuleIds = new Set(clusterGroups.map(([groupId]) => groupId));
+        const rulePlan = planHaIdPrune(liveRules, "rule", desiredRuleIds);
+        if (rulePlan.skip) {
+          log(`HA rules: ${rulePlan.reason}.`);
+        }
+        for (const stale of rulePlan.stale) {
+          const rule = stale.row;
+          const nodes = typeof rule.nodes === "string" ? rule.nodes : "";
+          const resources = typeof rule.resources === "string" ? rule.resources : "";
+          log(
+            `HA rule ${JSON.stringify(stale.id)} not in config — prune${dryRun ? " [dry-run]" : ""} (nodes ${nodes || "—"}; resources ${resources || "—"}).`,
+          );
+          /** @type {Record<string, unknown>} */
+          const row = {
+            rule: stale.id,
+            group: stale.id,
+            action: "prune",
+            clusterKey,
+            kind: "rule",
+            nodes,
+            resources,
+          };
+          if (dryRun) {
+            row.ok = true;
+            results.push(row);
+            continue;
+          }
+          try {
+            await pveJsonRequest(
+              "DELETE",
+              auth.host.apiBase,
+              `/cluster/ha/rules/${encodeURIComponent(stale.id)}`,
+              auth.authorization,
+              auth.rejectUnauthorized,
+              undefined,
+            );
+            log(`HA rule ${JSON.stringify(stale.id)} pruned.`);
+            row.ok = true;
+          } catch (e) {
+            ok = false;
+            const err = /** @type {Error} */ (e).message || String(e);
+            warn(`HA rule ${JSON.stringify(stale.id)} prune failed: ${err}`);
+            row.ok = false;
+            row.error = err;
+          }
+          results.push(row);
+        }
+      } else {
+        const desiredGroupIds = new Set(clusterGroups.map(([groupId]) => groupId));
+        const groupPlan = planHaIdPrune(liveGroups, "group", desiredGroupIds);
+        if (groupPlan.skip) {
+          log(`HA groups: ${groupPlan.reason}.`);
+        }
+        for (const stale of groupPlan.stale) {
+          log(`HA group ${JSON.stringify(stale.id)} not in config — prune${dryRun ? " [dry-run]" : ""}.`);
+          /** @type {Record<string, unknown>} */
+          const row = { group: stale.id, action: "prune", clusterKey, kind: "group" };
+          if (dryRun) {
+            row.ok = true;
+            results.push(row);
+            continue;
+          }
+          try {
+            await pveJsonRequest(
+              "DELETE",
+              auth.host.apiBase,
+              `/cluster/ha/groups/${encodeURIComponent(stale.id)}`,
+              auth.authorization,
+              auth.rejectUnauthorized,
+              undefined,
+            );
+            log(`HA group ${JSON.stringify(stale.id)} pruned.`);
+            row.ok = true;
+          } catch (e) {
+            ok = false;
+            const err = /** @type {Error} */ (e).message || String(e);
+            warn(`HA group ${JSON.stringify(stale.id)} prune failed: ${err}`);
+            row.ok = false;
+            row.error = err;
+          }
+          results.push(row);
+        }
       }
     }
   }

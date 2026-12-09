@@ -18,7 +18,7 @@
  * Bootstrap the local `hdc` user on Ubuntu/bootstrap hosts via `ubuntu maintain` or `users bootstrap-hdc` — not from this script.
  *
  * Flags:
- *   --dry-run              Report only; no SSH password changes or template downloads
+ *   --dry-run              Report only; no host mutations and no Discord (or other) notification
  *   --no-download          Do not auto-download missing LXC ostemplates
  *   --no-build-qemu        Do not build missing QEMU templates from cloud images
  *   --no-prune             Do not remove unsupported Ubuntu LXC/QEMU templates
@@ -28,6 +28,8 @@
  *   --skip-notifications     Skip notification target/matcher ensure (provision.notifications)
  *   --skip-replication       Skip storage replication job ensure (provision.replication)
  *   --skip-ha                Skip HA group/resource ensure (provision.ha)
+ *   --skip-pvestatd          Skip pvestatd restart drop-in
+ *   --only <scopes>          Run only these steps (comma list: ha, storage, pvestatd). Other steps are skipped. Prune stays inside the selected scope.
  *   --skip-startup           Skip guest startup order ensure (provision.startup)
  *   --skip-local-lvm         Skip local-lvm extend and extra-disk pools
  *   --skip-api-token         Skip hdc API token role/ACL ensure (pveum over SSH)
@@ -68,6 +70,17 @@ import { CliExit } from "hdc/cli/lib/cli-exit.mjs";
 import { repoRoot } from "hdc/cli/paths.mjs";
 import { createVaultAccess, vaultDepsFromCli } from "hdc/cli/lib/vault-access.mjs";
 import { maybeNotifyOpsDiscordFromProxmoxMaintain } from "hdc/cli/lib/ops-discord-notify.mjs";
+import {
+  PROXMOX_MAINTAIN_USAGE,
+  maintainPruneEnabled,
+  maintainReportShouldNotify,
+  maintainStepSkipped,
+  validateProxmoxMaintainArgv,
+} from "../lib/proxmox-maintain-argv.mjs";
+import { createProxmoxNodeExec } from "../lib/proxmox-node-exec.mjs";
+import { loadPvestatdDropInFromDisk } from "../lib/proxmox-pvestatd-file.mjs";
+import { runProxmoxPvestatdMaintain, selectedPveNodes } from "../lib/proxmox-pvestatd-maintain.mjs";
+import { loadProxmoxPackageConfig } from "../lib/proxmox-package-config.mjs";
 import {
   hostOsRebootWaitMsFromConfig,
   runProxmoxHostOsMaintain,
@@ -187,6 +200,17 @@ function flagValueFromArgv(argv, flag) {
 
 async function main() {
   const argv = process.argv.slice(2);
+  const argvCheck = validateProxmoxMaintainArgv(argv);
+  if (!argvCheck.ok) {
+    const msg = `refusing to run: ${argvCheck.errors.join("; ")}. Usage: ${PROXMOX_MAINTAIN_USAGE}`;
+    errout.write(`[proxmox] maintain: ${msg}\n`);
+    process.stdout.write(
+      `${JSON.stringify({ ok: false, target: "proxmox", verb: "maintain", message: msg }, null, 2)}\n`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+  const onlyScopes = argvCheck.only;
 
   try {
     const { maybeRunProxmoxThinOvermapReclaim } = await import("../lib/proxmox-thin-overmap-reclaim.mjs");
@@ -268,31 +292,80 @@ async function main() {
   const noDownload = argv.includes("--no-download");
   const noBuildQemu = argv.includes("--no-build-qemu");
   const noPrune = argv.includes("--no-prune");
+  const skipPvestatd = argv.includes("--skip-pvestatd");
   const reportPathArg = reportPathFromArgv(argv);
+
+  /**
+   * @param {string} step
+   * @param {boolean} [flagSkip]
+   */
+  function stepSkipped(step, flagSkip = false) {
+    return maintainStepSkipped(step, flagSkip, onlyScopes);
+  }
+
+  /**
+   * @param {string} step
+   * @param {string} flagName
+   */
+  function becauseSkipped(step, flagName) {
+    if (onlyScopes && !onlyScopes.has(step)) return `--only ${[...onlyScopes].join(",")}`;
+    return flagName;
+  }
+
+  /**
+   * @param {string} step
+   */
+  function pruneFor(step) {
+    return maintainPruneEnabled(step, { only: onlyScopes, noPrune });
+  }
 
   const reportCtx = createMaintainReportContext(argv);
   reportCtx.downHosts = downHostIdsFromConfig(clumpRoot);
 
   errout.write("[proxmox] maintain: starting (stderr log).\n");
+  if (onlyScopes) {
+    log(`scoped run --only ${[...onlyScopes].join(",")} (other steps skipped).`);
+  }
+  if (dryRun) {
+    log("dry-run: no host mutations and no Discord or other notifier.");
+  }
 
   let exitCode = 0;
   const deps = createNodeCliDeps();
   const vault = createVaultAccess(vaultDepsFromCli(deps));
 
   const needsVault =
-    !skipTemplates ||
-    !skipStorage ||
-    !skipBackups ||
-    !skipReplication ||
-    !skipHa ||
-    !skipStartup ||
-    !skipGuestTags ||
-    !skipSshKeys ||
-    !skipApiToken ||
-    !skipServiceAccounts ||
-    !skipLoadReport ||
-    expandGuestRootfs ||
-    !noReport;
+    !stepSkipped("templates", skipTemplates) ||
+    !stepSkipped("storage", skipStorage) ||
+    !stepSkipped("backups", skipBackups) ||
+    !stepSkipped("replication", skipReplication) ||
+    !stepSkipped("ha", skipHa) ||
+    !stepSkipped("startup", skipStartup) ||
+    !stepSkipped("guest-tags", skipGuestTags) ||
+    !stepSkipped("ssh-keys", skipSshKeys) ||
+    !stepSkipped("api-token", skipApiToken) ||
+    !stepSkipped("service-accounts", skipServiceAccounts) ||
+    !stepSkipped("load-report", skipLoadReport) ||
+    (expandGuestRootfs && !stepSkipped("guest-rootdisk", false)) ||
+    (!noReport && !onlyScopes);
+
+  /** @type {ReturnType<typeof createProxmoxNodeExec> | null | undefined} */
+  let nodeExec;
+  function sshExec() {
+    if (nodeExec !== undefined) return nodeExec;
+    try {
+      const loaded = loadProxmoxPackageConfig(clumpRoot);
+      nodeExec = createProxmoxNodeExec({
+        cfg: loaded.data,
+        env: deps.env,
+        spawnSync: deps.spawnSync,
+      });
+    } catch (e) {
+      warn(`SSH exec: ${/** @type {Error} */ (e).message || e}`);
+      nodeExec = null;
+    }
+    return nodeExec;
+  }
 
   try {
     if (needsVault) {
@@ -307,7 +380,7 @@ async function main() {
       }
     }
 
-    if (!skipSshKeys) {
+    if (!stepSkipped("ssh-keys", skipSshKeys)) {
       try {
         const sshResult = await runProxmoxSshKeysMaintain({
           clumpRoot,
@@ -346,11 +419,11 @@ async function main() {
         id: "ssh-keys",
         title: "SSH public keys",
         ran: false,
-        skipReason: "--skip-ssh-keys",
+        skipReason: becauseSkipped("ssh-keys", "--skip-ssh-keys"),
       });
     }
 
-    if (!skipApiToken) {
+    if (!stepSkipped("api-token", skipApiToken)) {
       try {
         const tokenResult = await runProxmoxApiTokenMaintain({
           clumpRoot,
@@ -390,11 +463,11 @@ async function main() {
         id: "api-token",
         title: "API token ACL",
         ran: false,
-        skipReason: "--skip-api-token",
+        skipReason: becauseSkipped("api-token", "--skip-api-token"),
       });
     }
 
-    if (!skipServiceAccounts) {
+    if (!stepSkipped("service-accounts", skipServiceAccounts)) {
       try {
         const saResult = await runProxmoxServiceAccountMaintain({
           clumpRoot,
@@ -435,11 +508,11 @@ async function main() {
         id: "service-accounts",
         title: "Service account users/tokens",
         ran: false,
-        skipReason: "--skip-service-accounts",
+        skipReason: becauseSkipped("service-accounts", "--skip-service-accounts"),
       });
     }
 
-    if (!skipTemplates) {
+    if (!stepSkipped("templates", skipTemplates)) {
       try {
         const result = await runProxmoxMaintainTemplates({
           clumpRoot,
@@ -448,7 +521,7 @@ async function main() {
           vault,
           downloadMissing: !noDownload,
           buildQemuTemplate: !noBuildQemu,
-          pruneUnsupported: !noPrune,
+          pruneUnsupported: pruneFor("templates"),
           dryRun,
         });
         if (!result.ok) exitCode = 1;
@@ -484,11 +557,11 @@ async function main() {
         id: "templates",
         title: "Ubuntu LTS templates",
         ran: false,
-        skipReason: "--skip-templates",
+        skipReason: becauseSkipped("templates", "--skip-templates"),
       });
     }
 
-    if (!skipStorage) {
+    if (!stepSkipped("storage", skipStorage)) {
       try {
         const storageResult = await runProxmoxStorageMaintain({
           clumpRoot,
@@ -496,13 +569,26 @@ async function main() {
           warn,
           vault,
           dryRun,
+          exec: sshExec(),
         });
         if (!storageResult.ok) exitCode = 1;
+        /** @type {string[]} */
+        const storageNotes = [];
+        const nodeRows = storageResult.nodes?.results;
+        if (Array.isArray(nodeRows)) {
+          for (const row of nodeRows) {
+            if (!row || typeof row !== "object") continue;
+            const action = typeof row.action === "string" ? row.action : "?";
+            const command = typeof row.command === "string" ? row.command : "";
+            storageNotes.push(`local-lvm-data ${action}${command ? ` ${command}` : ""}`);
+          }
+        }
         recordStep(reportCtx, {
           id: "storage",
-          title: "NAS storage ensure",
+          title: "NAS storage and local-lvm-data nodes",
           ran: true,
           ok: storageResult.ok,
+          notes: storageNotes.length ? storageNotes : undefined,
         });
       } catch (e) {
         if (e instanceof CliExit) {
@@ -513,7 +599,7 @@ async function main() {
         }
         recordStep(reportCtx, {
           id: "storage",
-          title: "NAS storage ensure",
+          title: "NAS storage and local-lvm-data nodes",
           ran: true,
           ok: false,
           notes: [String(/** @type {Error} */ (e).message || e)],
@@ -522,13 +608,85 @@ async function main() {
     } else {
       recordStep(reportCtx, {
         id: "storage",
-        title: "NAS storage ensure",
+        title: "NAS storage and local-lvm-data nodes",
         ran: false,
-        skipReason: "--skip-storage",
+        skipReason: becauseSkipped("storage", "--skip-storage"),
       });
     }
 
-    if (!skipNotifications) {
+    if (!stepSkipped("pvestatd", skipPvestatd)) {
+      try {
+        let pveCfg = null;
+        try {
+          pveCfg = loadProxmoxPackageConfig(clumpRoot).data;
+        } catch (e) {
+          const msg = /** @type {Error} */ (e).message || String(e);
+          if (!msg.includes("Missing")) throw e;
+          log("pvestatd: missing config — skip.");
+        }
+        if (!pveCfg) {
+          recordStep(reportCtx, {
+            id: "pvestatd",
+            title: "pvestatd restart drop-in",
+            ran: false,
+            skipReason: "missing config",
+          });
+        } else {
+          const drop = loadPvestatdDropInFromDisk(clumpRoot, pveCfg, deps.env);
+          log(`pvestatd drop-in source: ${drop.source}.`);
+          const pveResult = await runProxmoxPvestatdMaintain({
+            cfg: pveCfg,
+            nodes: selectedPveNodes(pveCfg),
+            dropInText: drop.text,
+            dropInSource: drop.source,
+            exec: sshExec(),
+            dryRun,
+            log,
+            warn,
+          });
+          if (!pveResult.ok) exitCode = 1;
+          /** @type {string[]} */
+          const pveNotes = [];
+          for (const row of pveResult.results ?? []) {
+            const node = typeof row.node === "string" ? row.node : "?";
+            const action = typeof row.action === "string" ? row.action : "?";
+            const planned = Array.isArray(row.planned) ? row.planned.join(",") : "";
+            pveNotes.push(`${node} ${action}${planned ? ` (${planned})` : ""}`);
+          }
+          recordStep(reportCtx, {
+            id: "pvestatd",
+            title: "pvestatd restart drop-in",
+            ran: pveResult.skipped !== true,
+            ok: pveResult.skipped ? null : pveResult.ok,
+            skipReason: pveResult.skipped ? "drop-in missing or disabled" : undefined,
+            notes: pveNotes.length ? pveNotes : undefined,
+          });
+        }
+      } catch (e) {
+        if (e instanceof CliExit) {
+          exitCode = exitCode || e.code;
+        } else {
+          log(`pvestatd maintain fatal: ${/** @type {Error} */ (e).stack || e}`);
+          exitCode = 1;
+        }
+        recordStep(reportCtx, {
+          id: "pvestatd",
+          title: "pvestatd restart drop-in",
+          ran: true,
+          ok: false,
+          notes: [String(/** @type {Error} */ (e).message || e)],
+        });
+      }
+    } else {
+      recordStep(reportCtx, {
+        id: "pvestatd",
+        title: "pvestatd restart drop-in",
+        ran: false,
+        skipReason: becauseSkipped("pvestatd", "--skip-pvestatd"),
+      });
+    }
+
+    if (!stepSkipped("notifications", skipNotifications)) {
       try {
         const notificationsResult = await runProxmoxNotificationsMaintain({
           clumpRoot,
@@ -574,11 +732,11 @@ async function main() {
         id: "notifications",
         title: "Backup failure notifications",
         ran: false,
-        skipReason: "--skip-notifications",
+        skipReason: becauseSkipped("notifications", "--skip-notifications"),
       });
     }
 
-    if (!skipBackups) {
+    if (!stepSkipped("backups", skipBackups)) {
       try {
         const backupResult = await runProxmoxBackupMaintain({
           clumpRoot,
@@ -586,7 +744,7 @@ async function main() {
           log,
           warn,
           dryRun,
-          prune: !noPrune,
+          prune: pruneFor("backups"),
           vault,
         });
         if (!backupResult.ok) exitCode = 1;
@@ -631,11 +789,11 @@ async function main() {
         id: "backups",
         title: "Scheduled backup jobs",
         ran: false,
-        skipReason: "--skip-backups",
+        skipReason: becauseSkipped("backups", "--skip-backups"),
       });
     }
 
-    if (!skipBackupVerify) {
+    if (!stepSkipped("backup-verify", skipBackupVerify)) {
       try {
         const verifyResult = await runProxmoxBackupVerify({
           clumpRoot,
@@ -679,11 +837,11 @@ async function main() {
         id: "backup-verify",
         title: "Backup freshness (last run status/age)",
         ran: false,
-        skipReason: "--skip-backup-verify",
+        skipReason: becauseSkipped("backup-verify", "--skip-backup-verify"),
       });
     }
 
-    if (!skipReplication) {
+    if (!stepSkipped("replication", skipReplication)) {
       try {
         const replicationResult = await runProxmoxReplicationMaintain({
           clumpRoot,
@@ -691,7 +849,7 @@ async function main() {
           log,
           warn,
           dryRun,
-          prune: !noPrune,
+          prune: pruneFor("replication"),
           vault,
         });
         if (!replicationResult.ok) exitCode = 1;
@@ -733,11 +891,11 @@ async function main() {
         id: "replication",
         title: "Storage replication jobs",
         ran: false,
-        skipReason: "--skip-replication",
+        skipReason: becauseSkipped("replication", "--skip-replication"),
       });
     }
 
-    if (!skipHa) {
+    if (!stepSkipped("ha", skipHa)) {
       try {
         const haResult = await runProxmoxHaMaintain({
           clumpRoot,
@@ -745,7 +903,7 @@ async function main() {
           log,
           warn,
           dryRun,
-          prune: !noPrune,
+          prune: pruneFor("ha"),
           vault,
         });
         if (!haResult.ok) exitCode = 1;
@@ -755,8 +913,8 @@ async function main() {
           const kind = typeof row.kind === "string" ? row.kind : "resource";
           const action = typeof row.action === "string" ? row.action : "?";
           const status = row.ok === false ? "failed" : action;
-          if (kind === "group") {
-            haNotes.push(`group=${row.group ?? "?"} ${status}`);
+          if (kind === "group" || kind === "rule") {
+            haNotes.push(`${kind}=${row.group ?? row.rule ?? "?"} ${status}`);
           } else {
             haNotes.push(`${row.systemId ?? row.sid ?? "?"} sid=${row.sid ?? "?"} ${status}`);
           }
@@ -788,11 +946,11 @@ async function main() {
         id: "ha",
         title: "HA groups and resources",
         ran: false,
-        skipReason: "--skip-ha",
+        skipReason: becauseSkipped("ha", "--skip-ha"),
       });
     }
 
-    if (!skipStartup) {
+    if (!stepSkipped("startup", skipStartup)) {
       try {
         const startupResult = await runProxmoxGuestStartupMaintain({
           clumpRoot,
@@ -845,11 +1003,11 @@ async function main() {
         id: "guest-startup",
         title: "Guest startup order",
         ran: false,
-        skipReason: "--skip-startup",
+        skipReason: becauseSkipped("startup", "--skip-startup"),
       });
     }
 
-    if (!skipGuestTags) {
+    if (!stepSkipped("guest-tags", skipGuestTags)) {
       try {
         const tagsResult = await runProxmoxGuestTagsMaintain({
           clumpRoot,
@@ -897,11 +1055,11 @@ async function main() {
         id: "guest-tags",
         title: "Guest package tags",
         ran: false,
-        skipReason: "--skip-guest-tags",
+        skipReason: becauseSkipped("guest-tags", "--skip-guest-tags"),
       });
     }
 
-    if (!skipLocalLvm) {
+    if (!stepSkipped("local-lvm", skipLocalLvm)) {
       try {
         const localLvmResult = await runProxmoxLocalLvmMaintain({
           clumpRoot,
@@ -965,11 +1123,11 @@ async function main() {
         id: "local-lvm",
         title: "Local LVM extend and extra pools",
         ran: false,
-        skipReason: "--skip-local-lvm",
+        skipReason: becauseSkipped("local-lvm", "--skip-local-lvm"),
       });
     }
 
-    if (!skipOsUpdates) {
+    if (!stepSkipped("host-os", skipOsUpdates)) {
       let rebootWaitMs = 5 * 60 * 1000;
       try {
         const { data: cfg } = loadClumpConfigFromClumpRoot(clumpRoot, {
@@ -1012,11 +1170,11 @@ async function main() {
         id: "host-os",
         title: "Host OS updates",
         ran: false,
-        skipReason: "--skip-os-updates",
+        skipReason: becauseSkipped("host-os", "--skip-os-updates"),
       });
     }
 
-    if (!skipMailRelay) {
+    if (!stepSkipped("mail-relay", skipMailRelay)) {
       try {
         const mailResult = await runProxmoxMailRelayMaintain({
           clumpRoot,
@@ -1050,11 +1208,11 @@ async function main() {
         id: "mail-relay",
         title: "Postfix satellite (mail relay)",
         ran: false,
-        skipReason: "--skip-mail-relay",
+        skipReason: becauseSkipped("mail-relay", "--skip-mail-relay"),
       });
     }
 
-    if (!skipOemLicense) {
+    if (!stepSkipped("oem-license", skipOemLicense)) {
       try {
         const oemResult = await runProxmoxOemWindowsLicenseReport({
           clumpRoot,
@@ -1088,11 +1246,11 @@ async function main() {
         id: "oem-license",
         title: "OEM Windows license (SLIC/MSDM)",
         ran: false,
-        skipReason: "--skip-oem-license",
+        skipReason: becauseSkipped("oem-license", "--skip-oem-license"),
       });
     }
 
-    if (!skipGuestAgent) {
+    if (!stepSkipped("guest-agent", skipGuestAgent)) {
       try {
         const gaResult = await runProxmoxQemuGuestAgentReport({
           clumpRoot,
@@ -1127,11 +1285,11 @@ async function main() {
         id: "guest-agent",
         title: "QEMU guest agent",
         ran: false,
-        skipReason: "--skip-guest-agent",
+        skipReason: becauseSkipped("guest-agent", "--skip-guest-agent"),
       });
     }
 
-    if (expandGuestRootfs) {
+    if (expandGuestRootfs && !stepSkipped("guest-rootdisk", false)) {
       /** @type {Record<string, string>} */
       const guestRootdiskFlags = {};
       if (guestRootfsThreshold !== undefined) {
@@ -1177,11 +1335,11 @@ async function main() {
         id: "guest-rootdisk",
         title: "Guest root disk expansion",
         ran: false,
-        skipReason: "pass --expand-guest-rootfs to run",
+        skipReason: becauseSkipped("guest-rootdisk", "pass --expand-guest-rootfs to run"),
       });
     }
 
-    if (!skipHostFirewall) {
+    if (!stepSkipped("host-firewall", skipHostFirewall)) {
       try {
         const hfResult = await runProxmoxHostFirewallMaintain({
           clumpRoot,
@@ -1215,11 +1373,11 @@ async function main() {
         id: "host-firewall",
         title: "Host firewall (SSH/8006)",
         ran: false,
-        skipReason: "--skip-host-firewall",
+        skipReason: becauseSkipped("host-firewall", "--skip-host-firewall"),
       });
     }
 
-    if (!skipGuestFirewall) {
+    if (!stepSkipped("guest-firewall", skipGuestFirewall)) {
       try {
         const gfResult = await runProxmoxGuestFirewallMaintain({
           clumpRoot,
@@ -1254,11 +1412,11 @@ async function main() {
         id: "guest-firewall",
         title: "Guest firewall (managed vmids)",
         ran: false,
-        skipReason: "--skip-guest-firewall",
+        skipReason: becauseSkipped("guest-firewall", "--skip-guest-firewall"),
       });
     }
 
-    if (!skipLoadReport) {
+    if (!stepSkipped("load-report", skipLoadReport)) {
       try {
         const loadResult = await runProxmoxHostLoadReport({
           clumpRoot,
@@ -1294,14 +1452,14 @@ async function main() {
         id: "load-report",
         title: "Configured load report (stderr)",
         ran: false,
-        skipReason: "--skip-load-report",
+        skipReason: becauseSkipped("load-report", "--skip-load-report"),
       });
     }
   } finally {
     reportCtx.exitCode = exitCode;
 
     if (!noReport) {
-      if (!reportCtx.capacity) {
+      if (!reportCtx.capacity && !onlyScopes) {
         try {
           reportCtx.capacity = await collectProxmoxCapacityReport({
             clumpRoot,
@@ -1327,7 +1485,7 @@ async function main() {
       } catch (e) {
         warn(`Failed to write maintain report: ${/** @type {Error} */ (e).message || e}`);
       }
-    } else {
+    } else if (maintainReportShouldNotify(reportCtx)) {
       maybeNotifyOpsDiscordFromProxmoxMaintain(reportCtx);
     }
   }
