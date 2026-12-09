@@ -154,6 +154,7 @@
           "comment": "DNS guests (BIND, Pi-hole) on hypervisor-b/c"
         }
       },
+      "prune_rules": ["prefer-pve-c"],
       "defaults": {
         "group": "hdc-dns",
         "max_restart": 3,

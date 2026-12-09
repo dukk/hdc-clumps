@@ -182,6 +182,7 @@ Flags: `--skip-replication`, `--dry-run`, `--no-prune`.
   "groups": {
     "hdc-dns": { "nodes": ["pve-b", "pve-c"] }
   },
+  "prune_rules": ["prefer-pve-c"],
   "defaults": {
     "group": "hdc-dns",
     "max_restart": 3,
@@ -201,9 +202,15 @@ Guests with HA should also have replication configured (maintain warns otherwise
 
 On **Proxmox VE 9+**, hdc uses **node-affinity rules** (`/cluster/ha/rules`) instead of legacy HA groups. HA resources are registered without a `group` field; the rule lists all managed resource sids. The rules API has no `nofailback` property. A group `nofailback: true` is written as `failback: 0` on each HA resource in that group (PVE's default `failback` is `1`, which fails back). The rule body does not include `nofailback`.
 
-Prune (default; `--no-prune` to skip) removes hdc-managed HA resources that are no longer in config, and removes HA rules (or legacy groups) whose id is not in `provision.ha.groups`. A stale rule such as `prefer-pve-c` is deleted when that id is absent from config. `--only ha` does this even when no deployment is an HA member and `provision.ha.groups` is empty: every hdc-managed HA resource and every rule that is not in config is planned for removal. A full maintain without `--only` still skips that completely empty case. Dry-run prints one line per removal and does not call DELETE:
+PVE 9 rejects an HA rule with no resources, and deleting a rule's last resource deletes the rule. Maintain never creates or updates a rule (or legacy group) whose desired member list is empty. It logs `skip rule <id>: no members`. If that rule still exists, it is planned for removal after resource removals. A missing rule (HTTP 404 after the auto-delete) is success. The next run does not recreate the empty rule.
+
+Prune (default; `--no-prune` to skip) removes hdc-managed HA resources that are no longer in config. HA rules and legacy groups are removed only when their comment is the marker hdc writes by default, `hdc-managed group <id>` (any comment that starts with `hdc-managed`). A custom `comment` on the group is not that marker. Live rules without the marker are left and logged as `leave unmanaged rule <id>`.
+
+`provision.ha.prune_rules` is an optional array of rule id strings. Each id is deleted when it is absent from `provision.ha.groups`, even if the live rule has no hdc-managed comment. A legacy rule such as `prefer-pve-c` needs to be listed there. Ids that are still in `groups` are not deleted by this list. Maintain reads the array from config. The JSON schema `provision_ha` in the sibling hdc repo (`apps/hdc-cli/schema/proxmox.config.schema.json`) still needs a `prune_rules` property (array of unique strings) before a strict schema check accepts the key. `--only ha` still prunes when no deployment is an HA member. A full maintain without `--only` still skips the case where both the target list and the group map are empty. Resource removals run before rule updates and deletes. Dry-run prints the skip, leave, and removal lines and does not call DELETE:
 
 ```text
+skip rule hdc-dns: no members
+leave unmanaged rule operator-affinity
 would remove ha resource vm:101
 would remove rule prefer-pve-c
 ```

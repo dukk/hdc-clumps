@@ -33,9 +33,12 @@ import {
   buildPve9NodeAffinityRule,
   haFailbackMatches,
   haMaintainSkipsEmptyConfig,
-  planHaIdPrune,
+  haPruneRuleIdsFromConfig,
+  hdcManagedRuleComment,
   planHaResourcePrune,
+  planHaRuleOps,
   pve9ResourceFailback,
+  sequenceHaClusterMutations,
 } from "./proxmox-ha-rules.mjs";
 
 const HA_RULE_COMPARE_KEYS = ["type", "nodes", "resources", "strict", "comment"];
@@ -332,7 +335,7 @@ export function buildHaGroupBody(groupId, spec, hostToNode) {
     nodes,
     restricted: spec.restricted ? 1 : 0,
     nofailback: spec.nofailback ? 1 : 0,
-    comment: spec.comment ?? `hdc-managed group ${groupId}`,
+    comment: spec.comment ?? hdcManagedRuleComment(groupId),
   };
 }
 
@@ -828,26 +831,198 @@ export async function runProxmoxHaMaintain(opts) {
       results.push(row);
     }
 
-    for (const [groupId, groupSpec] of clusterGroups) {
-      const resourceSids = [...(sidsByGroup.get(groupId) ?? [])];
-      /** @type {Record<string, unknown>} */
-      const row = { group: groupId, clusterKey, kind: useHaRules ? "rule" : "group" };
+    const idKey = useHaRules ? "rule" : "group";
+    const ruleOps = planHaRuleOps({
+      groups: clusterGroups.map(([groupId]) => ({
+        id: groupId,
+        resourceSids: [...(sidsByGroup.get(groupId) ?? [])],
+      })),
+      liveRows: useHaRules ? liveRules : liveGroups,
+      idKey,
+      pruneRuleIds: haPruneRuleIdsFromConfig(cfg),
+      prune,
+    });
+    for (const op of ruleOps) {
+      if (op.action !== "skip" && op.action !== "leave") continue;
+      if (op.message) log(op.message);
+      results.push({
+        group: op.id,
+        action: op.action,
+        clusterKey,
+        kind: idKey,
+        ok: true,
+      });
+    }
 
-      if (useHaRules) {
-        const desired = buildHaNodeAffinityRuleBody(groupId, groupSpec, hostToNode, resourceSids);
-        const live = liveRulesById.get(groupId);
-        if (live && haNodeAffinityRulesMatch(desired, live)) {
-          log(`HA rule ${JSON.stringify(groupId)} OK (${resourceSids.length} resource(s)).`);
+    const resourceRemovals = prune
+      ? planHaResourcePrune(liveResources, desiredSids).map((item) => ({
+          kind: item.kind,
+          id: item.id,
+        }))
+      : [];
+    const mutationSeq = sequenceHaClusterMutations(resourceRemovals, ruleOps);
+
+    /**
+     * @param {{ kind: string, id: string }} item
+     */
+    const removeHaObject = async (item) => {
+      const path =
+        item.kind === "rule"
+          ? `/cluster/ha/rules/${encodeURIComponent(item.id)}`
+          : item.kind === "group"
+            ? `/cluster/ha/groups/${encodeURIComponent(item.id)}`
+            : `/cluster/ha/resources/${encodeURIComponent(item.id)}`;
+      await pveJsonRequest(
+        "DELETE",
+        auth.host.apiBase,
+        path,
+        auth.authorization,
+        auth.rejectUnauthorized,
+        undefined,
+      );
+    };
+
+    /**
+     * @param {{ ok: boolean, results: Record<string, unknown>[] }} applied
+     */
+    const recordRemovals = (applied) => {
+      if (!applied.ok) ok = false;
+      for (const row of applied.results) {
+        results.push({
+          sid: row.kind === "resource" ? row.id : undefined,
+          rule: row.kind === "rule" ? row.id : undefined,
+          group: row.kind === "resource" || row.kind === "rule" ? undefined : row.id,
+          action: "prune",
+          clusterKey,
+          kind: row.kind,
+          ok: row.ok,
+          dryRun: row.dryRun,
+          error: row.error,
+          alreadyGone: row.alreadyGone,
+          nodes: row.nodes,
+          resources: row.resources,
+        });
+      }
+    };
+
+    let seqCursor = 0;
+    while (seqCursor < mutationSeq.length) {
+      const phase = mutationSeq[seqCursor].phase;
+      /** @type {typeof mutationSeq} */
+      const batch = [];
+      while (seqCursor < mutationSeq.length && mutationSeq[seqCursor].phase === phase) {
+        batch.push(mutationSeq[seqCursor]);
+        seqCursor += 1;
+      }
+
+      if (phase === "resource-remove" || phase === "rule-remove") {
+        const removals = batch.map((step) => {
+          const live =
+            step.kind === "rule"
+              ? liveRulesById.get(step.id)
+              : step.kind === "group"
+                ? liveGroupsById.get(step.id)
+                : undefined;
+          return {
+            kind: step.kind,
+            id: step.id,
+            nodes: live && typeof live.nodes === "string" ? live.nodes : "",
+            resources: live && typeof live.resources === "string" ? live.resources : "",
+          };
+        });
+        const applied = await applyHaRemovals({
+          dryRun,
+          log,
+          warn,
+          removals,
+          remove: removeHaObject,
+        });
+        recordRemovals(applied);
+        continue;
+      }
+
+      for (const step of batch) {
+        const groupId = step.id;
+        const groupSpec = haGroups[groupId];
+        const resourceSids = [...(sidsByGroup.get(groupId) ?? [])];
+        /** @type {Record<string, unknown>} */
+        const row = { group: groupId, clusterKey, kind: useHaRules ? "rule" : "group" };
+
+        if (useHaRules) {
+          const desired = buildHaNodeAffinityRuleBody(groupId, groupSpec, hostToNode, resourceSids);
+          const live = liveRulesById.get(groupId);
+          if (live && haNodeAffinityRulesMatch(desired, live)) {
+            log(`HA rule ${JSON.stringify(groupId)} OK (${resourceSids.length} resource(s)).`);
+            row.ok = true;
+            row.action = "unchanged";
+            results.push(row);
+            continue;
+          }
+          if (live) {
+            log(`HA rule ${JSON.stringify(groupId)} differs — will update${dryRun ? " [dry-run]" : ""}.`);
+            row.action = "update";
+          } else {
+            log(`HA rule ${JSON.stringify(groupId)} missing — will create${dryRun ? " [dry-run]" : ""}.`);
+            row.action = "create";
+          }
+          if (dryRun) {
+            row.ok = true;
+            results.push(row);
+            continue;
+          }
+          try {
+            /** @type {Record<string, string | number>} */
+            const body = { ...desired };
+            if (live && typeof live.digest === "string") {
+              body.digest = live.digest;
+            }
+            const form = pveFormBody(body);
+            if (live) {
+              await pveJsonRequest(
+                "PUT",
+                auth.host.apiBase,
+                `/cluster/ha/rules/${encodeURIComponent(groupId)}`,
+                auth.authorization,
+                auth.rejectUnauthorized,
+                form,
+              );
+            } else {
+              await pveJsonRequest(
+                "POST",
+                auth.host.apiBase,
+                "/cluster/ha/rules",
+                auth.authorization,
+                auth.rejectUnauthorized,
+                form,
+              );
+            }
+            log(`HA rule ${JSON.stringify(groupId)} ${live ? "updated" : "created"}.`);
+            row.ok = true;
+          } catch (e) {
+            ok = false;
+            const err = /** @type {Error} */ (e).message || String(e);
+            warn(`HA rule ${JSON.stringify(groupId)} failed: ${err}`);
+            row.ok = false;
+            row.error = err;
+          }
+          results.push(row);
+          continue;
+        }
+
+        const desired = buildHaGroupBody(groupId, groupSpec, hostToNode);
+        const live = liveGroupsById.get(groupId);
+        if (live && haGroupsMatch(desired, live)) {
+          log(`HA group ${JSON.stringify(groupId)} OK.`);
           row.ok = true;
           row.action = "unchanged";
           results.push(row);
           continue;
         }
         if (live) {
-          log(`HA rule ${JSON.stringify(groupId)} differs — will update${dryRun ? " [dry-run]" : ""}.`);
+          log(`HA group ${JSON.stringify(groupId)} differs — will update${dryRun ? " [dry-run]" : ""}.`);
           row.action = "update";
         } else {
-          log(`HA rule ${JSON.stringify(groupId)} missing — will create${dryRun ? " [dry-run]" : ""}.`);
+          log(`HA group ${JSON.stringify(groupId)} missing — will create${dryRun ? " [dry-run]" : ""}.`);
           row.action = "create";
         }
         if (dryRun) {
@@ -856,17 +1031,12 @@ export async function runProxmoxHaMaintain(opts) {
           continue;
         }
         try {
-          /** @type {Record<string, string | number>} */
-          const body = { ...desired };
-          if (live && typeof live.digest === "string") {
-            body.digest = live.digest;
-          }
-          const form = pveFormBody(body);
+          const form = pveFormBody(desired);
           if (live) {
             await pveJsonRequest(
               "PUT",
               auth.host.apiBase,
-              `/cluster/ha/rules/${encodeURIComponent(groupId)}`,
+              `/cluster/ha/groups/${encodeURIComponent(groupId)}`,
               auth.authorization,
               auth.rejectUnauthorized,
               form,
@@ -875,143 +1045,22 @@ export async function runProxmoxHaMaintain(opts) {
             await pveJsonRequest(
               "POST",
               auth.host.apiBase,
-              "/cluster/ha/rules",
+              "/cluster/ha/groups",
               auth.authorization,
               auth.rejectUnauthorized,
               form,
             );
           }
-          log(`HA rule ${JSON.stringify(groupId)} ${live ? "updated" : "created"}.`);
+          log(`HA group ${JSON.stringify(groupId)} ${live ? "updated" : "created"}.`);
           row.ok = true;
         } catch (e) {
           ok = false;
           const err = /** @type {Error} */ (e).message || String(e);
-          warn(`HA rule ${JSON.stringify(groupId)} failed: ${err}`);
+          warn(`HA group ${JSON.stringify(groupId)} failed: ${err}`);
           row.ok = false;
           row.error = err;
         }
         results.push(row);
-        continue;
-      }
-
-      const desired = buildHaGroupBody(groupId, groupSpec, hostToNode);
-      const live = liveGroupsById.get(groupId);
-      if (live && haGroupsMatch(desired, live)) {
-        log(`HA group ${JSON.stringify(groupId)} OK.`);
-        row.ok = true;
-        row.action = "unchanged";
-        results.push(row);
-        continue;
-      }
-      if (live) {
-        log(`HA group ${JSON.stringify(groupId)} differs — will update${dryRun ? " [dry-run]" : ""}.`);
-        row.action = "update";
-      } else {
-        log(`HA group ${JSON.stringify(groupId)} missing — will create${dryRun ? " [dry-run]" : ""}.`);
-        row.action = "create";
-      }
-      if (dryRun) {
-        row.ok = true;
-        results.push(row);
-        continue;
-      }
-      try {
-        const form = pveFormBody(desired);
-        if (live) {
-          await pveJsonRequest(
-            "PUT",
-            auth.host.apiBase,
-            `/cluster/ha/groups/${encodeURIComponent(groupId)}`,
-            auth.authorization,
-            auth.rejectUnauthorized,
-            form,
-          );
-        } else {
-          await pveJsonRequest(
-            "POST",
-            auth.host.apiBase,
-            "/cluster/ha/groups",
-            auth.authorization,
-            auth.rejectUnauthorized,
-            form,
-          );
-        }
-        log(`HA group ${JSON.stringify(groupId)} ${live ? "updated" : "created"}.`);
-        row.ok = true;
-      } catch (e) {
-        ok = false;
-        const err = /** @type {Error} */ (e).message || String(e);
-        warn(`HA group ${JSON.stringify(groupId)} failed: ${err}`);
-        row.ok = false;
-        row.error = err;
-      }
-      results.push(row);
-    }
-
-    if (prune) {
-      /** @type {{ kind: string, id: string, nodes?: string, resources?: string }[]} */
-      const removals = planHaResourcePrune(liveResources, desiredSids).map((item) => ({
-        kind: item.kind,
-        id: item.id,
-      }));
-      if (useHaRules) {
-        const desiredRuleIds = new Set(clusterGroups.map(([groupId]) => groupId));
-        const rulePlan = planHaIdPrune(liveRules, "rule", desiredRuleIds, { pruneWhenEmpty });
-        if (rulePlan.skip) log(`HA rules: ${rulePlan.reason}.`);
-        for (const stale of rulePlan.stale) {
-          const rule = stale.row;
-          removals.push({
-            kind: "rule",
-            id: stale.id,
-            nodes: typeof rule.nodes === "string" ? rule.nodes : "",
-            resources: typeof rule.resources === "string" ? rule.resources : "",
-          });
-        }
-      } else {
-        const desiredGroupIds = new Set(clusterGroups.map(([groupId]) => groupId));
-        const groupPlan = planHaIdPrune(liveGroups, "group", desiredGroupIds, { pruneWhenEmpty });
-        if (groupPlan.skip) log(`HA groups: ${groupPlan.reason}.`);
-        for (const stale of groupPlan.stale) {
-          removals.push({ kind: "group", id: stale.id });
-        }
-      }
-      const applied = await applyHaRemovals({
-        dryRun,
-        log,
-        warn,
-        removals,
-        remove: async (item) => {
-          const path =
-            item.kind === "rule"
-              ? `/cluster/ha/rules/${encodeURIComponent(item.id)}`
-              : item.kind === "group"
-                ? `/cluster/ha/groups/${encodeURIComponent(item.id)}`
-                : `/cluster/ha/resources/${encodeURIComponent(item.id)}`;
-          await pveJsonRequest(
-            "DELETE",
-            auth.host.apiBase,
-            path,
-            auth.authorization,
-            auth.rejectUnauthorized,
-            undefined,
-          );
-        },
-      });
-      if (!applied.ok) ok = false;
-      for (const row of applied.results) {
-        results.push({
-          sid: row.kind === "resource" ? row.id : undefined,
-          rule: row.kind === "rule" ? row.id : undefined,
-          group: row.kind === "resource" ? undefined : row.id,
-          action: "prune",
-          clusterKey,
-          kind: row.kind,
-          ok: row.ok,
-          dryRun: row.dryRun,
-          error: row.error,
-          nodes: row.nodes,
-          resources: row.resources,
-        });
       }
     }
   }

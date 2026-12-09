@@ -27,11 +27,15 @@ import { runScopedMaintainExec } from "./proxmox-maintain-scopes.mjs";
 import {
   applyHaRemovals,
   buildPve9NodeAffinityRule,
+  haDeleteAlreadyGone,
   haMaintainSkipsEmptyConfig,
   haPruneDryRunMessage,
-  planHaIdPrune,
+  haPruneRuleIdsFromConfig,
+  isHdcManagedHaRuleComment,
   planHaResourcePrune,
+  planHaRuleOps,
   pve9ResourceFailback,
+  sequenceHaClusterMutations,
 } from "./proxmox-ha-rules.mjs";
 import { storageIdsForApiEnsure, storageSpecForNodes } from "./proxmox-storage-maintain.mjs";
 import {
@@ -400,20 +404,18 @@ describe("PVE 9 HA nofailback and rule prune", () => {
     expect(affinity.nodes).toBe("pve-b,pve-c");
   });
 
-  it("plans a prune of prefer-pve-c and keeps the empty-set skip off the scoped path", () => {
-    const live = [
-      { rule: "hdc-dns", nodes: "pve-b,pve-c", resources: "vm:101" },
-      { rule: "prefer-pve-c", nodes: "pve-b:1,pve-c:2", resources: "vm:101,ct:112" },
-    ];
-    const plan = planHaIdPrune(live, "rule", new Set(["hdc-dns"]));
-    expect(plan.skip).toBe(false);
-    expect(plan.stale.map((s) => s.id)).toEqual(["prefer-pve-c"]);
-    const unscoped = planHaIdPrune(live, "rule", new Set());
-    expect(unscoped.skip).toBe(true);
-    expect(unscoped.stale).toEqual([]);
-    const scoped = planHaIdPrune(live, "rule", new Set(), { pruneWhenEmpty: true });
-    expect(scoped.skip).toBe(false);
-    expect(scoped.stale.map((s) => s.id)).toEqual(["hdc-dns", "prefer-pve-c"]);
+  it("writes the hdc-managed comment marker and does not treat a custom comment as managed", () => {
+    const built = buildPve9NodeAffinityRule({
+      groupId: "hdc-dns",
+      nodes: "pve-b,pve-c",
+      resourceSids: ["vm:101"],
+    });
+    expect(built.comment).toBe("hdc-managed group hdc-dns");
+    expect(isHdcManagedHaRuleComment(built.comment)).toBe(true);
+    expect(isHdcManagedHaRuleComment("operator note")).toBe(false);
+    expect(haPruneRuleIdsFromConfig({ provision: { ha: { prune_rules: ["prefer-pve-c", " prefer-pve-c "] } } })).toEqual([
+      "prefer-pve-c",
+    ]);
   });
 });
 
@@ -430,23 +432,33 @@ describe("scoped HA prune with an empty desired set", () => {
     { rule: "hdc-dns", nodes: "pve-b,pve-c", resources: "vm:101,vm:108,ct:110,ct:112" },
   ];
 
-  it("prunes managed resources and stale rules when nothing is desired", () => {
+  it("prunes managed resources and leaves an unmarked rule unless it is listed", () => {
     expect(haMaintainSkipsEmptyConfig(true, 0, 0)).toBe(false);
     expect(haMaintainSkipsEmptyConfig(false, 0, 0)).toBe(true);
     const resources = planHaResourcePrune(liveResources, new Set());
     expect(resources.map((r) => r.id)).toEqual(["vm:101", "vm:108", "ct:110", "ct:112"]);
-    const rules = planHaIdPrune(liveRules, "rule", new Set(), { pruneWhenEmpty: true });
-    expect(rules.skip).toBe(false);
-    expect(rules.stale.map((s) => s.id)).toEqual(["prefer-pve-c", "hdc-dns"]);
+    const unmarked = planHaRuleOps({
+      groups: [],
+      liveRows: liveRules,
+      idKey: "rule",
+      prune: true,
+    });
+    expect(unmarked.filter((op) => op.action === "remove")).toEqual([]);
+    expect(unmarked.find((op) => op.id === "prefer-pve-c")?.message).toBe("leave unmanaged rule prefer-pve-c");
+    const listed = planHaRuleOps({
+      groups: [],
+      liveRows: liveRules,
+      idKey: "rule",
+      pruneRuleIds: ["prefer-pve-c"],
+      prune: true,
+    });
+    expect(listed.filter((op) => op.action === "remove").map((op) => op.id)).toEqual(["prefer-pve-c"]);
+    expect(listed.find((op) => op.id === "hdc-dns")?.message).toBe("leave unmanaged rule hdc-dns");
   });
 
   it("dry-run prints each removal and does not delete", async () => {
     const resources = planHaResourcePrune(liveResources, new Set());
-    const rules = planHaIdPrune(liveRules, "rule", new Set(), { pruneWhenEmpty: true });
-    const removals = [
-      ...resources.map((r) => ({ kind: r.kind, id: r.id })),
-      ...rules.stale.map((s) => ({ kind: "rule", id: s.id })),
-    ];
+    const removals = resources.map((r) => ({ kind: r.kind, id: r.id }));
     const lines = [];
     const remove = vi.fn();
     const applied = await applyHaRemovals({
@@ -462,8 +474,6 @@ describe("scoped HA prune with an empty desired set", () => {
       "would remove ha resource vm:108",
       "would remove ha resource ct:110",
       "would remove ha resource ct:112",
-      "would remove rule prefer-pve-c",
-      "would remove rule hdc-dns",
     ]);
     expect(haPruneDryRunMessage("resource", "vm:101")).toBe("would remove ha resource vm:101");
     expect(haPruneDryRunMessage("rule", "prefer-pve-c")).toBe("would remove rule prefer-pve-c");
@@ -472,16 +482,188 @@ describe("scoped HA prune with an empty desired set", () => {
   it("live prune calls remove only for the planned objects", async () => {
     const removals = [
       ...planHaResourcePrune(liveResources, new Set()).map((r) => ({ kind: r.kind, id: r.id })),
-      ...planHaIdPrune([{ rule: "prefer-pve-c" }], "rule", new Set(["hdc-dns"])).stale.map((s) => ({
-        kind: "rule",
-        id: s.id,
-      })),
+      { kind: "rule", id: "prefer-pve-c" },
     ];
     const remove = vi.fn(async () => {});
     const lines = [];
     await applyHaRemovals({ dryRun: false, log: (line) => lines.push(line), removals, remove });
     expect(remove.mock.calls.map((c) => c[0].id)).toEqual(["vm:101", "vm:108", "ct:110", "ct:112", "prefer-pve-c"]);
     expect(lines.some((line) => line.startsWith("would remove"))).toBe(false);
+  });
+});
+
+describe("empty HA rules and managed-only prune", () => {
+  const liveResources = [
+    { sid: "vm:101", comment: "hdc-managed: bind-b" },
+    { sid: "vm:108", comment: "hdc-managed: bind-a" },
+    { sid: "ct:110", comment: "hdc-managed: pi-hole-a" },
+    { sid: "ct:112", comment: "hdc-managed: pi-hole-b" },
+  ];
+  const groups = [{ id: "hdc-dns", resourceSids: [] }];
+
+  function liveRules() {
+    return [
+      {
+        rule: "hdc-dns",
+        comment: "hdc-managed group hdc-dns",
+        resources: "vm:101,vm:108,ct:110,ct:112",
+      },
+      { rule: "prefer-pve-c", comment: "legacy preference", resources: "vm:101,ct:112" },
+      { rule: "operator-affinity", comment: "manual", resources: "vm:200" },
+    ];
+  }
+
+  it("skips an empty-member rule and does not plan a create", () => {
+    const ops = planHaRuleOps({
+      groups,
+      liveRows: [],
+      idKey: "rule",
+      prune: true,
+    });
+    expect(ops).toEqual([
+      { action: "skip", id: "hdc-dns", kind: "rule", message: "skip rule hdc-dns: no members" },
+    ]);
+    expect(ops.some((op) => op.action === "ensure")).toBe(false);
+    expect(sequenceHaClusterMutations([], ops)).toEqual([]);
+  });
+
+  it("removes a live empty rule after its resources, treats a missing rule as success, and the second run is a no-op", async () => {
+    const resources = new Set([...liveResources.map((row) => row.sid), "vm:200"]);
+    const rules = new Map(liveRules().map((row) => [row.rule, { ...row }]));
+    const resourcePlan = planHaResourcePrune(liveResources, new Set());
+    const ops = planHaRuleOps({
+      groups,
+      liveRows: [...rules.values()],
+      idKey: "rule",
+      pruneRuleIds: ["prefer-pve-c"],
+      prune: true,
+    });
+    expect(ops.find((op) => op.action === "skip")?.message).toBe("skip rule hdc-dns: no members");
+    expect(ops.find((op) => op.id === "operator-affinity")?.message).toBe("leave unmanaged rule operator-affinity");
+    expect(ops.some((op) => op.action === "ensure")).toBe(false);
+    expect(ops.filter((op) => op.action === "remove").map((op) => op.id)).toEqual(["hdc-dns", "prefer-pve-c"]);
+
+    const seq = sequenceHaClusterMutations(resourcePlan, ops);
+    expect(seq.map((step) => step.phase)).toEqual([
+      "resource-remove",
+      "resource-remove",
+      "resource-remove",
+      "resource-remove",
+      "rule-remove",
+      "rule-remove",
+    ]);
+    expect(seq.map((step) => step.id)).toEqual(["vm:101", "vm:108", "ct:110", "ct:112", "hdc-dns", "prefer-pve-c"]);
+
+    const warnings = [];
+    const calls = [];
+    const remove = async (item) => {
+      calls.push(item.id);
+      if (item.kind === "resource") {
+        resources.delete(item.id);
+        for (const [id, rule] of [...rules]) {
+          const left = String(rule.resources ?? "")
+            .split(",")
+            .map((sid) => sid.trim())
+            .filter((sid) => resources.has(sid));
+          if (!left.length) rules.delete(id);
+        }
+        return;
+      }
+      if (!rules.has(item.id)) {
+        throw new Error(`Proxmox HTTP 404 /cluster/ha/rules/${item.id}: no such rule`);
+      }
+      rules.delete(item.id);
+    };
+
+    const resourceApplied = await applyHaRemovals({
+      dryRun: false,
+      log: () => {},
+      warn: (line) => warnings.push(line),
+      removals: seq.filter((step) => step.phase === "resource-remove"),
+      remove,
+    });
+    const ruleApplied = await applyHaRemovals({
+      dryRun: false,
+      log: () => {},
+      warn: (line) => warnings.push(line),
+      removals: seq.filter((step) => step.phase === "rule-remove"),
+      remove,
+    });
+    expect(resourceApplied.ok).toBe(true);
+    expect(ruleApplied.ok).toBe(true);
+    expect(warnings).toEqual([]);
+    expect(calls).toEqual(["vm:101", "vm:108", "ct:110", "ct:112", "hdc-dns", "prefer-pve-c"]);
+    expect(ruleApplied.results.every((row) => row.ok === true && row.alreadyGone === true)).toBe(true);
+    expect(haDeleteAlreadyGone(new Error("Proxmox HTTP 404 /cluster/ha/rules/hdc-dns"))).toBe(true);
+    expect(rules.has("operator-affinity")).toBe(true);
+
+    const secondOps = planHaRuleOps({
+      groups,
+      liveRows: [...rules.values()],
+      idKey: "rule",
+      pruneRuleIds: ["prefer-pve-c"],
+      prune: true,
+    });
+    const secondSeq = sequenceHaClusterMutations(planHaResourcePrune([], new Set()), secondOps);
+    expect(secondSeq).toEqual([]);
+    expect(secondOps.some((op) => op.action === "ensure" || op.action === "remove")).toBe(false);
+    expect(secondOps.find((op) => op.id === "hdc-dns")?.message).toBe("skip rule hdc-dns: no members");
+    expect(secondOps.find((op) => op.id === "operator-affinity")?.message).toBe("leave unmanaged rule operator-affinity");
+  });
+
+  it("dry-run shows skip, leave, and remove lines and does not delete", async () => {
+    const ops = planHaRuleOps({
+      groups,
+      liveRows: liveRules(),
+      idKey: "rule",
+      pruneRuleIds: ["prefer-pve-c"],
+      prune: true,
+    });
+    const lines = [];
+    for (const op of ops) {
+      if (op.action === "skip" || op.action === "leave") lines.push(op.message);
+    }
+    const seq = sequenceHaClusterMutations(planHaResourcePrune(liveResources, new Set()), ops);
+    const remove = vi.fn();
+    await applyHaRemovals({
+      dryRun: true,
+      log: (line) => lines.push(line),
+      removals: seq,
+      remove,
+    });
+    expect(remove).not.toHaveBeenCalled();
+    expect(lines).toContain("skip rule hdc-dns: no members");
+    expect(lines).toContain("leave unmanaged rule operator-affinity");
+    expect(lines).toContain("would remove ha resource vm:101");
+    expect(lines).toContain("would remove rule hdc-dns");
+    expect(lines).toContain("would remove rule prefer-pve-c");
+    const resourceAt = lines.indexOf("would remove ha resource vm:101");
+    const ruleAt = lines.indexOf("would remove rule hdc-dns");
+    expect(ruleAt).toBeGreaterThan(resourceAt);
+  });
+
+  it("leaves an unmanaged rule and removes a prune_rules id that is not in groups", () => {
+    const ops = planHaRuleOps({
+      groups: [{ id: "hdc-dns", resourceSids: ["vm:101"] }],
+      liveRows: [
+        { rule: "hdc-dns", comment: "hdc-managed group hdc-dns", resources: "vm:101" },
+        { rule: "prefer-pve-c", comment: "legacy preference", resources: "vm:101" },
+        { rule: "operator-affinity", comment: "manual", resources: "vm:200" },
+        { rule: "old-group", comment: "hdc-managed group old-group", resources: "vm:50" },
+      ],
+      idKey: "rule",
+      pruneRuleIds: ["prefer-pve-c", "hdc-dns"],
+      prune: true,
+    });
+    expect(ops.find((op) => op.id === "hdc-dns")?.action).toBe("ensure");
+    expect(ops.filter((op) => op.action === "remove").map((op) => op.id)).toEqual(["prefer-pve-c", "old-group"]);
+    expect(ops.find((op) => op.id === "operator-affinity")?.message).toBe("leave unmanaged rule operator-affinity");
+    const seq = sequenceHaClusterMutations([], ops);
+    expect(seq.map((step) => `${step.phase}:${step.id}`)).toEqual([
+      "ensure:hdc-dns",
+      "rule-remove:prefer-pve-c",
+      "rule-remove:old-group",
+    ]);
   });
 });
 
@@ -544,6 +726,7 @@ describe("destruction commands stay rejected", () => {
 describe("maintain/run.mjs wiring", () => {
   const src = readFileSync(join(here, "..", "maintain", "run.mjs"), "utf8");
   const report = readFileSync(join(here, "proxmox-maintain-report.mjs"), "utf8");
+  const ha = readFileSync(join(here, "proxmox-ha-maintain.mjs"), "utf8");
 
   it("validates argv before early-exit paths and host steps", () => {
     const validate = src.indexOf("validateProxmoxMaintainArgv(argv)");
@@ -557,6 +740,13 @@ describe("maintain/run.mjs wiring", () => {
     expect(src).not.toMatch(/systemctl restart pvestatd/);
     expect(src).toMatch(/prune: pruneFor\("ha"\)/);
     expect(src).toMatch(/pruneWhenEmpty: Boolean\(onlyScopes\?\.has\("ha"\)\)/);
+    const resourcePhase = ha.indexOf('phase === "resource-remove"');
+    const rulePost = ha.lastIndexOf('"/cluster/ha/rules"');
+    expect(ha).toMatch(/planHaRuleOps\(/);
+    expect(ha).toMatch(/sequenceHaClusterMutations\(/);
+    expect(ha).not.toMatch(/planHaIdPrune/);
+    expect(resourcePhase).toBeGreaterThan(0);
+    expect(rulePost).toBeGreaterThan(resourcePhase);
     expect(src).toMatch(/exec: sshExec\(\)/);
     const notifies = [...src.matchAll(/maybeNotifyOpsDiscordFromProxmoxMaintain\(/g)];
     expect(notifies.length).toBe(1);
