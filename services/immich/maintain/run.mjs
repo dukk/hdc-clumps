@@ -6,6 +6,7 @@ import { guestBaselineResultFields, guestBaselineUsersOk } from "hdc/package/gue
  *
  * Usage: hdc run service immich maintain -- [--instance a | --system-id immich-a]
  *        [--skip-upgrade] [--skip-admin-sync] [--test-email <addr>] [--skip-clamav]
+ *        [--dry-run]
  */
 import { basename, dirname, join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
@@ -22,7 +23,12 @@ import {
   resolveImmichDeployments,
 } from "hdc/package/deployments.mjs";
 import { maintainImmichOnHost } from "hdc/package/immich-install.mjs";
+import {
+  planImmichComposeArtifacts,
+  shouldUsePostgresUpgradeImage,
+} from "hdc/package/immich-compose.mjs";
 import { maintainImmichOnSynology } from "hdc/package/immich-synology.mjs";
+import { composeDir } from "hdc/package/immich-render.mjs";
 import { createImmichVaultAccess } from "hdc/package/vault-deps.mjs";
 import { ensureGuestLinuxBaseline } from "hdc/package/guest-linux-baseline.mjs";
 import { createPackageVaultAccess } from "hdc/package/package-vault-access.mjs";
@@ -67,10 +73,13 @@ async function main() {
   const cfg = readCfg();
   const flags = parseArgvFlags(process.argv.slice(2));
   const vaultAccess = createPackageVaultAccess();
-  await vaultAccess.unlock({});
   const skipUpgrade = flagGet(flags, "skip-upgrade") !== undefined;
   const skipAdminSync = flagGet(flags, "skip-admin-sync") !== undefined;
+  const dryRun = flagGet(flags, "dry-run", "dry_run") !== undefined;
   const testEmail = flagGet(flags, "test-email");
+  if (!dryRun) {
+    await vaultAccess.unlock({});
+  }
 
   let toMaintain;
   try {
@@ -84,13 +93,65 @@ async function main() {
   }
 
   const vault = createImmichVaultAccess();
-  await vault.unlock({});
+  if (!dryRun) {
+    await vault.unlock({});
+  }
 
   const log = provisionLogFromConsole(console);
   /** @type {Record<string, unknown>[]} */
   const results = [];
 
+  if (dryRun) {
+    errout.write(`[hdc] ${target} ${verb}: [dry-run] planning compose/.env only; no vault unlock, SSH, or host changes.\n`);
+  }
+
   for (const deployment of toMaintain) {
+    if (dryRun) {
+      try {
+        const plan = skipUpgrade
+          ? {
+              release: typeof deployment.immich.release === "string" ? deployment.immich.release : "latest",
+              database_image: null,
+              compose_url: null,
+            }
+          : await planImmichComposeArtifacts(
+              deployment.immich,
+              deployment.install,
+              "dry-run-placeholder",
+              {
+                upgradeDatabase: shouldUsePostgresUpgradeImage(
+                  typeof deployment.immich.release === "string" ? deployment.immich.release : "latest",
+                ),
+              },
+            );
+        const envPreview = String(plan.env_content ?? "")
+          .split("\n")
+          .filter((line) => line.startsWith("IMMICH_VERSION="))
+          .join("");
+        errout.write(
+          `[hdc] ${target} ${verb}: [dry-run] ${deployment.systemId} release=${JSON.stringify(plan.release)} ${envPreview || "IMMICH_VERSION=(unpinned)"} database_image=${JSON.stringify(plan.database_image)}\n`,
+        );
+        results.push({
+          ok: true,
+          system_id: deployment.systemId,
+          dry_run: true,
+          maintain: {
+            ok: true,
+            dry_run: true,
+            message: "dry-run",
+            compose_dir: composeDir(deployment.install),
+            release: plan.release,
+            database_image: plan.database_image,
+            immich_version: envPreview ? envPreview.slice("IMMICH_VERSION=".length) : null,
+          },
+        });
+      } catch (e) {
+        const msg = String(/** @type {Error} */ (e).message || e);
+        results.push({ ok: false, system_id: deployment.systemId, dry_run: true, message: msg });
+      }
+      continue;
+    }
+
     const dbKey = dbPasswordVaultKey(deployment.immich);
     const dbPassword = String(
       await vault.getSecret(dbKey, { promptLabel: `vault secret ${dbKey}` }),
@@ -105,7 +166,7 @@ async function main() {
         errout.write(
           `[hdc] ${target} ${verb}: ${deployment.systemId} synology-docker (instance ${JSON.stringify(deployment.synology?.instance ?? "a")}) …\n`,
         );
-        const maintain = await maintainImmichOnSynology(deployment, dbPassword, { skipUpgrade });
+        const maintain = await maintainImmichOnSynology(deployment, dbPassword, { skipUpgrade, dryRun });
         results.push({
           ok: maintain.ok !== false,
           system_id: deployment.systemId,

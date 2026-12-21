@@ -12,8 +12,12 @@ import {
 } from "../../../infrastructure/synology-nas/lib/synology-docker-compose.mjs";
 import { synologyRemoteExec } from "../../../infrastructure/synology-nas/lib/synology-ssh.mjs";
 import {
+  fetchImmichComposeYaml as fetchImmichComposeYamlFromRelease,
+  renderImmichComposeYaml,
+  shouldUsePostgresUpgradeImage,
+} from "./immich-compose.mjs";
+import {
   composeDir,
-  composeFileUrl,
   renderImmichEnv,
   resolvePublicUrl,
 } from "./immich-render.mjs";
@@ -60,13 +64,7 @@ export function resolveSynologyComposeDir(deployment, synologyCfg) {
  * @param {string} release
  */
 export async function fetchImmichComposeYaml(release) {
-  const url = composeFileUrl(release);
-  errout.write(`[hdc] immich synology: fetching compose from ${url} …\n`);
-  const res = await fetch(url);
-  if (!res.ok) {
-    throw new Error(`fetch compose failed: HTTP ${res.status} for ${url}`);
-  }
-  return res.text();
+  return fetchImmichComposeYamlFromRelease(release);
 }
 
 /**
@@ -108,7 +106,9 @@ export async function deployImmichOnSynology(deployment, dbPassword, deps = {}) 
   const release = typeof deployment.immich.release === "string" ? deployment.immich.release : "latest";
   const dir = resolveSynologyComposeDir(deployment, synologyCfg);
   const envContent = renderImmichEnv(deployment.immich, deployment.install, dbPassword);
-  const composeYaml = await fetchImmichComposeYaml(release);
+  const composeYaml = renderImmichComposeYaml(await fetchImmichComposeYaml(release), deployment.immich, {
+    upgradeDatabase: false,
+  });
 
   const upload =
     typeof deployment.immich.upload_location === "string"
@@ -159,6 +159,44 @@ export async function maintainImmichOnSynology(deployment, dbPassword, opts = {}
   const { synologyCfg, execOpts, log } = await loadSynologyConfig(deployment, deps);
   const dir = resolveSynologyComposeDir(deployment, synologyCfg);
   const envContent = renderImmichEnv(deployment.immich, deployment.install, dbPassword);
+  const release = typeof deployment.immich.release === "string" ? deployment.immich.release : "latest";
+
+  /** @type {string | undefined} */
+  let composeYaml;
+  if (!opts.skipUpgrade) {
+    composeYaml = renderImmichComposeYaml(await fetchImmichComposeYaml(release), deployment.immich, {
+      upgradeDatabase: shouldUsePostgresUpgradeImage(release),
+    });
+  }
+
+  if (opts.dryRun) {
+    errout.write(`[hdc] immich synology: [dry-run] would maintain ${dir}; no host changes.\n`);
+    return {
+      ok: true,
+      dry_run: true,
+      skipped: true,
+      message: "dry-run",
+      compose_dir: dir,
+      web_url: resolvePublicUrl(deployment.immich, execOpts.target.host),
+    };
+  }
+
+  if (composeYaml) {
+    const writeCompose = [
+      "set -euo pipefail",
+      `cat > '${dir.replace(/'/g, `'\\''`)}/docker-compose.yml' <<'HDCIMMICHCOMPOSE'`,
+      composeYaml.trimEnd(),
+      "HDCIMMICHCOMPOSE",
+      `cat > '${dir.replace(/'/g, `'\\''`)}/.env' <<'HDCIMMICHENV'`,
+      envContent.trimEnd(),
+      "HDCIMMICHENV",
+    ].join("\n");
+    const wr = synologyRemoteExec(execOpts, writeCompose);
+    if (wr.status !== 0) {
+      const detail = `${wr.stderr}${wr.stdout}`.trim() || `exit ${wr.status}`;
+      return { ok: false, message: `write compose/.env: ${detail}` };
+    }
+  }
 
   const result = await maintainComposeStack(
     execOpts,

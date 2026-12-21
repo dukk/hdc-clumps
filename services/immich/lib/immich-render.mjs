@@ -1,15 +1,24 @@
-/** @param {unknown} v */
-function isObject(v) {
-  return v !== null && typeof v === "object" && !Array.isArray(v);
-}
-
 /**
- * @param {string} release `latest` or tag like `v1.118.0`
+ * Normalize a config `release` to the GitHub / ghcr.io tag Immich publishes.
+ * Immich tags are `v`-prefixed (`v4.0.1`); `latest` / `main` stay unpinned.
+ * @param {string} release `latest` or tag like `v1.118.0` or `4.0.1`
  */
-function releaseTag(release) {
+export function releaseTag(release) {
   const r = typeof release === "string" && release.trim() ? release.trim() : "latest";
   if (r === "latest" || r === "main") return "latest";
   return r.startsWith("v") ? r : `v${r}`;
+}
+
+/**
+ * `IMMICH_VERSION` for `.env`. Must keep the leading `v` so
+ * `ghcr.io/immich-app/immich-server:${IMMICH_VERSION}` resolves.
+ * Returns `null` when the release is unpinned (`latest` / `main`).
+ * @param {string} release
+ * @returns {string | null}
+ */
+export function immichVersionForEnv(release) {
+  const tag = releaseTag(release);
+  return tag === "latest" ? null : tag;
 }
 
 /**
@@ -57,7 +66,6 @@ function resolveStoragePath(composeDirPath, path) {
 export function renderImmichEnv(immich, install, dbPassword) {
   const dir = composeDir(install);
   const release = typeof immich.release === "string" ? immich.release : "latest";
-  const tag = releaseTag(release);
   const tz =
     typeof immich.timezone === "string" && immich.timezone.trim() ? immich.timezone.trim() : "UTC";
   const uploadRaw =
@@ -81,8 +89,9 @@ export function renderImmichEnv(immich, install, dbPassword) {
     DB_DATABASE_NAME: "immich",
     TZ: tz,
   };
-  if (tag !== "latest") {
-    vars.IMMICH_VERSION = tag.startsWith("v") ? tag.slice(1) : tag;
+  const immichVersion = immichVersionForEnv(release);
+  if (immichVersion) {
+    vars.IMMICH_VERSION = immichVersion;
   }
   if (disableMl) {
     vars.MACHINE_LEARNING_ENABLED = "false";

@@ -15,7 +15,7 @@ Self-hosted photo and video library from the official Immich Docker Compose rele
 | Verb | Purpose |
 |------|---------|
 | `deploy` | Synology compose stack or Proxmox QEMU clone + SSH install |
-| `maintain` | Re-push `.env`; `docker compose pull` + `up -d`; admin sync via Immich API (`--skip-admin-sync`, `--test-email`); ClamAV on Proxmox guests (`--skip-clamav`) |
+| `maintain` | Re-push `.env` and rewritten `docker-compose.yml`; `docker compose pull` + `up -d`; admin sync via Immich API (`--skip-admin-sync`, `--test-email`); ClamAV on Proxmox guests (`--skip-clamav`); `--dry-run` plans only |
 | `query` | Config summary; `--live` for compose health; `--admin` / `--import --yes` for `system_config` drift and import (single deployment) |
 | `teardown` | Synology or Proxmox: optional compose down then destroy guest |
 
@@ -28,10 +28,12 @@ hdc run service immich query -- --system-id vm-immich-a --admin
 
 ## Common flags
 
-`--instance a`, `--system-id`, `--destroy-existing` (QEMU), `--skip-provision`, `--skip-install`, `--skip-upgrade` (maintain), `--skip-admin-sync` (maintain), `--test-email <addr>` (maintain), `--skip-clamav` (maintain), `--live` (query), `--admin` / `--import` / `--yes` (query), `--skip-compose-down`, `--dry-run`, `--yes` (teardown).
+`--instance a`, `--system-id`, `--destroy-existing` (QEMU), `--skip-provision`, `--skip-install`, `--skip-upgrade` (maintain), `--skip-admin-sync` (maintain), `--test-email <addr>` (maintain), `--skip-clamav` (maintain), `--dry-run` (maintain: plan `.env` / compose rewrite, no host changes), `--live` (query), `--admin` / `--import` / `--yes` (query), `--skip-compose-down`, `--dry-run`, `--yes` (teardown).
 
 ## Config
 
+- `immich.release` — GitHub/ghcr tag; `v4.0.1` or `4.0.1` both become `IMMICH_VERSION=v4.0.1` (ghcr.io requires the leading `v`)
+- `immich.database_image` / `immich.postgres_image` — optional override for the compose `database` service image. Omit both: **deploy** keeps the upstream image; **maintain** rewrites Immich Postgres to the matching `-upgrade` tag (for v4, `ghcr.io/immich-app/postgres:19-vectorchord1.5.0-upgrade`) and drops any `@sha256:…` pin
 - `immich.port` — default `2283` (compose publish port)
 - `immich.public_url` — e.g. `https://immich.example.org` for `IMMICH_SERVER_URL` and admin `server.externalDomain`
 - `immich.api_key_vault_key` — vault env name for admin API (default `HDC_IMMICH_API_KEY`)

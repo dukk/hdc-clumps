@@ -2,6 +2,11 @@ import { stderr as errout } from "node:process";
 
 import { growRootFilesystemScript } from "hdc/package/qemu-rootfs-resize.mjs";
 import {
+  fetchImmichComposeYaml,
+  renderImmichComposeYaml,
+  shouldUsePostgresUpgradeImage,
+} from "./immich-compose.mjs";
+import {
   composeDir,
   composeFileUrl,
   envExampleUrl,
@@ -83,7 +88,7 @@ export function buildInstallScript(
 /**
  * @param {string} composeDirPath
  * @param {string} envContent
- * @param {{ skipUpgrade?: boolean; composeUrl?: string; envExampleUrl?: string }} [opts]
+ * @param {{ skipUpgrade?: boolean; composeUrl?: string; composeYaml?: string; envExampleUrl?: string }} [opts]
  */
 export function buildMaintainScript(composeDirPath, envContent, opts = {}) {
   const dir = composeDirPath.replace(/'/g, `'\\''`);
@@ -92,7 +97,17 @@ export function buildMaintainScript(composeDirPath, envContent, opts = {}) {
     `mkdir -p '${dir}'`,
     `test -f '${dir}/docker-compose.yml'`,
   ];
-  if (!opts.skipUpgrade && opts.composeUrl) {
+  if (!opts.skipUpgrade && typeof opts.composeYaml === "string" && opts.composeYaml.trim()) {
+    lines.push(
+      `cat > '${dir}/docker-compose.yml' <<'HDCIMMICHCOMPOSE'`,
+      opts.composeYaml.trimEnd(),
+      "HDCIMMICHCOMPOSE",
+    );
+    if (opts.envExampleUrl) {
+      const escapedEnv = opts.envExampleUrl.replace(/'/g, `'\\''`);
+      lines.push(`curl -fsSL '${escapedEnv}' -o '${dir}/.env.example'`);
+    }
+  } else if (!opts.skipUpgrade && opts.composeUrl) {
     const escapedCompose = opts.composeUrl.replace(/'/g, `'\\''`);
     lines.push(`curl -fsSL '${escapedCompose}' -o '${dir}/docker-compose.yml'`);
     if (opts.envExampleUrl) {
@@ -188,12 +203,12 @@ export async function installImmichOnHost(exec, immich, install, dbPassword, dat
  * @param {Record<string, unknown>} immich
  * @param {Record<string, unknown>} install
  * @param {string} dbPassword
- * @param {{ skipUpgrade?: boolean; dataDiskGb?: number }} [opts]
+ * @param {{ skipUpgrade?: boolean; dryRun?: boolean; dataDiskGb?: number; fetchImpl?: typeof fetch }} [opts]
  */
 export async function maintainImmichOnHost(exec, immich, install, dbPassword, opts = {}) {
   errout.write(`[hdc] immich maintain: ${exec.label} …\n`);
 
-  if (opts.dataDiskGb && opts.dataDiskGb > 0) {
+  if (!opts.dryRun && opts.dataDiskGb && opts.dataDiskGb > 0) {
     const mountScript = buildImmichDataDiskMountScript("/data/immich");
     const mr = exec.run(mountScript);
     if (mr.status !== 0) {
@@ -205,11 +220,48 @@ export async function maintainImmichOnHost(exec, immich, install, dbPassword, op
   const envContent = renderImmichEnv(immich, install, dbPassword);
   const dir = composeDir(install);
   const release = typeof immich.release === "string" ? immich.release : "latest";
+
+  /** @type {string | undefined} */
+  let composeYaml;
+  if (!opts.skipUpgrade) {
+    try {
+      const upstream = await fetchImmichComposeYaml(release, { fetchImpl: opts.fetchImpl });
+      composeYaml = renderImmichComposeYaml(upstream, immich, {
+        upgradeDatabase: shouldUsePostgresUpgradeImage(release),
+      });
+      const imageLine = composeYaml.match(/^\s+image:\s+\S*postgres\S*/m);
+      errout.write(
+        `[hdc] immich maintain: compose database image ${imageLine ? imageLine[0].trim() : "(unchanged)"}.\n`,
+      );
+    } catch (e) {
+      const msg = String(/** @type {Error} */ (e).message || e);
+      return { ok: false, message: `compose fetch/render: ${msg}` };
+    }
+  }
+
   const inner = buildMaintainScript(dir, envContent, {
     skipUpgrade: opts.skipUpgrade,
+    composeYaml,
     composeUrl: composeFileUrl(release),
     envExampleUrl: envExampleUrl(release),
   });
+
+  if (opts.dryRun) {
+    errout.write(`[hdc] immich maintain: [dry-run] would refresh compose/.env in ${dir}; no host changes.\n`);
+    const sshHost = exec.label.match(/@([^:]+)$/)?.[1] ?? null;
+    return {
+      ok: true,
+      dry_run: true,
+      message: "dry-run",
+      compose_dir: dir,
+      release,
+      database_image: composeYaml
+        ? (composeYaml.match(/^\s+image:\s+(\S*postgres\S*)/m) || [])[1] ?? null
+        : null,
+      web_url: resolvePublicUrl(immich, sshHost),
+    };
+  }
+
   const r = exec.run(inner);
   if (r.status !== 0) {
     const detail = `${r.stderr}${r.stdout}`.trim() || `exit ${r.status}`;
