@@ -15,7 +15,13 @@ import { repoRoot } from "hdc/cli/paths.mjs";
 import { loadClumpConfigFromClumpRoot } from "hdc/package/clump-run-config.mjs";
 import { parseArgvFlags, flagGet } from "hdc/package/parse-argv-flags.mjs";
 import { createCloudflareClient } from "hdc/package/cloudflare-api.mjs";
-import { normalizeCloudflareConfig, zonePassesFilter } from "hdc/package/cloudflare-config.mjs";
+import {
+  normalizeCloudflareConfig,
+  normalizeZoneName,
+  resolveCloudflareAccountId,
+  zonePassesFilter,
+} from "hdc/package/cloudflare-config.mjs";
+import { planAccessSync } from "hdc/package/cloudflare-access-sync.mjs";
 import {
   buildDiscoveredZones,
   collectCloudflareDnsState,
@@ -274,6 +280,57 @@ async function main() {
     registrar_name: d.registrar_name ?? null,
   }));
 
+  /** @type {Record<string, unknown> | null} */
+  let accessSummary = null;
+  if (config.manages_access) {
+    const accountId = resolveCloudflareAccountId(
+      config.accountId,
+      (liveFetch.liveZones ?? []).map((z) => ({ account_id: z.account_id }))
+    );
+    try {
+      const zonesForAccount = await api.listZones();
+      const resolved = accountId ?? resolveCloudflareAccountId(config.accountId, zonesForAccount);
+      if (!resolved) {
+        throw new Error(
+          "Cloudflare account id required for Access. Set cloudflare.account_id or HDC_CLOUDFLARE_ACCOUNT_ID."
+        );
+      }
+      log("fetching Access identity providers, policies, and applications");
+      const [liveIdps, livePolicies, liveApps] = await Promise.all([
+        api.listAccessIdentityProviders(resolved),
+        api.listAccessPolicies(resolved),
+        api.listAccessApps(resolved),
+      ]);
+      const accessPlan = planAccessSync({
+        desiredIdps: config.access.identity_providers,
+        desiredApps: config.access.applications,
+        liveIdps,
+        livePolicies,
+        liveApps,
+        prune: false,
+        zoneName: zoneName ? normalizeZoneName(String(zoneName)) : null,
+      });
+      let teamDomain = null;
+      try {
+        const org = await api.getAccessOrganization(resolved);
+        teamDomain = org?.auth_domain ?? null;
+      } catch {
+        teamDomain = null;
+      }
+      accessSummary = {
+        team_domain: teamDomain,
+        plan: accessPlan.summary,
+        apps: liveApps
+          .filter((a) => String(a.name).startsWith("hdc-managed:"))
+          .map((a) => ({ name: a.name, domain: a.domain, aud: a.aud ?? null })),
+      };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      log(`Access query failed: ${msg}`);
+      accessSummary = { ok: false, error: msg };
+    }
+  }
+
   const payload = {
     ok: state.missing_configured_zones.length === 0,
     verb: "query",
@@ -291,6 +348,7 @@ async function main() {
     import_page_rules: importPageRulesResult,
     import_email_routing: importEmailRoutingResult,
     export_inventory: exportInventoryResult,
+    access: accessSummary,
     collected_at: new Date().toISOString(),
     summary:
       "Cloudflare snapshot (DNS, page rules, email routing, domains). Use --import-* to bootstrap config; --export-inventory writes automated domain sidecars; maintain applies managed resources.",

@@ -10,13 +10,13 @@
       "id": "dns-query",
       "title": "Cloudflare query",
       "verb": "query",
-      "summary": "List zones; diff DNS, page rules, and email routing vs config; optional import flags (JSON on stdout)."
+      "summary": "List zones; diff DNS, page rules, email routing, and Access vs config; optional import flags (JSON on stdout)."
     },
     {
       "id": "dns-sync",
       "title": "Cloudflare sync",
       "verb": "maintain",
-      "summary": "Apply zones[].records, page_rules, and email routing from config; optional --prune."
+      "summary": "Apply zones[].records, page_rules, email routing, and optional access apps from config; optional --prune."
     }
   ],
   "verbs": {

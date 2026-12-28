@@ -1,12 +1,13 @@
 # Cloudflare (`cloudflare`)
 
-Discover zones in your Cloudflare account and apply declarative DNS records, Page Rules, and Email Routing rules from clump config.
+Discover zones in your Cloudflare account and apply declarative DNS records, Page Rules, Email Routing rules, and optional Zero Trust Access apps from clump config.
 
 ## Prerequisites
 
 - **Config:** copy [`config.example.json`](config.example.json) to `config.json` in hdc-private (same path).
 - **API token:** `HDC_CLOUDFLARE_API_TOKEN` in repo `.env` or the hdc vault (`secrets set`; used when `.env` is unset).
 - **Permissions:** Zone **Read**, DNS **Edit**, Page Rules **Edit**, Email Routing Rules **Edit** (for full sync). Optional **Registrar** read for native expiry via API; otherwise query uses public **RDAP** for `expires_at`.
+- **Access permissions** (only when `access` is present): Account **Access: Apps and Policies Edit**, **Access: Organizations, Identity Providers, and Groups Edit**, and **Access: Organizations, Identity Providers, and Groups Read** (organization `auth_domain` / team domain). API docs call the write scopes **Write**.
 - **Optional env:** `HDC_CLOUDFLARE_ACCOUNT_ID` when listing zones requires an account filter.
 
 See [`docs/manually-deployed/cloudflare.md`](../../../docs/manually-deployed/cloudflare.md) for token setup.
@@ -18,7 +19,7 @@ See [`docs/manually-deployed/cloudflare.md`](../../../docs/manually-deployed/clo
 | Verb | Purpose |
 |------|---------|
 | `query` | List account zones, diff DNS/page rules/email routing vs config; include `domains[]` (JSON on stdout) |
-| `maintain` | Apply managed DNS, page rules, and email routing for zones in config |
+| `maintain` | Apply managed DNS, page rules, email routing, and Access apps for zones in config |
 
 ```bash
 hdc run infrastructure cloudflare query --
@@ -58,11 +59,19 @@ Limit to one apex: `--zone example.invalid` (with or without import flags).
 
 Omit `page_rules`, `email_routing_rules`, or `email_routing` entirely to leave live Cloudflare rules untouched.
 
+Omit top-level `access` to leave Zero Trust Access untouched. When `access` is present, maintain manages only apps and reusable policies whose names start with `hdc-managed:`. Dashboard-created apps are left alone. `--prune` deletes managed apps and policies that are no longer in config. `--zone` limits Access changes to applications whose hostname is in that zone. `--skip-access` skips the Access step. `--dry-run` prints planned Access creates, updates, and deletes and makes no write calls.
+
+Access uses the account-level API. Account id comes from `cloudflare.account_id`, then `HDC_CLOUDFLARE_ACCOUNT_ID`, then the account id on a listed zone.
+
+**Path precedence:** Cloudflare evaluates the most specific matching Access application, and that app does not inherit the parent app's policies ([Application paths](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/app-paths/)). Protect `projects.example.invalid` with an Allow policy, and add a second app for `projects.example.invalid/.well-known/acme-challenge/*` with a Bypass / everyone policy so Let's Encrypt HTTP-01 is never challenged. A path wildcard does not cover the parent path, so the bypass app also lists `projects.example.invalid/.well-known/acme-challenge`. Cloudflare also documents public path overrides on a single app; this clump uses the separate path app so the bypass is explicit in config.
+
+After a live maintain, stderr logs each managed app AUD and the Access team domain (`auth_domain`). nginx-waf does not fetch those values; copy them into the vhost policy.
+
 ## Common flags
 
 **query:** `--zone <name>`, `--import-zones`, `--import-page-rules`, `--import-email-routing`, `--yes` (skip import confirm)
 
-**maintain:** `--zone <name>`, `--dry-run`, `--prune` (delete live resources not in config for managed keys), `--skip-page-rules`, `--skip-email-routing`, `--no-report`, `--report <path>`
+**maintain:** `--zone <name>`, `--dry-run`, `--prune` (delete live resources not in config for managed keys), `--skip-page-rules`, `--skip-email-routing`, `--skip-access`, `--no-report`, `--report <path>`
 
 ## Notes
 

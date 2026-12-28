@@ -1,4 +1,22 @@
-/** @typedef {{ id: string; name: string; status?: string }} CfZone */
+/** @typedef {{ id: string; name: string; status?: string; account_id?: string }} CfZone */
+
+/** @typedef {{ id: string; type: string; name: string }} CfAccessIdp */
+
+/** @typedef {{ id: string; name: string; decision: string; include: unknown[] }} CfAccessPolicy */
+
+/**
+ * @typedef {object} CfAccessApp
+ * @property {string} id
+ * @property {string} name
+ * @property {string} domain
+ * @property {string} [aud]
+ * @property {string} [session_duration]
+ * @property {string[]} [allowed_idps]
+ * @property {boolean} [app_launcher_visible]
+ * @property {boolean} [auto_redirect_to_identity]
+ * @property {{ id?: string; precedence?: number }[]} [policies]
+ * @property {{ type?: string; uri?: string }[]} [destinations]
+ */
 
 /** @typedef {{ id: string; type: string; name: string; content: string; ttl: number; proxied?: boolean; priority?: number }} CfDnsRecord */
 
@@ -42,6 +60,19 @@ export function createCloudflareClient(opts) {
   const token = opts.token;
   const accountId =
     typeof opts.accountId === "string" && opts.accountId.trim() ? opts.accountId.trim() : null;
+
+  /**
+   * @param {string} acct
+   */
+  function requireAccountId(acct) {
+    const id = typeof acct === "string" && acct.trim() ? acct.trim() : accountId ?? "";
+    if (!id) {
+      throw new Error(
+        "Cloudflare account id required for Access. Set cloudflare.account_id or HDC_CLOUDFLARE_ACCOUNT_ID."
+      );
+    }
+    return id;
+  }
 
   /**
    * @param {string} path
@@ -111,14 +142,203 @@ export function createCloudflareClient(opts) {
       const raw = await listAll("/zones", query);
       return raw
         .map((z) => {
-          const row = /** @type {{ id?: string; name?: string; status?: string }} */ (z);
+          const row = /** @type {{ id?: string; name?: string; status?: string; account?: { id?: string } }} */ (
+            z
+          );
           return {
             id: String(row.id ?? ""),
             name: String(row.name ?? "").toLowerCase(),
             status: row.status,
+            account_id: typeof row.account?.id === "string" ? row.account.id : undefined,
           };
         })
         .filter((z) => z.id && z.name);
+    },
+
+    /**
+     * @param {string} acct
+     * @returns {Promise<CfAccessIdp[]>}
+     */
+    async listAccessIdentityProviders(acct) {
+      const account = requireAccountId(acct);
+      const raw = await listAll(`/accounts/${encodeURIComponent(account)}/access/identity_providers`);
+      return raw.map((r) => {
+        const row = /** @type {{ id?: string; type?: string; name?: string }} */ (r);
+        return {
+          id: String(row.id ?? ""),
+          type: String(row.type ?? ""),
+          name: String(row.name ?? ""),
+        };
+      });
+    },
+
+    /**
+     * @param {string} acct
+     * @param {Record<string, unknown>} body
+     */
+    async createAccessIdentityProvider(acct, body) {
+      const account = requireAccountId(acct);
+      const res = await request(`/accounts/${encodeURIComponent(account)}/access/identity_providers`, {
+        method: "POST",
+        body,
+      });
+      const row = /** @type {{ id?: string }} */ (res.result ?? {});
+      return String(row.id ?? "");
+    },
+
+    /**
+     * @param {string} acct
+     * @returns {Promise<CfAccessPolicy[]>}
+     */
+    async listAccessPolicies(acct) {
+      const account = requireAccountId(acct);
+      const raw = await listAll(`/accounts/${encodeURIComponent(account)}/access/policies`);
+      return raw.map((r) => {
+        const row = /** @type {{ id?: string; name?: string; decision?: string; include?: unknown[] }} */ (r);
+        return {
+          id: String(row.id ?? ""),
+          name: String(row.name ?? ""),
+          decision: String(row.decision ?? ""),
+          include: Array.isArray(row.include) ? row.include : [],
+        };
+      });
+    },
+
+    /**
+     * @param {string} acct
+     * @param {Record<string, unknown>} body
+     */
+    async createAccessPolicy(acct, body) {
+      const account = requireAccountId(acct);
+      const res = await request(`/accounts/${encodeURIComponent(account)}/access/policies`, {
+        method: "POST",
+        body,
+      });
+      const row = /** @type {{ id?: string }} */ (res.result ?? {});
+      return String(row.id ?? "");
+    },
+
+    /**
+     * @param {string} acct
+     * @param {string} policyId
+     * @param {Record<string, unknown>} body
+     */
+    async updateAccessPolicy(acct, policyId, body) {
+      const account = requireAccountId(acct);
+      await request(
+        `/accounts/${encodeURIComponent(account)}/access/policies/${encodeURIComponent(policyId)}`,
+        { method: "PUT", body }
+      );
+    },
+
+    /**
+     * @param {string} acct
+     * @param {string} policyId
+     */
+    async deleteAccessPolicy(acct, policyId) {
+      const account = requireAccountId(acct);
+      await request(
+        `/accounts/${encodeURIComponent(account)}/access/policies/${encodeURIComponent(policyId)}`,
+        { method: "DELETE" }
+      );
+    },
+
+    /**
+     * @param {string} acct
+     * @returns {Promise<CfAccessApp[]>}
+     */
+    async listAccessApps(acct) {
+      const account = requireAccountId(acct);
+      const raw = await listAll(`/accounts/${encodeURIComponent(account)}/access/apps`);
+      return raw.map((r) => {
+        const row = /** @type {Record<string, unknown>} */ (r);
+        return {
+          id: String(row.id ?? ""),
+          name: String(row.name ?? ""),
+          domain: String(row.domain ?? ""),
+          aud: typeof row.aud === "string" ? row.aud : undefined,
+          session_duration: typeof row.session_duration === "string" ? row.session_duration : undefined,
+          allowed_idps: Array.isArray(row.allowed_idps)
+            ? row.allowed_idps
+                .map((idp) => {
+                  if (typeof idp === "string") return idp;
+                  if (idp && typeof idp === "object" && typeof (/** @type {{ id?: string }} */ (idp).id) === "string") {
+                    return /** @type {{ id: string }} */ (idp).id;
+                  }
+                  return "";
+                })
+                .filter(Boolean)
+            : [],
+          app_launcher_visible: row.app_launcher_visible === true,
+          auto_redirect_to_identity: row.auto_redirect_to_identity === true,
+          policies: Array.isArray(row.policies)
+            ? row.policies.map((p) => {
+                if (typeof p === "string") return { id: p };
+                const pr = /** @type {{ id?: string; precedence?: number }} */ (p);
+                return { id: pr.id, precedence: pr.precedence };
+              })
+            : [],
+          destinations: Array.isArray(row.destinations)
+            ? row.destinations.map((d) => {
+                const dest = /** @type {{ type?: string; uri?: string }} */ (d);
+                return { type: dest.type, uri: dest.uri };
+              })
+            : [],
+        };
+      });
+    },
+
+    /**
+     * @param {string} acct
+     * @param {Record<string, unknown>} body
+     */
+    async createAccessApp(acct, body) {
+      const account = requireAccountId(acct);
+      const res = await request(`/accounts/${encodeURIComponent(account)}/access/apps`, {
+        method: "POST",
+        body,
+      });
+      const row = /** @type {{ id?: string; aud?: string }} */ (res.result ?? {});
+      return { id: String(row.id ?? ""), aud: typeof row.aud === "string" ? row.aud : "" };
+    },
+
+    /**
+     * @param {string} acct
+     * @param {string} appId
+     * @param {Record<string, unknown>} body
+     */
+    async updateAccessApp(acct, appId, body) {
+      const account = requireAccountId(acct);
+      await request(`/accounts/${encodeURIComponent(account)}/access/apps/${encodeURIComponent(appId)}`, {
+        method: "PUT",
+        body,
+      });
+    },
+
+    /**
+     * @param {string} acct
+     * @param {string} appId
+     */
+    async deleteAccessApp(acct, appId) {
+      const account = requireAccountId(acct);
+      await request(`/accounts/${encodeURIComponent(account)}/access/apps/${encodeURIComponent(appId)}`, {
+        method: "DELETE",
+      });
+    },
+
+    /**
+     * @param {string} acct
+     * @returns {Promise<{ auth_domain?: string; name?: string } | null>}
+     */
+    async getAccessOrganization(acct) {
+      const account = requireAccountId(acct);
+      const res = await request(`/accounts/${encodeURIComponent(account)}/access/organizations`);
+      if (!res.result || typeof res.result !== "object") return null;
+      const row = /** @type {{ auth_domain?: string; name?: string }} */ (res.result);
+      return {
+        auth_domain: typeof row.auth_domain === "string" ? row.auth_domain : undefined,
+        name: typeof row.name === "string" ? row.name : undefined,
+      };
     },
 
     /**

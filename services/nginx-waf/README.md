@@ -83,7 +83,7 @@ Example site:
 ]
 ```
 
-**Policy types:** `modsecurity`, `trusted_cidrs`, `cloudflare_origin`, `server_tokens`, `rate_limit`, `client_buffers`, `http_protocol`, `block_common_exploits`. Location policies override site policies for the same `type`.
+**Policy types:** `modsecurity`, `trusted_cidrs`, `cloudflare_origin`, `cloudflare_access`, `server_tokens`, `rate_limit`, `client_buffers`, `http_protocol`, `block_common_exploits`. Location policies override site policies for the same `type`.
 
 ## Sites
 
@@ -131,7 +131,8 @@ Restrict URL paths to trusted networks using the **`internal-lan`** catalog entr
 **Per-site** (optional):
 
 - `client_ip`: `remote_addr` (default) or `cloudflare` (sets `real_ip` from `CF-Connecting-IP`)
-- **`cloudflare-only`** policy: reject direct-origin requests missing Cloudflare headers
+- **`cloudflare-only`** policy: reject direct-origin requests missing Cloudflare headers. Optional `require_cloudflare_ip: true` also rejects TCP peers outside Cloudflare IPv4 ranges. Existing vhosts stay unchanged unless they opt in.
+- **`cloudflare_access`** policy (opt-in): `mode: "header"` requires `Cf-Access-Jwt-Assertion`. `mode: "jwt"` (default when `team_domain` and `aud` are set) validates the RS256 JWT against `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs` via a localhost verifier. Neither check applies to `/.well-known/acme-challenge/`. AUD is not fetched automatically; copy it from the Access app after the Cloudflare clump creates it.
 
 ## Upstream proxy headers
 
@@ -147,7 +148,7 @@ Set `"websocket": true` on locations that need Upgrade proxying. The global `map
 2. Add `defaults.nginx_waf.policy_definitions` for custom policies (e.g. `cloudflare-only`)
 3. Replace `waf: { enabled: true }` with `"policies": ["modsecurity-default", "hide-version", "block-exploits"]`
 4. Replace `locations[].access.internal_only` with `"policies": ["internal-lan"]`
-5. Cloudflare-fronted sites: add `"cloudflare-only"` to site `policies[]`
+5. Cloudflare-fronted sites: add `"cloudflare-only"` to site `policies[]`. Access-protected sites also add `cloudflare_access` after the Access app exists.
 6. Run `maintain` to push updated vhosts, maps, and ModSecurity profile files
 
 Legacy `waf` / `access` fields still work for one release via normalize-time migration.

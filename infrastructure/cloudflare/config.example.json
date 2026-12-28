@@ -45,5 +45,43 @@
         }
       ]
     }
-  ]
+  ],
+  "access": {
+    "identity_providers": [
+      { "id": "otp", "type": "onetimepin", "name": "One-time PIN login" }
+    ],
+    "applications": [
+      {
+        "id": "projects",
+        "domain": "projects.example.invalid",
+        "session_duration": "24h",
+        "allowed_idps": ["otp"],
+        "auto_redirect_to_identity": true,
+        "app_launcher_visible": false,
+        "policies": [
+          {
+            "id": "allow-owners",
+            "decision": "allow",
+            "precedence": 1,
+            "include": { "emails": ["owner@example.invalid"] }
+          }
+        ]
+      },
+      {
+        "id": "projects-acme",
+        "domain": "projects.example.invalid",
+        "path": ".well-known/acme-challenge/*",
+        "destinations": ["projects.example.invalid/.well-known/acme-challenge"],
+        "app_launcher_visible": false,
+        "policies": [
+          {
+            "id": "bypass-everyone",
+            "decision": "bypass",
+            "precedence": 1,
+            "include": { "everyone": true }
+          }
+        ]
+      }
+    ]
+  }
 }

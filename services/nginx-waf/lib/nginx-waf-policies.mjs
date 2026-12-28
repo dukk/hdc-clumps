@@ -301,6 +301,25 @@ export function normalizeResolvedPolicies(policies, catalog, context) {
           type: "cloudflare_origin",
           requireHeaders: p.require_headers !== false,
           requireCfRay: p.require_cf_ray === true,
+          requireCloudflareIp: p.require_cloudflare_ip === true,
+          denyStatus: typeof p.deny_status === "number" ? p.deny_status : 403,
+        };
+        break;
+      }
+      case "cloudflare_access": {
+        const teamDomain =
+          typeof p.team_domain === "string" && p.team_domain.trim() ? p.team_domain.trim() : "";
+        const aud = typeof p.aud === "string" && p.aud.trim() ? p.aud.trim() : "";
+        const modeRaw = typeof p.mode === "string" ? p.mode.trim().toLowerCase() : "";
+        const mode = modeRaw === "jwt" || modeRaw === "header" ? modeRaw : aud && teamDomain ? "jwt" : "header";
+        if (mode === "jwt" && (!teamDomain || !aud)) {
+          throw new Error(`${context}: cloudflare_access mode jwt needs team_domain and aud`);
+        }
+        out.cloudflare_access = {
+          type: "cloudflare_access",
+          mode,
+          teamDomain,
+          aud,
           denyStatus: typeof p.deny_status === "number" ? p.deny_status : 403,
         };
         break;
@@ -525,6 +544,9 @@ export function collectGroupPolicyPlan(sites, catalog) {
   const connLimitZones = new Map();
   let blockCommonExploits = false;
   let usesModsecurity = false;
+  let accessJwt = false;
+  /** @type {{ aud: string; teamDomain: string }[]} */
+  const accessJwtApps = [];
 
   for (const site of sites) {
     const id = typeof site.id === "string" ? site.id.trim() : "";
@@ -535,6 +557,7 @@ export function collectGroupPolicyPlan(sites, catalog) {
       modsecurityProfiles.set(String(ms.profileId), ms);
     }
     if (sitePlan.block_common_exploits) blockCommonExploits = true;
+    noteAccessJwt(sitePlan);
     addRateLimitZones(rateLimitZones, sitePlan);
     addConnLimitZone(connLimitZones, sitePlan);
 
@@ -551,6 +574,21 @@ export function collectGroupPolicyPlan(sites, catalog) {
       }
       addRateLimitZones(rateLimitZones, locPlan);
       addConnLimitZone(connLimitZones, locPlan);
+      noteAccessJwt(locPlan);
+    }
+  }
+
+  /**
+   * @param {Record<string, unknown>} plan
+   */
+  function noteAccessJwt(plan) {
+    const access = plan.cloudflare_access;
+    if (!access || access.mode !== "jwt") return;
+    accessJwt = true;
+    const aud = String(access.aud ?? "");
+    const teamDomain = String(access.teamDomain ?? "");
+    if (!accessJwtApps.some((a) => a.aud === aud && a.teamDomain === teamDomain)) {
+      accessJwtApps.push({ aud, teamDomain });
     }
   }
 
@@ -588,6 +626,8 @@ export function collectGroupPolicyPlan(sites, catalog) {
     authBearerHash: rateLimitList.some((z) => z.keySource === "auth_bearer_hash"),
     blockCommonExploits,
     usesModsecurity,
+    accessJwt,
+    accessJwtApps,
   };
 }
 

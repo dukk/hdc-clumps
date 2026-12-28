@@ -192,6 +192,63 @@ export function ensureAuthBearerHashSupport(opts) {
   uploadFile(exec, AUTH_BEARER_HASH_SCRIPT, script, log);
 }
 
+/**
+ * Install the localhost Access JWT verifier and auth_request module.
+ * Called only when a site opts into cloudflare_access mode jwt.
+ * @param {object} opts
+ * @param {ReturnType<typeof createConfigureExec>} opts.exec
+ * @param {import("../../../lib/host-provisioner.mjs").ProvisionLog} opts.log
+ * @param {{ aud: string; teamDomain: string }[]} opts.apps
+ */
+export function ensureAccessJwtSupport(opts) {
+  const { exec, log, apps } = opts;
+  runChecked(
+    exec,
+    "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y libnginx-mod-http-auth-request python3 openssl",
+    log,
+  );
+  const scriptPath = join(packageLibDir, "..", "assets", "hdc-nginx-waf-access-jwt.py");
+  const script = readFileSync(scriptPath, "utf8");
+  runChecked(exec, "mkdir -p /etc/hdc /usr/local/sbin", log);
+  uploadFile(exec, "/usr/local/sbin/hdc-nginx-waf-access-jwt", script, log);
+  runChecked(exec, "chmod 755 /usr/local/sbin/hdc-nginx-waf-access-jwt", log);
+  const config = JSON.stringify(
+    {
+      apps: apps.map((a) => ({
+        aud: a.aud,
+        team_domain: a.teamDomain.startsWith("https://")
+          ? a.teamDomain
+          : `https://${a.teamDomain.replace(/^https?:\/\//, "")}`,
+      })),
+    },
+    null,
+    2,
+  );
+  uploadFile(exec, "/etc/hdc/nginx-waf-access-jwt.json", `${config}\n`, log);
+  runChecked(exec, "chmod 755 /etc/hdc && chmod 644 /etc/hdc/nginx-waf-access-jwt.json", log);
+  const unit = `[Unit]
+Description=hdc nginx-waf Cloudflare Access JWT verifier
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/sbin/hdc-nginx-waf-access-jwt
+Restart=on-failure
+User=www-data
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+`;
+  uploadFile(exec, "/etc/systemd/system/hdc-nginx-waf-access-jwt.service", unit, log);
+  runChecked(
+    exec,
+    "systemctl daemon-reload && systemctl enable --now hdc-nginx-waf-access-jwt.service && systemctl restart hdc-nginx-waf-access-jwt.service",
+    log,
+  );
+}
+
 export function uploadHdcNginxGlobalInclude(opts) {
   const { exec, log, global, allSites } = opts;
   runChecked(exec, "mkdir -p /etc/nginx/hdc", log);
@@ -201,6 +258,9 @@ export function uploadHdcNginxGlobalInclude(opts) {
   };
   if (plan.authBearerHash) {
     ensureAuthBearerHashSupport({ exec, log });
+  }
+  if (plan.accessJwt) {
+    ensureAccessJwtSupport({ exec, log, apps: plan.accessJwtApps || [] });
   }
   const maps = renderHdcNginxMaps({
     websocketMapEnabled: sitesNeedWebsocketMap(allSites),
@@ -239,6 +299,7 @@ export function installNginxWafBase(opts) {
   ];
   if (dns01) pkgs.push("python3-certbot-dns-rfc2136");
   if (global.groupPolicyPlan?.authBearerHash) pkgs.push("libnginx-mod-http-perl");
+  if (global.groupPolicyPlan?.accessJwt) pkgs.push("libnginx-mod-http-auth-request");
   runChecked(
     exec,
     `export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y ${pkgs.join(" ")}`,

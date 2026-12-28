@@ -319,10 +319,10 @@ export function renderTrustedGeoForPolicy(opts) {
 
 /**
  * @param {Record<string, unknown>} sitePlan
- * @param {{ skipCloudflareOrigin?: boolean }} [opts]
+ * @param {{ skipCloudflareOrigin?: boolean; cloudflareIpVariable?: string }} [opts]
  */
 export function renderPolicyServerDirectives(sitePlan, opts = {}) {
-  const { skipCloudflareOrigin = false } = opts;
+  const { skipCloudflareOrigin = false, cloudflareIpVariable = "$hdc_cloudflare_ip" } = opts;
   /** @type {string[]} */
   const lines = [];
   const ms = sitePlan.modsecurity;
@@ -353,6 +353,10 @@ export function renderPolicyServerDirectives(sitePlan, opts = {}) {
       lines.push(`if ($http_cf_ray = "") { return ${deny}; }`);
     }
   }
+  if (cf?.requireCloudflareIp && !skipCloudflareOrigin) {
+    const deny = typeof cf.denyStatus === "number" ? cf.denyStatus : 403;
+    lines.push(`if (${cloudflareIpVariable} = 0) { return ${deny}; }`);
+  }
   const hp = sitePlan.http_protocol;
   if (hp?.minVersion === "1.1") {
     const deny = typeof hp.denyStatus === "number" ? hp.denyStatus : 505;
@@ -363,6 +367,55 @@ export function renderPolicyServerDirectives(sitePlan, opts = {}) {
   }
   if (!lines.length) return "";
   return `\n    ${lines.join("\n    ")}\n`;
+}
+
+export const ACCESS_JWT_AUTH_LOCATION = "/_hdc_cf_access_jwt";
+
+/**
+ * Location-level Access check. ACME challenge locations are rendered separately
+ * and never call this, so HTTP-01 stays reachable without a JWT.
+ * @param {Record<string, unknown>} locPlan
+ */
+export function renderAccessLocationDirectives(locPlan) {
+  const access = locPlan?.cloudflare_access;
+  if (!access) return "";
+  const deny = typeof access.denyStatus === "number" ? access.denyStatus : 403;
+  if (access.mode === "jwt") {
+    return `\n        auth_request ${ACCESS_JWT_AUTH_LOCATION};\n        auth_request_set $hdc_cf_access_aud $upstream_http_x_hdc_access_aud;`;
+  }
+  return `\n        if ($http_cf_access_jwt_assertion = "") { return ${deny}; }`;
+}
+
+/**
+ * Internal auth_request target. The verifier listens on localhost only.
+ * @param {string} aud
+ */
+export function renderAccessJwtAuthLocations(aud) {
+  const safeAud = String(aud ?? "").replace(/[^A-Za-z0-9._-]/g, "");
+  return `
+    location = ${ACCESS_JWT_AUTH_LOCATION} {
+        internal;
+        proxy_pass http://127.0.0.1:9081/verify;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Cf-Access-Jwt-Assertion $http_cf_access_jwt_assertion;
+        proxy_set_header X-HDC-Access-Aud ${safeAud};
+    }`;
+}
+
+/**
+ * geo: 1 when the TCP peer (before real_ip rewrite) is a Cloudflare proxy address.
+ * @param {"remote_addr" | "cloudflare"} clientIp
+ * @param {string} [geoVariable]
+ */
+export function renderCloudflareIpGeo(clientIp, geoVariable = "$hdc_cloudflare_ip") {
+  const geoSource = clientIp === "cloudflare" ? "$realip_remote_addr" : "$remote_addr";
+  const lines = [`geo ${geoSource} ${geoVariable} {`, "    default 0;"];
+  for (const cidr of CLOUDFLARE_IPV4_CIDRS) {
+    lines.push(`    ${cidr} 1;`);
+  }
+  lines.push("}", "");
+  return lines.join("\n");
 }
 
 /**
@@ -394,6 +447,13 @@ export function renderPolicyLocationDirectives(locPlan, geoVariable) {
   if (cl) {
     const limit = typeof cl.limit === "number" ? cl.limit : 20;
     parts.push(`limit_conn ${cl.zoneName} ${limit};`);
+  }
+  const accessLines = renderAccessLocationDirectives(locPlan).trim();
+  if (accessLines) {
+    for (const line of accessLines.split("\n")) {
+      const trimmed = line.trim();
+      if (trimmed) parts.push(trimmed);
+    }
   }
   if (!parts.length) return "";
   return `\n        ${parts.join("\n        ")}`;
@@ -998,14 +1058,15 @@ export function renderSiteVhost(opts) {
     return { parsed: siteUpstream, blockName: defaultBlockName };
   };
 
-  const serverDirectives = renderPolicyServerDirectives(sitePlan);
+  const cloudflareIpVariable = `$hdc_cfip_${id.replace(/-/g, "_")}`;
+  const serverDirectives = renderPolicyServerDirectives(sitePlan, { cloudflareIpVariable });
   const rateLimitServer = renderRateLimitServerDirectives(site, catalog);
   const tooManyLocation = siteUsesRequestLimits(site, catalog)
     ? `\n${renderTooManyRequestsLocation(site)}`
     : "";
   const serverDirectivesHttp80 =
     http01Acme && listen.includes(80)
-      ? renderPolicyServerDirectives(sitePlan, { skipCloudflareOrigin: true })
+      ? renderPolicyServerDirectives(sitePlan, { skipCloudflareOrigin: true, cloudflareIpVariable })
       : serverDirectives;
   const modsecGloballyOn = modsecurityEnabled && sitePlan.modsecurity?.enabled !== false;
   const http2Enabled = resolveTlsHttp2Enabled(tls, site, sitePlan, modsecurityEnabled);
@@ -1039,6 +1100,14 @@ export function renderSiteVhost(opts) {
     : "";
   const cloudflareRealIp =
     siteClientIp === "cloudflare" ? renderCloudflareRealIp(cloudflareIpv4) : "";
+  const cloudflareIpGeo = sitePlan.cloudflare_origin?.requireCloudflareIp
+    ? `${renderCloudflareIpGeo(siteClientIp, cloudflareIpVariable)}\n`
+    : "";
+  const accessJwtLocations =
+    sitePlan.cloudflare_access?.mode === "jwt"
+      ? renderAccessJwtAuthLocations(String(sitePlan.cloudflare_access.aud ?? ""))
+      : "";
+  const accessRedirect = renderAccessLocationDirectives(sitePlan);
 
   /** @type {string[]} */
   const blocks = [];
@@ -1063,14 +1132,14 @@ export function renderSiteVhost(opts) {
       httpServe = locBlocksHttp.join("\n");
     } else if (httpRedirect && tlsEnabled) {
       httpServe = `
-    location / {
+    location / {${accessRedirect}
         return 301 https://$host$request_uri;
     }`;
     } else if (!httpRedirect) {
       httpServe = locBlocksHttp.join("\n");
     } else {
       httpServe = `
-    location / {
+    location / {${accessRedirect}
         return 301 https://$host$request_uri;
     }`;
     }
@@ -1078,7 +1147,7 @@ export function renderSiteVhost(opts) {
     listen 80;
     listen [::]:80;
     server_name ${names.join(" ")};${serverDirectivesHttp80}${rateLimitServer}${httpProxiesOn80 ? uploadDirectives : ""}
-${acme}${cloudflareRealIp}${httpServe}${httpProxiesOn80 ? tooManyLocation : ""}
+${acme}${cloudflareRealIp}${accessJwtLocations}${httpServe}${httpProxiesOn80 ? tooManyLocation : ""}
 }
 `);
   }
@@ -1102,7 +1171,7 @@ ${acme}${cloudflareRealIp}${httpServe}${httpProxiesOn80 ? tooManyLocation : ""}
     ssl_certificate_key /etc/letsencrypt/live/${certName}/privkey.pem;
     include /etc/letsencrypt/options-ssl-nginx.conf;
     ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
-${acme443}${cloudflareRealIp}${locBlocks.join("\n")}${tooManyLocation}
+${acme443}${cloudflareRealIp}${accessJwtLocations}${locBlocks.join("\n")}${tooManyLocation}
 }
 `);
   } else if (!listen.includes(80)) {
@@ -1115,7 +1184,7 @@ ${locBlocks.join("\n")}${tooManyLocation}
   }
 
   const upstreamPrefix = upstreamBlocks.length ? `${upstreamBlocks.join("\n")}\n` : "";
-  return `# hdc site ${id}\n${upstreamPrefix}${trustedGeoBlock}${blocks.join("\n")}`;
+  return `# hdc site ${id}\n${upstreamPrefix}${trustedGeoBlock}${cloudflareIpGeo}${blocks.join("\n")}`;
 }
 
 /**

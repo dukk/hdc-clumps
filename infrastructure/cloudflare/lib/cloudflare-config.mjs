@@ -5,6 +5,7 @@ import {
   configEntryToCatchAll,
   configEntryToEmailRoutingRule,
 } from "./cloudflare-email-routing-config.mjs";
+import { normalizeAccessConfig } from "./cloudflare-access-config.mjs";
 
 /** @typedef {{ type: string; name: string; data: string; ttl: number; proxied: boolean; priority?: number }} NormalizedRecord */
 
@@ -199,13 +200,30 @@ export function normalizeCloudflareConfig(cfg) {
     });
   }
 
+  const access = normalizeAccessConfig(/** @type {Record<string, unknown>} */ (cfg));
+
   return {
     apiBase,
     accountId,
     zoneFilter: { mode, names: filterNames },
     zones,
     zonesByName: new Map(zones.map((z) => [z.name, z])),
+    manages_access: access.manages_access,
+    access,
   };
+}
+
+/**
+ * Prefer config / env account id, then the account on a listed zone.
+ * @param {string | null} configured
+ * @param {{ account_id?: string }[]} zones
+ */
+export function resolveCloudflareAccountId(configured, zones) {
+  if (typeof configured === "string" && configured.trim()) return configured.trim();
+  for (const z of zones) {
+    if (typeof z.account_id === "string" && z.account_id.trim()) return z.account_id.trim();
+  }
+  return null;
 }
 
 /**

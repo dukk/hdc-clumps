@@ -4,7 +4,7 @@
  *
  * Usage: hdc run infrastructure cloudflare maintain --
  *   [--zone <name>] [--dry-run] [--prune] [--skip-page-rules] [--skip-email-routing]
- *   [--no-report] [--report <path>]
+ *   [--skip-access] [--no-report] [--report <path>]
  */
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,7 +22,13 @@ import {
 } from "hdc/package/operation-report.mjs";
 import { repoRoot } from "hdc/cli/paths.mjs";
 import { createCloudflareClient } from "hdc/package/cloudflare-api.mjs";
-import { normalizeCloudflareConfig, normalizeZoneName, zonePassesFilter } from "hdc/package/cloudflare-config.mjs";
+import {
+  normalizeCloudflareConfig,
+  normalizeZoneName,
+  resolveCloudflareAccountId,
+  zonePassesFilter,
+} from "hdc/package/cloudflare-config.mjs";
+import { applyAccessSync, planAccessSync } from "hdc/package/cloudflare-access-sync.mjs";
 import { collectCloudflareDnsState } from "hdc/package/cloudflare-collect.mjs";
 import { applyZoneSync, planZoneSync } from "hdc/package/cloudflare-sync.mjs";
 import { applyPageRuleSync, planPageRuleSync } from "hdc/package/cloudflare-page-rules-sync.mjs";
@@ -60,6 +66,7 @@ async function main() {
   const prune = flags.prune === "1";
   const skipPageRules = flags["skip-page-rules"] === "1";
   const skipEmailRouting = flags["skip-email-routing"] === "1";
+  const skipAccess = flags["skip-access"] === "1";
 
   const reportCtx = createOperationReportContext({
     clumpId: "cloudflare",
@@ -67,11 +74,11 @@ async function main() {
     verb,
     argv,
     manifestNextSteps: MANIFEST_NEXT_STEPS,
-    extraFlags: { prune, skipPageRules, skipEmailRouting },
+    extraFlags: { prune, skipPageRules, skipEmailRouting, skipAccess },
   });
 
   log(
-    `${verb}: starting${reportCtx.dryRun ? " (dry-run)" : ""}${prune ? " (prune)" : ""}${skipPageRules ? " (skip page rules)" : ""}${skipEmailRouting ? " (skip email routing)" : ""}`
+    `${verb}: starting${reportCtx.dryRun ? " (dry-run)" : ""}${prune ? " (prune)" : ""}${skipPageRules ? " (skip page rules)" : ""}${skipEmailRouting ? " (skip email routing)" : ""}${skipAccess ? " (skip access)" : ""}`
   );
 
   const { data: cfgRaw, source } = loadClumpConfigFromClumpRoot(clumpRoot, {
@@ -299,6 +306,81 @@ async function main() {
         notes: emailNotes,
       });
       if (!emailOk) overallOk = false;
+    }
+  }
+
+  if (!skipAccess && config.manages_access) {
+    const accountId = resolveCloudflareAccountId(config.accountId, allZones);
+    log(
+      `planning Access sync (${config.access.applications.length} app(s), ${config.access.identity_providers.length} IdP(s))`
+    );
+    try {
+      if (!accountId) {
+        throw new Error(
+          "Cloudflare account id required for Access. Set cloudflare.account_id or HDC_CLOUDFLARE_ACCOUNT_ID."
+        );
+      }
+      log(`Access account id resolved`);
+      const [liveIdps, livePolicies, liveApps] = await Promise.all([
+        api.listAccessIdentityProviders(accountId),
+        api.listAccessPolicies(accountId),
+        api.listAccessApps(accountId),
+      ]);
+      const accessPlan = planAccessSync({
+        desiredIdps: config.access.identity_providers,
+        desiredApps: config.access.applications,
+        liveIdps,
+        livePolicies,
+        liveApps,
+        prune,
+        zoneName: onlyZone,
+      });
+      log(
+        `Access plan create=${accessPlan.summary.create} update=${accessPlan.summary.update} delete=${accessPlan.summary.delete}`
+      );
+      const accessApply = await applyAccessSync(api, accountId, accessPlan, {
+        dryRun: reportCtx.dryRun,
+        log,
+      });
+      if (!reportCtx.dryRun) {
+        const appsAfter = await api.listAccessApps(accountId);
+        for (const app of appsAfter) {
+          if (app.aud && app.name.startsWith("hdc-managed:")) {
+            log(`Access app ${app.name} AUD ${app.aud}`);
+          }
+        }
+        try {
+          const org = await api.getAccessOrganization(accountId);
+          if (org?.auth_domain) log(`Access team domain ${org.auth_domain}`);
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          pushWarning(reportCtx, `Access organization read failed: ${msg}`);
+        }
+      } else {
+        log("dry-run: AUD and team domain are read after a live maintain; nginx-waf does not fetch them");
+      }
+      recordStep(reportCtx, {
+        id: "access",
+        title: "Sync Cloudflare Access",
+        ran: true,
+        ok: accessApply.ok,
+        notes: [
+          `create ${accessPlan.summary.create}, update ${accessPlan.summary.update}, delete ${accessPlan.summary.delete}`,
+          ...(accessApply.results.filter((r) => !r.ok).map((r) => `${r.action} ${r.key}: ${r.error}`)),
+        ],
+      });
+      if (!accessApply.ok) overallOk = false;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      pushWarning(reportCtx, `Access: ${msg}`);
+      recordStep(reportCtx, {
+        id: "access",
+        title: "Sync Cloudflare Access",
+        ran: true,
+        ok: false,
+        notes: [msg],
+      });
+      overallOk = false;
     }
   }
 
