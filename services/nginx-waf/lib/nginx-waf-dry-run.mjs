@@ -7,7 +7,7 @@
  *
  * Without --read-host no remote command is issued at all (no SSH): cert presence is assumed and
  * stale-site pruning is reported as unknown. With --read-host, only the read commands in
- * READ_ONLY_COMMAND_PATTERNS (test -f, ls -1, cat) are forwarded to the host through a guard that throws
+ * READ_ONLY_COMMAND_PATTERNS (test -f, ls -1, cat, nginx -V) are forwarded to the host through a guard that throws
  * on anything else, so files can be diffed against the live copies.
  *
  * Also: strict argv validation for maintain so unknown / typo'd flags fail instead of running live.
@@ -160,6 +160,7 @@ export const READ_ONLY_COMMAND_PATTERNS = Object.freeze([
   /^ls -1 \/etc\/modsecurity\/hdc-waf-\*\.conf 2>\/dev\/null \|\| true$/,
   /^sh -c 'ls [A-Za-z0-9_./*-]+ 2>\/dev\/null \| head -1'$/,
   /^cat -- '[^'\n]+'$/,
+  /^nginx -V 2>&1$/,
 ]);
 
 /** @param {string} cmd */
@@ -251,6 +252,10 @@ export function createDryRunExec(opts) {
         if (c.startsWith("ls -1 /etc/modsecurity")) {
           plan.assumptions.push("stale ModSecurity profile pruning not computed (needs --read-host)");
           return ok();
+        }
+        if (c === "nginx -V 2>&1") {
+          plan.assumptions.push("nginx http_auth_request_module assumed present (no --read-host)");
+          return ok("nginx version: nginx/1.24.0\nconfigure arguments: --with-http_auth_request_module\n");
         }
         return ok("assumed\n");
       }

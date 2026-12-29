@@ -61,6 +61,13 @@ function fakeExec() {
     commands,
     run(cmd) {
       commands.push(String(cmd));
+      if (String(cmd) === "nginx -V 2>&1") {
+        return {
+          status: 0,
+          stdout: "nginx version: nginx/1.24.0\nconfigure arguments: --with-http_auth_request_module\n",
+          stderr: "",
+        };
+      }
       return { status: 0, stdout: "", stderr: "" };
     },
   };

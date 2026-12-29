@@ -1114,9 +1114,25 @@ export function renderSiteVhost(opts) {
 
   if (listen.includes(80)) {
     const acme = http01Acme ? renderAcmeChallengeLocation({ webroot, acmeChallengeProxy, acmePeers }) : "";
+    const port80IpDenyFor = (plan) =>
+      http01Acme ? renderCloudflareIpDenyDirective(plan, cloudflareIpVariable) : "";
+    const renderLocHttp80 = (loc, index) => {
+      const { parsed, blockName } = resolveLocUpstream(loc, index);
+      const proxyPass = renderProxyPassDirective(parsed, blockName);
+      const locPlan = resolveLocationPolicyPlan(site, loc, index, catalog, sitePlan);
+      return renderLocationBlock(
+        loc,
+        proxyPass,
+        parsed,
+        locPlan,
+        geoVariable,
+        wafNodeId,
+        port80IpDenyFor(locPlan),
+      );
+    };
     const locBlocksHttp =
       locations.length > 0
-        ? locations.map((loc, i) => renderLoc(loc, i))
+        ? locations.map((loc, i) => renderLocHttp80(loc, i))
         : [
             renderLocationBlock(
               { path: "/", proxy_headers: true },
@@ -1125,21 +1141,27 @@ export function renderSiteVhost(opts) {
               sitePlan,
               geoVariable,
               wafNodeId,
+              port80IpDenyFor(sitePlan),
             ),
           ];
+    const port80RedirectLead = (() => {
+      const ipDeny = port80IpDenyFor(sitePlan);
+      if (!ipDeny) return accessRedirect;
+      return `\n        ${ipDeny}${accessRedirect}`;
+    })();
     let httpServe;
     if (deferTlsUntilCertExists) {
       httpServe = locBlocksHttp.join("\n");
     } else if (httpRedirect && tlsEnabled) {
       httpServe = `
-    location / {${accessRedirect}
+    location / {${port80RedirectLead}
         return 301 https://$host$request_uri;
     }`;
     } else if (!httpRedirect) {
       httpServe = locBlocksHttp.join("\n");
     } else {
       httpServe = `
-    location / {${accessRedirect}
+    location / {${port80RedirectLead}
         return 301 https://$host$request_uri;
     }`;
     }
@@ -1188,15 +1210,6 @@ ${locBlocks.join("\n")}${tooManyLocation}
 }
 
 /**
- * @param {Record<string, unknown>} loc
- * @param {string} proxyPass
- * @param {ReturnType<typeof parseUpstream>} upstreamParsed
- * @param {Record<string, unknown>} locPlan
- * @param {string} geoVariable
- * @param {string} [wafNodeId]
- */
-
-/**
  * Ensure nginx location modifiers (=, ^~, ~, ~*) are separated from the URI/regex.
  * "location ~*^/login" is parsed as a prefix path, not a case-insensitive regex.
  * @param {string} path
@@ -1218,9 +1231,31 @@ export function renderLocationPath(path) {
   return normalizeLocationPath(path);
 }
 
-function renderLocationBlock(loc, proxyPass, upstreamParsed, locPlan, geoVariable, wafNodeId) {
+/**
+ * Location-level Cloudflare peer deny. Used on port 80 when HTTP-01 must keep
+ * /.well-known/acme-challenge/ reachable from Let's Encrypt (not a Cloudflare IP).
+ * @param {Record<string, unknown>} plan
+ * @param {string} cloudflareIpVariable
+ */
+export function renderCloudflareIpDenyDirective(plan, cloudflareIpVariable) {
+  const cf = plan?.cloudflare_origin;
+  if (!cf?.requireCloudflareIp) return "";
+  const deny = typeof cf.denyStatus === "number" ? cf.denyStatus : 403;
+  return `if (${cloudflareIpVariable} = 0) { return ${deny}; }`;
+}
+
+function renderLocationBlock(
+  loc,
+  proxyPass,
+  upstreamParsed,
+  locPlan,
+  geoVariable,
+  wafNodeId,
+  leadingDirectives = "",
+) {
   const path = renderLocationPath(typeof loc.path === "string" && loc.path.trim() ? loc.path.trim() : "/");
   const policyLines = renderPolicyLocationDirectives(locPlan, geoVariable);
+  const lead = leadingDirectives ? `\n        ${leadingDirectives}` : "";
   if (loc.return !== undefined && loc.return !== null && loc.return !== "") {
     const code = Number(loc.return);
     if (!Number.isInteger(code) || code < 200 || code > 599) {
@@ -1239,7 +1274,7 @@ function renderLocationBlock(loc, proxyPass, upstreamParsed, locPlan, geoVariabl
     const terminal = hasLimits
       ? `try_files /__hdc_waf_absent__ =${code};`
       : `return ${code};`;
-    return `    location ${path} {${policyLines}${typeLine}
+    return `    location ${path} {${lead}${policyLines}${typeLine}
         ${terminal}
     }`;
   }
@@ -1254,7 +1289,7 @@ function renderLocationBlock(loc, proxyPass, upstreamParsed, locPlan, geoVariabl
         proxy_cache_bypass $http_upgrade;`
     : "";
   const sslLines = renderProxySslLines(upstreamParsed);
-  return `    location ${path} {${policyLines}
+  return `    location ${path} {${lead}${policyLines}
         proxy_pass ${proxyPass};${headerLines}${sslLines}${websocketLines}
     }`;
 }

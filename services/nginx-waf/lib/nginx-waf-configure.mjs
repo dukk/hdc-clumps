@@ -193,8 +193,44 @@ export function ensureAuthBearerHashSupport(opts) {
   uploadFile(exec, AUTH_BEARER_HASH_SCRIPT, script, log);
 }
 
+/** nginx -V is the capability probe for the built-in auth_request module. */
+export const NGINX_VERSION_CMD = "nginx -V 2>&1";
+
 /**
- * Install the localhost Access JWT verifier and auth_request module.
+ * Ubuntu 24.04 nginx 1.24 builds http_auth_request_module in.
+ * @param {string} output
+ */
+export function nginxConfigureHasAuthRequest(output) {
+  const text = String(output ?? "");
+  if (/--without-http_auth_request_module(?:\s|$)/.test(text)) return false;
+  return /(?:^|\s)--with-http_auth_request_module(?:\s|$)/.test(text);
+}
+
+/**
+ * Fail before any nginx-waf file is written when Access jwt mode needs auth_request.
+ * @param {object} opts
+ * @param {ReturnType<typeof createConfigureExec>} opts.exec
+ * @param {import("../../../lib/host-provisioner.mjs").ProvisionLog} opts.log
+ */
+export function assertNginxAuthRequestModule(opts) {
+  const { exec, log } = opts;
+  log.info(`${exec.label}: ${NGINX_VERSION_CMD}`);
+  const r = exec.run(NGINX_VERSION_CMD, { capture: true });
+  const detail = `${r.stderr ?? ""}${r.stdout ?? ""}`.trim();
+  if ((r.status ?? 1) !== 0) {
+    throw new Error(
+      `cloudflare_access mode jwt requires nginx with http_auth_request_module; ${NGINX_VERSION_CMD} failed: ${detail || `exit ${r.status}`}`,
+    );
+  }
+  if (!nginxConfigureHasAuthRequest(detail)) {
+    throw new Error(
+      "cloudflare_access mode jwt requires nginx built with --with-http_auth_request_module (nginx -V). Ubuntu 24.04 nginx 1.24 includes this module.",
+    );
+  }
+}
+
+/**
+ * Install the localhost Access JWT verifier. auth_request is built into Ubuntu nginx.
  * Called only when a site opts into cloudflare_access mode jwt.
  * @param {object} opts
  * @param {ReturnType<typeof createConfigureExec>} opts.exec
@@ -203,9 +239,10 @@ export function ensureAuthBearerHashSupport(opts) {
  */
 export function ensureAccessJwtSupport(opts) {
   const { exec, log, apps } = opts;
+  assertNginxAuthRequestModule({ exec, log });
   runChecked(
     exec,
-    "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y libnginx-mod-http-auth-request python3 openssl",
+    "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y python3 openssl",
     log,
   );
   const scriptPath = join(packageLibDir, "..", "assets", "hdc-nginx-waf-access-jwt.py");
@@ -300,12 +337,14 @@ export function installNginxWafBase(opts) {
   ];
   if (dns01) pkgs.push("python3-certbot-dns-rfc2136");
   if (global.groupPolicyPlan?.authBearerHash) pkgs.push("libnginx-mod-http-perl");
-  if (global.groupPolicyPlan?.accessJwt) pkgs.push("libnginx-mod-http-auth-request");
   runChecked(
     exec,
     `export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y ${pkgs.join(" ")}`,
     log,
   );
+  if (global.groupPolicyPlan?.accessJwt) {
+    assertNginxAuthRequestModule({ exec, log });
+  }
   runChecked(exec, "mkdir -p /etc/nginx/hdc /var/www/letsencrypt", log);
   uploadHdcNginxGlobalInclude({ exec, log, global, allSites });
   runChecked(
@@ -433,6 +472,9 @@ export function configureNginxWafSites(opts) {
     acmeChallengeProxy = "",
     acmePeers = [],
   } = opts;
+  if (global.groupPolicyPlan?.accessJwt) {
+    assertNginxAuthRequestModule({ exec, log });
+  }
   runChecked(exec, "mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled", log);
   uploadHdcNginxGlobalInclude({ exec, log, global, allSites });
   const peersUpstream = global.challenge === "http-01" ? renderAcmePeersUpstream(acmePeers) : "";

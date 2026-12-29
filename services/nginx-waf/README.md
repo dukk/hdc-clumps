@@ -131,8 +131,8 @@ Restrict URL paths to trusted networks using the **`internal-lan`** catalog entr
 **Per-site** (optional):
 
 - `client_ip`: `remote_addr` (default) or `cloudflare` (sets `real_ip` from `CF-Connecting-IP`)
-- **`cloudflare-only`** policy: reject direct-origin requests missing Cloudflare headers. Optional `require_cloudflare_ip: true` also rejects TCP peers outside Cloudflare IPv4 ranges. Existing vhosts stay unchanged unless they opt in.
-- **`cloudflare_access`** policy (opt-in): `mode: "header"` requires `Cf-Access-Jwt-Assertion`. `mode: "jwt"` (default when `team_domain` and `aud` are set) validates the RS256 JWT against `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs` via a localhost verifier. Neither check applies to `/.well-known/acme-challenge/`. AUD is not fetched automatically; copy it from the Access app after the Cloudflare clump creates it.
+- **`cloudflare-only`** policy: reject direct-origin requests missing Cloudflare headers. Optional `require_cloudflare_ip: true` also rejects TCP peers outside Cloudflare IPv4 ranges, including on port 80. The peer test uses `$realip_remote_addr` when `client_ip` is `cloudflare` (the connecting address before `real_ip` rewrite), not a client-supplied header. On HTTP-01, `/.well-known/acme-challenge/` stays open so the first certificate can be issued. Existing vhosts stay unchanged unless they opt in.
+- **`cloudflare_access`** policy (opt-in): `mode: "header"` requires `Cf-Access-Jwt-Assertion`. `mode: "jwt"` (default when `team_domain` and `aud` are set) validates the RS256 JWT against `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs` via a localhost verifier and nginx `auth_request`. Ubuntu 24.04 nginx 1.24 already includes `http_auth_request_module`; maintain checks `nginx -V` and does not apt-install a separate auth-request package. Neither check applies to `/.well-known/acme-challenge/`. AUD is not fetched automatically; copy it from the Access app after the Cloudflare clump creates it.
 
 ## Upstream proxy headers
 

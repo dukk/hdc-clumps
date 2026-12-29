@@ -57,6 +57,47 @@ function render(site, extra = {}) {
   });
 }
 
+function projectsStyleSite() {
+  const projectsCatalog = mergePolicyDefinitions(
+    {
+      nginx_waf: {
+        modsecurity: { enabled: true, rule_engine: "On" },
+        policy_definitions: {
+          "cloudflare-only": {
+            type: "cloudflare_origin",
+            require_headers: true,
+            require_cloudflare_ip: true,
+            deny_status: 403,
+          },
+        },
+      },
+    },
+    null,
+  );
+  const site = {
+    id: "projects",
+    host_names: ["projects.example.invalid"],
+    listen: [80, 443],
+    upstream: "http://192.0.2.50:8080",
+    client_ip: "cloudflare",
+    tls: { enabled: true, cert_name: "projects.example.invalid", http_redirect: true },
+    policies: [
+      "modsecurity-default",
+      "cloudflare-only",
+      {
+        type: "cloudflare_access",
+        mode: "jwt",
+        team_domain: "example.cloudflareaccess.com",
+        aud: "abc123aud",
+      },
+      "hide-version",
+      "block-exploits",
+    ],
+    locations: [{ path: "/", proxy_headers: true }],
+  };
+  return { site, catalog: projectsCatalog };
+}
+
 describe("nginx-waf origin lock", () => {
   it("keeps existing vhosts byte-identical when they do not opt in", () => {
     expect(render(sampleSite)).toBe(readFileSync(join(here, "fixtures", "vhost-sample.conf"), "utf8"));
@@ -108,7 +149,7 @@ describe("nginx-waf origin lock", () => {
     expect(plan.cloudflare_access.mode).toBe("jwt");
   });
 
-  it("require_cloudflare_ip adds a peer geo check and still skips it on port 80 for HTTP-01", () => {
+  it("require_cloudflare_ip denies non-Cloudflare peers on port 80 except the ACME path", () => {
     const lockedCatalog = mergePolicyDefinitions(
       {
         nginx_waf: {
@@ -126,14 +167,60 @@ describe("nginx-waf origin lock", () => {
       null,
     );
     const vhost = render(proxied, { policyCatalog: lockedCatalog });
-    expect(vhost.startsWith("# hdc site example-proxied\ngeo ")).toBe(true);
-    expect(vhost).toContain("$hdc_cfip_example_proxied");
+    expect(vhost.startsWith("# hdc site example-proxied\ngeo $realip_remote_addr $hdc_cfip_example_proxied {")).toBe(
+      true,
+    );
+    expect(vhost).not.toContain("geo $remote_addr $hdc_cfip_example_proxied");
+    expect(vhost).not.toContain("geo $http_");
     const port80 = vhost.match(/server \{\s*listen 80;[\s\S]*?\n\}/)?.[0] ?? "";
     const port443 = vhost.match(/server \{\s*listen 443 ssl[\s\S]*?\n\}/)?.[0] ?? "";
-    expect(port80).not.toContain("$hdc_cfip_example_proxied = 0");
+    expect(port80).toContain("if ($hdc_cfip_example_proxied = 0) { return 403; }");
+    expect(port80).not.toContain('if ($http_cf_connecting_ip = "") { return 403; }');
     expect(port443).toContain("if ($hdc_cfip_example_proxied = 0) { return 403; }");
-    const acme = vhost.match(/location \^~ \/\.well-known\/acme-challenge\/ \{[\s\S]*?\n    \}/)?.[0] ?? "";
+    const acme = port80.match(/location \^~ \/\.well-known\/acme-challenge\/ \{[\s\S]*?\n    \}/)?.[0] ?? "";
     expect(acme).not.toContain("hdc_cfip_example_proxied");
+  });
+
+  it("projects-style site denies non-Cloudflare peers and requires JWT on port 80 while TLS is deferred", () => {
+    const { site, catalog: projectsCatalog } = projectsStyleSite();
+    const vhost = render(site, { policyCatalog: projectsCatalog, deferTlsUntilCertExists: true });
+    expect(vhost).toContain("geo $realip_remote_addr $hdc_cfip_projects {");
+    expect(vhost).not.toContain("listen 443 ssl");
+    const port80 = vhost.match(/server \{\s*listen 80;[\s\S]*?\n\}/)?.[0] ?? "";
+    expect(port80).toContain("proxy_pass http://192.0.2.50:8080");
+    expect(port80).toContain("if ($hdc_cfip_projects = 0) { return 403; }");
+    expect(port80).not.toMatch(/^    if \(\$hdc_cfip_projects = 0\)/m);
+    const slash = port80.match(/location \/ \{[\s\S]*?\n    \}/)?.[0] ?? "";
+    expect(slash).toContain("if ($hdc_cfip_projects = 0) { return 403; }");
+    expect(slash).toContain("auth_request /_hdc_cf_access_jwt;");
+    expect(slash).toContain("proxy_pass http://192.0.2.50:8080");
+    const acme = port80.match(/location \^~ \/\.well-known\/acme-challenge\/ \{[\s\S]*?\n    \}/)?.[0] ?? "";
+    expect(acme).toContain("root /var/www/letsencrypt;");
+    expect(acme).not.toContain("hdc_cfip_projects");
+    expect(acme).not.toContain("auth_request");
+    expect(port80).toContain("location = /_hdc_cf_access_jwt");
+  });
+
+  it("projects-style site keeps Cloudflare IP deny, ACME exemption, and JWT after the certificate exists", () => {
+    const { site, catalog: projectsCatalog } = projectsStyleSite();
+    const vhost = render(site, { policyCatalog: projectsCatalog });
+    expect(vhost).toContain("geo $realip_remote_addr $hdc_cfip_projects {");
+    const port80 = vhost.match(/server \{\s*listen 80;[\s\S]*?\n\}/)?.[0] ?? "";
+    const port443 = vhost.match(/server \{\s*listen 443 ssl[\s\S]*?\n\}/)?.[0] ?? "";
+    expect(port80).toContain("return 301 https://$host$request_uri;");
+    expect(port80).not.toContain("proxy_pass http://192.0.2.50:8080");
+    const redirect = port80.match(/location \/ \{[\s\S]*?\n    \}/)?.[0] ?? "";
+    expect(redirect).toContain("if ($hdc_cfip_projects = 0) { return 403; }");
+    expect(redirect).toContain("auth_request /_hdc_cf_access_jwt;");
+    const acme80 = port80.match(/location \^~ \/\.well-known\/acme-challenge\/ \{[\s\S]*?\n    \}/)?.[0] ?? "";
+    expect(acme80).not.toContain("hdc_cfip_projects");
+    expect(acme80).not.toContain("auth_request");
+    expect(port443).toContain("if ($hdc_cfip_projects = 0) { return 403; }");
+    const slash443 = port443.match(/location \/ \{[\s\S]*?\n    \}/)?.[0] ?? "";
+    expect(slash443).toContain("auth_request /_hdc_cf_access_jwt;");
+    expect(slash443).toContain("proxy_pass http://192.0.2.50:8080");
+    const acme443 = port443.match(/location \^~ \/\.well-known\/acme-challenge\/ \{[\s\S]*?\n    \}/)?.[0] ?? "";
+    expect(acme443).not.toContain("auth_request");
   });
 
   it("header mode rejects a missing Cf-Access-Jwt-Assertion outside the ACME location", () => {
