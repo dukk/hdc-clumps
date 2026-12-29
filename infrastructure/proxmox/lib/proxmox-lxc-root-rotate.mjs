@@ -551,6 +551,21 @@ export function mountGuestScript(vmid) {
 }
 
 /**
+ * Read whether the guest lock is mounted and whether the canonical rootfs is a mountpoint.
+ * @param {number} vmid
+ */
+export function mountStateScript(vmid) {
+  const id = Number(vmid);
+  const root = lxcRootfsPath(id);
+  return `set -eu
+lock=$(pct config ${id} | awk -F': ' '$1=="lock"{print $2}')
+if mountpoint -q ${shellQuote(root)}; then mp=yes; else mp=no; fi
+printf 'lock=%s\\n' "\${lock:-none}"
+printf 'mountpoint=%s\\n' "$mp"
+`;
+}
+
+/**
  * Confirm the canonical rootfs is mounted and the shadow path is safe.
  * Does not mount.
  * @param {number} vmid
@@ -612,7 +627,9 @@ export function sshWithStdin(ssh, script, stdinText, opts = {}) {
     });
     let stdout = "";
     let stderr = "";
+    let timedOut = false;
     const timer = setTimeout(() => {
+      timedOut = true;
       child.kill("SIGTERM");
     }, opts.timeoutMs ?? 60_000);
     child.stdout.setEncoding("utf8");
@@ -625,7 +642,7 @@ export function sshWithStdin(ssh, script, stdinText, opts = {}) {
     });
     child.on("error", () => {
       clearTimeout(timer);
-      resolve({ status: 1, stdout, stderr, argv });
+      resolve({ status: 1, stdout, stderr, argv, timedOut });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
@@ -634,6 +651,7 @@ export function sshWithStdin(ssh, script, stdinText, opts = {}) {
         stdout,
         stderr,
         argv,
+        timedOut,
       });
     });
     child.stdin.end(stdinText ?? "");
@@ -719,6 +737,12 @@ export async function maybeRunLxcRootRotate(argv, clumpRoot, deps = {}) {
   if (vmid === REFUSED_VMID) return fail(log, `CT ${REFUSED_VMID} is refused`);
 
   const vault = deps.vault ?? createPackageVaultAccess();
+  const vaultConfirmed = typeof vault.setSecretConfirmed === "function" && typeof vault.deleteSecret === "function";
+  if (!vaultConfirmed) {
+    const message = "hdc needs updating: this rotate requires setSecretConfirmed and deleteSecret";
+    if (!dryRun) return fail(log, `${message}; guest was not touched`);
+    log(message);
+  }
   if (!deps.vault && typeof vault.unlock === "function") {
     try {
       await vault.unlock({});
@@ -775,8 +799,9 @@ export async function maybeRunLxcRootRotate(argv, clumpRoot, deps = {}) {
     return fail(log, `${systemId}: node is missing openssl, perl, pct, or mountpoint; guest was not touched`);
   }
 
-  const session = createGuestSession({ ssh, vmid, running: guard.running, log });
-  let passwordChanged = false;
+  const sshTimeoutMs = typeof deps.sshTimeoutMs === "number" ? deps.sshTimeoutMs : undefined;
+  const session = createGuestSession({ ssh, vmid, running: guard.running, log, timeoutMs: sshTimeoutMs });
+  let passwordState = "unchanged";
   let outcome = null;
   try {
     if (!guard.running) {
@@ -900,26 +925,16 @@ export async function maybeRunLxcRootRotate(argv, clumpRoot, deps = {}) {
             generated = true;
             if (vaultRead.status === "found") {
               try {
-                await vault.setSecret(previousKey, vaultRead.value);
-                const prevBack = await readVaultSecret(vault, previousKey);
-                if (prevBack.status !== "found" || prevBack.value !== vaultRead.value) {
-                  outcome = fail(log, `${systemId}: could not keep the previous vault password; guest was not touched`);
-                }
+                await vault.setSecretConfirmed(previousKey, vaultRead.value);
               } catch {
-                outcome = fail(log, `${systemId}: vault save failed; guest was not touched`);
+                outcome = fail(log, `${systemId}: could not keep the previous vault password; guest was not touched`);
               }
             }
             if (!outcome) {
               try {
-                await vault.setSecret(vaultKey, password);
+                await vault.setSecretConfirmed(vaultKey, password);
               } catch {
                 outcome = fail(log, `${systemId}: vault save failed; guest was not touched`);
-              }
-            }
-            if (!outcome) {
-              const back = await readVaultSecret(vault, vaultKey);
-              if (back.status !== "found" || back.value !== password) {
-                outcome = fail(log, `${systemId}: vault readback did not confirm ${vaultKey}; guest was not touched`);
               }
             }
           }
@@ -949,17 +964,23 @@ export async function maybeRunLxcRootRotate(argv, clumpRoot, deps = {}) {
         }
 
         if (!outcome) {
+          passwordState = "unknown";
           const apply = guard.running
-            ? await sshWithStdin(ssh, runningApplyScript(vmid), password)
-            : await sshWithStdin(ssh, stoppedApplyScript(vmid), password);
+            ? await sshWithStdin(ssh, runningApplyScript(vmid), password, { timeoutMs: sshTimeoutMs })
+            : await sshWithStdin(ssh, stoppedApplyScript(vmid), password, { timeoutMs: sshTimeoutMs });
           password = "";
           const applyWord = String(apply.stdout ?? "").trim().split(/\n/).pop();
-          if (apply.status !== 0 || (applyWord !== "locked" && applyWord !== "unlocked")) {
+          const applyKnown = applyWord === "locked" || applyWord === "unlocked" || applyWord === "empty" || applyWord === "verify-failed";
+          if (apply.timedOut || (!applyKnown && apply.status !== 0)) {
+            passwordState = "unknown";
+            outcome = fail(log, `${systemId}: guest password state is unknown after the apply step; re-run with --resume`);
+          } else if (apply.status !== 0 || (applyWord !== "locked" && applyWord !== "unlocked")) {
+            passwordState = "unchanged";
             if (applyWord === "empty") outcome = fail(log, `${systemId}: root hash is empty; passwordless root is a security problem`);
             else if (applyWord === "verify-failed") outcome = fail(log, `${systemId}: guest password verification failed`);
             else outcome = fail(log, `${systemId}: guest password update failed`);
           } else {
-            passwordChanged = true;
+            passwordState = "changed";
             await dropPreviousCopy(vault, previousKey, systemId, log);
             outcome = {
               handled: true,
@@ -976,18 +997,34 @@ export async function maybeRunLxcRootRotate(argv, clumpRoot, deps = {}) {
               },
             };
           }
+          if (session.wasInterrupted()) {
+            process.exitCode = 1;
+            const detail =
+              passwordState === "changed"
+                ? "the guest password was changed"
+                : passwordState === "unknown"
+                  ? "whether the guest password was changed is unknown; re-run with --resume"
+                  : "the guest password was not changed";
+            outcome = fail(log, `${systemId}: interrupted; ${detail}`);
+          }
         }
       }
     }
   } finally {
     const closed = await session.close();
     if (!closed.ok) {
-      const changed = passwordChanged ? "the guest password was changed" : "the guest password was not changed";
+      const changed =
+        passwordState === "changed"
+          ? "the guest password was changed"
+          : passwordState === "unknown"
+            ? "whether the guest password was changed is unknown; re-run with --resume"
+            : "the guest password was not changed";
       outcome = fail(
         log,
         `${systemId}: unmount failed for CT ${vmid}; ${changed}. Recovery: pct unmount ${vmid}`,
       );
     }
+    if (session.wasInterrupted()) process.exitCode = 1;
   }
   return outcome ?? fail(log, `${systemId}: rotate did not finish`);
 }
@@ -1076,16 +1113,39 @@ async function recheckGuest(opts) {
  */
 export function createGuestSession(opts) {
   let mounted = false;
+  let mountUncertain = false;
   let interrupted = false;
+  let sawUnlocked = false;
+  /** @type {Promise<void> | null} */
+  let mountPromise = null;
   /** @type {Promise<{ ok: boolean }> | null} */
   let unmountPromise = null;
   /** @type {Promise<{ ok: boolean }> | null} */
   let closePromise = null;
+  const sshOpts = opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {};
+  const readMountState = async () => {
+    const state = await sshWithStdin(opts.ssh, mountStateScript(opts.vmid), "", sshOpts);
+    const text = String(state.stdout ?? "");
+    const lock = (text.match(/^lock=(.*)$/m) || [])[1];
+    const mountpoint = (text.match(/^mountpoint=(.*)$/m) || [])[1];
+    if (state.status !== 0 || (lock !== "mounted" && lock !== "none" && lock !== "") || (mountpoint !== "yes" && mountpoint !== "no")) {
+      return { known: false, mounted: false };
+    }
+    const lockedMounted = lock === "mounted";
+    const isMountpoint = mountpoint === "yes";
+    if (lockedMounted !== isMountpoint) return { known: false, mounted: false };
+    return { known: true, mounted: lockedMounted && isMountpoint };
+  };
   const unmountOnce = () => {
     if (unmountPromise) return unmountPromise;
     unmountPromise = (async () => {
+      if (mountPromise) await mountPromise;
+      if (mountUncertain) {
+        opts.log(`UNMOUNT FAILED for CT ${opts.vmid}. Recovery: pct unmount ${opts.vmid}`);
+        return { ok: false };
+      }
       if (!mounted) return { ok: true };
-      const r = await sshWithStdin(opts.ssh, `pct unmount ${opts.vmid}`);
+      const r = await sshWithStdin(opts.ssh, `pct unmount ${opts.vmid}`, "", sshOpts);
       if (r.status !== 0) {
         opts.log(`UNMOUNT FAILED for CT ${opts.vmid}. Recovery: pct unmount ${opts.vmid}`);
         return { ok: false };
@@ -1111,32 +1171,68 @@ export function createGuestSession(opts) {
     },
     async ensureMounted() {
       if (opts.running) return { ok: true };
-      const status = await sshWithStdin(opts.ssh, `pct status ${opts.vmid}`);
+      const status = await sshWithStdin(opts.ssh, `pct status ${opts.vmid}`, "", sshOpts);
       if (!String(status.stdout).includes("stopped")) {
         return { ok: false, message: `CT ${opts.vmid} is not stopped; refusing to mount` };
       }
+      const before = await readMountState();
+      if (!before.known) {
+        return { ok: false, message: `CT ${opts.vmid}: could not tell whether the guest is mounted. Recovery: pct unmount ${opts.vmid}` };
+      }
+      if (before.mounted) {
+        return { ok: false, message: `CT ${opts.vmid} is locked (mounted)` };
+      }
+      sawUnlocked = true;
       opts.log(`CT ${opts.vmid}: mounting stopped guest. If this run is interrupted, recover with: pct unmount ${opts.vmid}`);
-      const mount = await sshWithStdin(opts.ssh, mountGuestScript(opts.vmid));
-      if (mount.status !== 0) {
-        return { ok: false, message: `pct mount failed for CT ${opts.vmid}` };
-      }
-      mounted = true;
-      if (!String(mount.stdout ?? "").includes(lxcRootfsPath(opts.vmid))) {
-        return { ok: false, message: `pct mount failed for CT ${opts.vmid}` };
-      }
-      const check = await sshWithStdin(opts.ssh, mountCheckScript(opts.vmid));
-      if (check.status !== 0 || !String(check.stdout).includes("mounted")) {
-        const word = String(check.stdout ?? "").trim().split(/\n/).pop();
-        if (word === "symlink-etc" || word === "symlink-shadow" || word === "shadow-path") {
-          return { ok: false, message: `CT ${opts.vmid}: refusing symlinked shadow path` };
+      let mountResult = { ok: false, message: `pct mount failed for CT ${opts.vmid}` };
+      mountPromise = (async () => {
+        const mount = await sshWithStdin(opts.ssh, mountGuestScript(opts.vmid), "", sshOpts);
+        if (mount.status === 0) {
+          mounted = true;
+          if (!String(mount.stdout ?? "").includes(lxcRootfsPath(opts.vmid))) {
+            mountResult = { ok: false, message: `pct mount failed for CT ${opts.vmid}` };
+            return;
+          }
+        } else if (sawUnlocked) {
+          const after = await readMountState();
+          if (!after.known) {
+            mountUncertain = true;
+            mountResult = { ok: false, message: `pct mount result is unknown for CT ${opts.vmid}. Recovery: pct unmount ${opts.vmid}` };
+            return;
+          }
+          if (after.mounted) mounted = true;
+          else {
+            mountResult = { ok: false, message: `pct mount failed for CT ${opts.vmid}` };
+            return;
+          }
+        } else {
+          mountResult = { ok: false, message: `pct mount failed for CT ${opts.vmid}` };
+          return;
         }
-        return { ok: false, message: `mounted rootfs check failed for CT ${opts.vmid}` };
+        const check = await sshWithStdin(opts.ssh, mountCheckScript(opts.vmid), "", sshOpts);
+        if (check.status !== 0 || !String(check.stdout).includes("mounted")) {
+          const word = String(check.stdout ?? "").trim().split(/\n/).pop();
+          if (word === "symlink-etc" || word === "symlink-shadow" || word === "shadow-path") {
+            mountResult = { ok: false, message: `CT ${opts.vmid}: refusing symlinked shadow path` };
+          } else {
+            mountResult = { ok: false, message: `mounted rootfs check failed for CT ${opts.vmid}` };
+          }
+          return;
+        }
+        mountResult = { ok: true };
+      })();
+      await mountPromise;
+      if (interrupted) {
+        await unmountOnce();
+        if (!mountResult.ok && mountUncertain) return mountResult;
+        return { ok: false, message: `CT ${opts.vmid}: interrupted during mount` };
       }
-      return { ok: true };
+      return mountResult;
     },
     close() {
       if (closePromise) return closePromise;
       closePromise = (async () => {
+        if (mountPromise) await mountPromise;
         const result = await unmountOnce();
         process.off("SIGINT", onStop);
         process.off("SIGTERM", onStop);
@@ -1159,7 +1255,7 @@ async function dropPreviousCopy(vault, previousKey, systemId, log) {
   const previous = await readVaultSecret(vault, previousKey);
   if (previous.status !== "found") return;
   try {
-    await vault.deleteSecret(previousKey);
+    await vault.deleteSecret(previousKey, { includeLocal: true });
     log(`${systemId}: removed previous vault copy ${previousKey} after the guest password was verified`);
   } catch {
     log(`${systemId}: guest password verified; previous vault copy ${previousKey} is still stored`);

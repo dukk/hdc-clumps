@@ -54,7 +54,7 @@ for a in "$@"; do
   prev="$a"
 done
 if [ -z "$remote" ]; then remote="\${@: -1}"; fi
-exec sudo -n env PATH="$PATH" HDC_PCT_STATE="\${HDC_PCT_STATE:?}" bash -c "$remote"
+exec sudo -n env PATH="$PATH" HOME="\${HDC_TEST_HOME:?}" HDC_PCT_STATE="\${HDC_PCT_STATE:?}" bash -c "$remote"
 `;
   const pct = `#!/bin/bash
 set -eu
@@ -67,7 +67,15 @@ case "$cmd" in
   status)
     printf 'status: %s\\n' "$(cat "$state/$vmid/status")"
     ;;
+  config)
+    if [ -f "$state/$vmid/lock" ]; then
+      printf 'lock: %s\\n' "$(cat "$state/$vmid/lock")"
+    fi
+    ;;
   mount)
+    if [ -f "$state/$vmid/mount-delay" ]; then
+      sleep "$(cat "$state/$vmid/mount-delay")"
+    fi
     if [ -f "$state/$vmid/fail-mount" ]; then
       echo "pct mount failed" >&2
       exit 1
@@ -82,6 +90,9 @@ case "$cmd" in
     fi
     printf 'mounted\\n' > "$state/$vmid/lock"
     printf "mounted CT %s in '%s'\\n" "$vmid" "$root"
+    if [ -f "$state/$vmid/mount-then-fail" ]; then
+      exit 1
+    fi
     ;;
   unmount)
     if [ -f "$state/$vmid/fail-unmount" ]; then
@@ -98,6 +109,9 @@ case "$cmd" in
     if [ -f "$state/$vmid/missing-chpasswd" ]; then
       PATH=/usr/bin:/bin
       export PATH
+    fi
+    if [ -f "$state/$vmid/apply-delay" ] && [ "\${1:-}" = "chpasswd" ]; then
+      sleep "$(cat "$state/$vmid/apply-delay")"
     fi
     if [ -f "$state/$vmid/fail-chpasswd" ] && [ "\${1:-}" = "chpasswd" ]; then
       exit 1
@@ -160,9 +174,14 @@ function setupGuest(opts = {}) {
   const dir = mkdtempSync(join(tmpdir(), "hdc-rotate-"));
   const bin = join(dir, "bin");
   const state = join(dir, "state");
+  const home = join(dir, "home");
   mkdirSync(bin);
+  mkdirSync(home);
   mkdirSync(join(state, String(vmid), "rootfs"), { recursive: true });
   writeFakeTools(bin);
+  // Login shells may reset PATH from /etc/profile. Restore the fake tools afterwards.
+  writeFileSync(join(home, ".bash_profile"), `export PATH="${bin}:$PATH"\n`);
+  writeFileSync(join(home, ".profile"), `export PATH="${bin}:$PATH"\n`);
   const hash = opts.hashField ?? `!${opensslHash(opts.guestPassword ?? "old-fixture-not-real")}`;
   prepareRootfs(join(state, String(vmid), "rootfs"), hash);
   if (opts.symlinkEtc) {
@@ -184,12 +203,16 @@ function setupGuest(opts = {}) {
   if (opts.failChpasswd) writeFileSync(join(state, String(vmid), "fail-chpasswd"), "1\n");
   if (opts.failMount) writeFileSync(join(state, String(vmid), "fail-mount"), "1\n");
   if (opts.failUnmount) writeFileSync(join(state, String(vmid), "fail-unmount"), "1\n");
+  if (opts.mountDelay) writeFileSync(join(state, String(vmid), "mount-delay"), `${opts.mountDelay}\n`);
+  if (opts.mountThenFail) writeFileSync(join(state, String(vmid), "mount-then-fail"), "1\n");
+  if (opts.applyDelay) writeFileSync(join(state, String(vmid), "apply-delay"), `${opts.applyDelay}\n`);
   if (opts.corruptAfter) writeFileSync(join(state, String(vmid), "corrupt-after-chpasswd"), "1\n");
   bindHost(join(state, String(vmid), "rootfs"));
   sh("sudo", ["-n", "mkdir", "-p", `/var/lib/lxc/${vmid}/rootfs`]);
   const pathWas = process.env.PATH ?? "";
   process.env.PATH = `${bin}:${pathWas}`;
   process.env.HDC_PCT_STATE = state;
+  process.env.HDC_TEST_HOME = home;
   process.env.HDC_SSH_ARGV_LOG = join(dir, "ssh-argv.log");
   writeFileSync(process.env.HDC_SSH_ARGV_LOG, "");
   cleanups.push({ vmid, dir, pathWas, rootfs: join(state, String(vmid), "rootfs") });
@@ -206,7 +229,9 @@ afterEach(() => {
     rmSync(item.dir, { recursive: true, force: true });
   }
   delete process.env.HDC_PCT_STATE;
+  delete process.env.HDC_TEST_HOME;
   delete process.env.HDC_SSH_ARGV_LOG;
+  process.exitCode = 0;
 });
 
 function baseDeps(guest, overrides = {}) {
@@ -230,11 +255,18 @@ function baseDeps(guest, overrides = {}) {
       writes.push(`set:${key}`);
       store[key] = value;
     },
-    async deleteSecret(key) {
-      writes.push(`delete:${key}`);
+    async setSecretConfirmed(key, value) {
+      if (overrides.noConfirmed) throw new Error("confirmed save missing");
+      if (overrides.saveFails) throw new Error("save failed");
+      writes.push(`confirm:${key}`);
+      store[key] = value;
+    },
+    async deleteSecret(key, options) {
+      writes.push(`delete:${key}:${options?.includeLocal ? "local" : "remote"}`);
       delete store[key];
     },
   };
+  if (overrides.noConfirmed) delete vault.setSecretConfirmed;
   return {
     vault,
     log: (line) => logs.push(line),
@@ -270,6 +302,7 @@ function baseDeps(guest, overrides = {}) {
     listSnapshots: async () => (overrides.snapshot ? [{ name: "snap1" }] : []),
     backupRunning: async () => Boolean(overrides.backup),
     generatePassword: () => overrides.generated ?? FIXTURE,
+    sshTimeoutMs: overrides.sshTimeoutMs,
     sshForNode: () => ({ user: "root", host: "pve.example.invalid" }),
     logs,
   };
@@ -441,6 +474,97 @@ describe("rotate-lxc-root scripts", () => {
   it("creates the running hash temp file once", () => {
     const script = runningApplyScript(49057);
     expect(script.match(/hashfile=\$\(mktemp\)/g)).toEqual(["hashfile=$(mktemp)"]);
+  });
+
+  it("unmounts after SIGINT during pct mount and after the mount", async () => {
+    const during = setupGuest({ running: false, vmid: 49060, mountDelay: 1 });
+    const duringSession = createGuestSession({
+      ssh: { user: "root", host: "pve.example.invalid" },
+      vmid: during.vmid,
+      running: false,
+      log: () => {},
+    });
+    const mounting = duringSession.ensureMounted();
+    const started = Date.now();
+    while (!pctLog(during).includes("mount 49060") && Date.now() - started < 3000) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    process.emit("SIGINT");
+    const duringMount = await mounting;
+    const duringClose = await duringSession.close();
+    expect(duringMount.ok).toBe(false);
+    expect(duringClose.ok).toBe(true);
+    expect(duringSession.ownsMount()).toBe(false);
+    expect(pctLog(during).match(/^unmount 49060$/gm)).toEqual(["unmount 49060"]);
+
+    const after = setupGuest({ running: false, vmid: 49061 });
+    const afterSession = createGuestSession({
+      ssh: { user: "root", host: "pve.example.invalid" },
+      vmid: after.vmid,
+      running: false,
+      log: () => {},
+    });
+    expect((await afterSession.ensureMounted()).ok).toBe(true);
+    process.emit("SIGINT");
+    const afterClose = await afterSession.close();
+    expect(afterClose.ok).toBe(true);
+    expect(afterSession.ownsMount()).toBe(false);
+    expect(pctLog(after).match(/^unmount 49061$/gm)).toEqual(["unmount 49061"]);
+  });
+
+  it("unmounts when pct mount took effect but ssh returned non-zero", async () => {
+    const guest = setupGuest({ running: false, vmid: 49062, mountThenFail: true });
+    const session = createGuestSession({
+      ssh: { user: "root", host: "pve.example.invalid" },
+      vmid: guest.vmid,
+      running: false,
+      log: () => {},
+    });
+    const mounted = await session.ensureMounted();
+    expect(mounted.ok).toBe(true);
+    const closed = await session.close();
+    expect(closed.ok).toBe(true);
+    expect(pctLog(guest).match(/^unmount 49062$/gm)).toEqual(["unmount 49062"]);
+    expect(existsSync(join(guest.state, "49062/lock"))).toBe(false);
+  });
+
+  it("reports the password result after an interrupt during apply and an apply timeout", async () => {
+    const interrupted = setupGuest({ vmid: 49063, applyDelay: 1 });
+    const interruptedDeps = baseDeps(interrupted);
+    const running = run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], interruptedDeps, interrupted);
+    const started = Date.now();
+    while (!pctLog(interrupted).includes("chpasswd") && Date.now() - started < 4000) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    process.emit("SIGINT");
+    const interruptedResult = await running;
+    expect(interruptedResult.ok).toBe(false);
+    expect(interruptedResult.result.message).toMatch(/guest password was changed/);
+    expect(process.exitCode).toBe(1);
+
+    const timed = setupGuest({ vmid: 49064, applyDelay: 2 });
+    const timedDeps = baseDeps(timed, { sshTimeoutMs: 400 });
+    const timedResult = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], timedDeps, timed);
+    expect(timedResult.ok).toBe(false);
+    expect(timedResult.result.message).toMatch(/unknown/);
+    expect(timedResult.result.message).toMatch(/--resume/);
+    expect(timedResult.result.message).not.toMatch(/was not changed/);
+  });
+
+  it("refuses a live rotate without a confirmed vault save and lets a dry run continue", async () => {
+    const guest = setupGuest({ vmid: 49065 });
+    const liveDeps = baseDeps(guest, { noConfirmed: true });
+    const live = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], liveDeps, guest);
+    expect(live.ok).toBe(false);
+    expect(live.result.message).toMatch(/hdc needs updating/);
+    expect(liveDeps.vault.writes).toEqual([]);
+    expect(pctLog(guest)).not.toMatch(/^mount /m);
+
+    const dryDeps = baseDeps(guest, { noConfirmed: true, store: { [VAULT_KEY]: "vault-fixture-not-real" } });
+    const dry = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a", "--dry-run"], dryDeps, guest);
+    expect(dry.ok).toBe(true);
+    expect(dryDeps.logs.some((line) => line.includes("hdc needs updating"))).toBe(true);
+    expect(dryDeps.vault.writes).toEqual([]);
   });
 
   it("unmounts once when close runs twice", async () => {
