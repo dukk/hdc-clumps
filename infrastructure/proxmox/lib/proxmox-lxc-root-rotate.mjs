@@ -631,6 +631,9 @@ export function sshWithStdin(ssh, script, stdinText, opts = {}) {
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill("SIGTERM");
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.stdin.destroy();
     }, opts.timeoutMs ?? 60_000);
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
@@ -800,7 +803,15 @@ export async function maybeRunLxcRootRotate(argv, clumpRoot, deps = {}) {
   }
 
   const sshTimeoutMs = typeof deps.sshTimeoutMs === "number" ? deps.sshTimeoutMs : undefined;
-  const session = createGuestSession({ ssh, vmid, running: guard.running, log, timeoutMs: sshTimeoutMs });
+  const session = createGuestSession({
+    ssh,
+    vmid,
+    running: guard.running,
+    log,
+    timeoutMs: sshTimeoutMs,
+    mountPollMs: deps.mountPollMs,
+    mountPollAttempts: deps.mountPollAttempts,
+  });
   let passwordState = "unchanged";
   let outcome = null;
   try {
@@ -964,22 +975,17 @@ export async function maybeRunLxcRootRotate(argv, clumpRoot, deps = {}) {
         }
 
         if (!outcome) {
-          passwordState = "unknown";
           const apply = guard.running
             ? await sshWithStdin(ssh, runningApplyScript(vmid), password, { timeoutMs: sshTimeoutMs })
             : await sshWithStdin(ssh, stoppedApplyScript(vmid), password, { timeoutMs: sshTimeoutMs });
           password = "";
           const applyWord = String(apply.stdout ?? "").trim().split(/\n/).pop();
-          const applyKnown = applyWord === "locked" || applyWord === "unlocked" || applyWord === "empty" || applyWord === "verify-failed";
-          if (apply.timedOut || (!applyKnown && apply.status !== 0)) {
-            passwordState = "unknown";
-            outcome = fail(log, `${systemId}: guest password state is unknown after the apply step; re-run with --resume`);
-          } else if (apply.status !== 0 || (applyWord !== "locked" && applyWord !== "unlocked")) {
+          const beforeWrite = applyWord === "empty" || applyWord === "hash-failed" || applyWord === "missing";
+          if (beforeWrite) {
             passwordState = "unchanged";
             if (applyWord === "empty") outcome = fail(log, `${systemId}: root hash is empty; passwordless root is a security problem`);
-            else if (applyWord === "verify-failed") outcome = fail(log, `${systemId}: guest password verification failed`);
             else outcome = fail(log, `${systemId}: guest password update failed`);
-          } else {
+          } else if ((applyWord === "locked" || applyWord === "unlocked") && apply.status === 0) {
             passwordState = "changed";
             await dropPreviousCopy(vault, previousKey, systemId, log);
             outcome = {
@@ -996,6 +1002,12 @@ export async function maybeRunLxcRootRotate(argv, clumpRoot, deps = {}) {
                 root_lock: applyWord,
               },
             };
+          } else {
+            passwordState = "unknown";
+            const why = applyWord === "verify-failed"
+              ? "guest password verification failed"
+              : "guest password state is unknown after the apply step";
+            outcome = fail(log, `${systemId}: ${why}; whether the guest password was changed is unknown; re-run with --resume`);
           }
           if (session.wasInterrupted()) {
             process.exitCode = 1;
@@ -1123,6 +1135,19 @@ export function createGuestSession(opts) {
   /** @type {Promise<{ ok: boolean }> | null} */
   let closePromise = null;
   const sshOpts = opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {};
+  const pollAttempts = opts.mountPollAttempts ?? 4;
+  const pollMs = opts.mountPollMs ?? 250;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const droppedMount = (result) => result.timedOut || result.status === 255;
+  const pollMount = async () => {
+    let last = { known: false, mounted: false };
+    for (let i = 0; i < pollAttempts; i += 1) {
+      last = await readMountState();
+      if (!last.known || last.mounted || i === pollAttempts - 1) return last;
+      await sleep(pollMs);
+    }
+    return last;
+  };
   const readMountState = async () => {
     const state = await sshWithStdin(opts.ssh, mountStateScript(opts.vmid), "", sshOpts);
     const text = String(state.stdout ?? "");
@@ -1193,14 +1218,17 @@ export function createGuestSession(opts) {
             mountResult = { ok: false, message: `pct mount failed for CT ${opts.vmid}` };
             return;
           }
-        } else if (sawUnlocked) {
-          const after = await readMountState();
-          if (!after.known) {
+        } else if (sawUnlocked && droppedMount(mount)) {
+          const after = await pollMount();
+          if (after.known && after.mounted) mounted = true;
+          else {
             mountUncertain = true;
             mountResult = { ok: false, message: `pct mount result is unknown for CT ${opts.vmid}. Recovery: pct unmount ${opts.vmid}` };
             return;
           }
-          if (after.mounted) mounted = true;
+        } else if (sawUnlocked) {
+          const after = await readMountState();
+          if (after.known && after.mounted) mounted = true;
           else {
             mountResult = { ok: false, message: `pct mount failed for CT ${opts.vmid}` };
             return;

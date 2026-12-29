@@ -54,6 +54,11 @@ for a in "$@"; do
   prev="$a"
 done
 if [ -z "$remote" ]; then remote="\${@: -1}"; fi
+if printf '%s\\n' "$remote" | grep -q 'pct mount '; then
+  if ls "\${HDC_PCT_STATE:?}"/*/drop-ssh-mount >/dev/null 2>&1; then
+    exit 255
+  fi
+fi
 exec sudo -n env PATH="$PATH" HOME="\${HDC_TEST_HOME:?}" HDC_PCT_STATE="\${HDC_PCT_STATE:?}" bash -c "$remote"
 `;
   const pct = `#!/bin/bash
@@ -134,10 +139,26 @@ case "$cmd" in
     ;;
 esac
 `;
+  const openssl = `#!/bin/bash
+set -eu
+state="\${HDC_PCT_STATE:-}"
+if [ -n "$state" ] && compgen -G "$state/*/fail-hash" >/dev/null; then
+  input=$(cat)
+  if [ "$input" != "preflight" ]; then
+    printf 'not-a-hash\\n'
+    exit 0
+  fi
+  printf '%s' "$input" | /usr/bin/openssl "$@"
+  exit $?
+fi
+exec /usr/bin/openssl "$@"
+`;
   writeFileSync(join(dir, "ssh"), ssh);
   writeFileSync(join(dir, "pct"), pct);
+  writeFileSync(join(dir, "openssl"), openssl);
   chmodSync(join(dir, "ssh"), 0o755);
   chmodSync(join(dir, "pct"), 0o755);
+  chmodSync(join(dir, "openssl"), 0o755);
 }
 
 function prepareRootfs(rootfs, hashField) {
@@ -205,6 +226,9 @@ function setupGuest(opts = {}) {
   if (opts.failUnmount) writeFileSync(join(state, String(vmid), "fail-unmount"), "1\n");
   if (opts.mountDelay) writeFileSync(join(state, String(vmid), "mount-delay"), `${opts.mountDelay}\n`);
   if (opts.mountThenFail) writeFileSync(join(state, String(vmid), "mount-then-fail"), "1\n");
+  if (opts.dropSshMount) writeFileSync(join(state, String(vmid), "drop-ssh-mount"), "1\n");
+  if (opts.failHash) writeFileSync(join(state, String(vmid), "fail-hash"), "1\n");
+  if (opts.missingRoot) writeFileSync(join(state, String(vmid), "rootfs/etc/shadow"), "daemon:*:0:0:99999:7:::\n");
   if (opts.applyDelay) writeFileSync(join(state, String(vmid), "apply-delay"), `${opts.applyDelay}\n`);
   if (opts.corruptAfter) writeFileSync(join(state, String(vmid), "corrupt-after-chpasswd"), "1\n");
   bindHost(join(state, String(vmid), "rootfs"));
@@ -305,6 +329,8 @@ function baseDeps(guest, overrides = {}) {
     backupRunning: async () => Boolean(overrides.backup),
     generatePassword: () => overrides.generated ?? FIXTURE,
     sshTimeoutMs: overrides.sshTimeoutMs,
+    mountPollMs: overrides.mountPollMs,
+    mountPollAttempts: overrides.mountPollAttempts,
     sshForNode: () => ({ user: "root", host: "pve.example.invalid" }),
     logs,
   };
@@ -448,6 +474,40 @@ describe("rotate-lxc-root scripts", () => {
     expect(result.result.message).toMatch(/guest password was changed/);
     expect(result.result.message).toMatch(/pct unmount 49054/);
   });
+
+  it("treats verify-failed as unknown and keeps pre-write failures unchanged", async () => {
+    const hashed = setupGuest({ vmid: 49072, failHash: true });
+    const hashedResult = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], baseDeps(hashed), hashed);
+    expect(hashedResult.ok).toBe(false);
+    expect(hashedResult.result.message).toMatch(/guest password update failed/);
+    expect(hashedResult.result.message).not.toMatch(/unknown/);
+  });
+
+  it("treats a timed-out or dropped mount as uncertain when the guest stays unmounted", async () => {
+    const timed = setupGuest({ running: false, vmid: 49073, mountDelay: 3 });
+    const timedResult = await run(
+      ["--rotate-lxc-root", "--system-id", "pi-hole-a"],
+      baseDeps(timed, { running: false, sshTimeoutMs: 200, mountPollMs: 20, mountPollAttempts: 2 }),
+      timed,
+    );
+    expect(timedResult.ok).toBe(false);
+    expect(timedResult.result.message).toMatch(/pct unmount 49073/);
+    await new Promise((resolve) => setTimeout(resolve, 3500));
+    try {
+      sh("sudo", ["-n", "umount", "/var/lib/lxc/49073/rootfs"]);
+    } catch {
+      // The delayed mount may already have been cleaned up.
+    }
+
+    const dropped = setupGuest({ running: false, vmid: 49074, dropSshMount: true });
+    const droppedResult = await run(
+      ["--rotate-lxc-root", "--system-id", "pi-hole-a"],
+      baseDeps(dropped, { running: false, mountPollMs: 20, mountPollAttempts: 2 }),
+      dropped,
+    );
+    expect(droppedResult.ok).toBe(false);
+    expect(droppedResult.result.message).toMatch(/pct unmount 49074/);
+  }, 15000);
 
   it("does not unmount when pct mount itself fails", async () => {
     const guest = setupGuest({ running: false, vmid: 49055, failMount: true });
@@ -629,6 +689,9 @@ describe("rotate-lxc-root scripts", () => {
     const badResult = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], baseDeps(bad), bad);
     expect(badResult.ok).toBe(false);
     expect(badResult.result.message).toMatch(/verification failed/);
+    expect(badResult.result.message).toMatch(/unknown/);
+    expect(badResult.result.message).toMatch(/--resume/);
+    expect(badResult.result.message).not.toMatch(/was not changed/);
   });
 
   it("warns about old snapshots and refuses CT 488, locks, and backups", async () => {
