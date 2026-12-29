@@ -94,6 +94,137 @@ foo.projects IN A 192.0.2.77
     ).toThrow(/hidden/);
   });
 
+  it("adds the external CNAME target without appending the zone name", () => {
+    const live = `$TTL 3600
+@ IN SOA ns.example.invalid. hostmaster.example.invalid. 9 3600 1800 604800 86400
+@ IN NS ns.example.invalid.
+ns IN A 192.0.2.2
+projects 3600 IN CNAME waf.dukk.org.
+`;
+    const desired = [
+      {
+        type: "CNAME",
+        name: "projects",
+        data: "projects.dukk.org.cdn.cloudflare.net.",
+        ttl: 300,
+      },
+    ];
+    const plan = planOwnerUpdate({
+      liveText: live,
+      zone: "example.invalid",
+      ownerCanon: "projects",
+      desired,
+      dateSerial: "2026122901",
+    });
+    expect(plan.changed).toBe(true);
+    expect(plan.newText).toContain("projects.dukk.org.cdn.cloudflare.net.");
+    expect(plan.newText).not.toContain("cdn.cloudflare.net.example.invalid");
+    expect(plan.newText).not.toMatch(/CNAME\s+waf\.dukk\.org/);
+    expect(plan.newText).toMatch(/projects\s+300\s+IN\s+CNAME\s+projects\.dukk\.org\.cdn\.cloudflare\.net\./);
+  });
+
+  it("replaces other records at the CNAME owner", () => {
+    const live = `$TTL 3600
+@ IN SOA ns.example.invalid. hostmaster.example.invalid. 9 3600 1800 604800 86400
+@ IN NS ns.example.invalid.
+ns IN A 192.0.2.2
+projects 3600 IN A 192.0.2.80
+projects 3600 IN AAAA 2001:db8::80
+intranet 3600 IN A 192.0.2.50
+`;
+    const plan = planOwnerUpdate({
+      liveText: live,
+      zone: "example.invalid",
+      ownerCanon: "projects",
+      desired: [
+        {
+          type: "CNAME",
+          name: "projects",
+          data: "projects.dukk.org.cdn.cloudflare.net.",
+          ttl: 300,
+        },
+      ],
+      dateSerial: "2026122901",
+    });
+    expect(plan.newText).toContain("CNAME\tprojects.dukk.org.cdn.cloudflare.net.");
+    expect(plan.newText).not.toContain("192.0.2.80");
+    expect(plan.newText).not.toContain("2001:db8::80");
+    expect(plan.newText).toContain("intranet 3600 IN A 192.0.2.50");
+  });
+
+  it("refuses a CNAME when config also has another type at the same name", () => {
+    expect(() =>
+      desiredRecordsForOwner({
+        zoneIds: ["example.invalid"],
+        zoneDefinitions: {
+          "example.invalid": {
+            zone_type: "forward",
+            records: [
+              {
+                type: "CNAME",
+                name: "projects",
+                data: "projects.dukk.org.cdn.cloudflare.net.",
+                ttl: 300,
+              },
+              { type: "A", name: "projects", data: "192.0.2.80", ttl: 300 },
+            ],
+          },
+        },
+        zone: "example.invalid",
+        ownerCanon: "projects",
+        ns,
+      }),
+    ).toThrow(/CNAME cannot coexist/);
+  });
+
+  it("local CNAME stops the Cloudflare fallback CNAME waf.dukk.org", () => {
+    const root = mkdtempSync(join(tmpdir(), "hdc-bind-projects-cname-"));
+    const cfDir = join(root, "clumps/infrastructure/cloudflare");
+    mkdirSync(cfDir, { recursive: true });
+    writeFileSync(
+      join(cfDir, "config.json"),
+      JSON.stringify({
+        zones: [
+          {
+            name: "example.invalid",
+            records: [{ type: "CNAME", name: "projects", data: "waf.dukk.org", ttl: 300 }],
+          },
+        ],
+      }),
+    );
+    const zoneMap = {
+      "example.invalid": {
+        zone_type: "forward",
+        cloudflare_fallback: { zone: "example.invalid" },
+        records: [
+          {
+            type: "CNAME",
+            name: "projects",
+            data: "projects.dukk.org.cdn.cloudflare.net.",
+            ttl: 300,
+          },
+        ],
+      },
+    };
+    const desired = desiredRecordsForOwner({
+      zoneIds: ["example.invalid"],
+      zoneDefinitions: zoneMap,
+      zone: "example.invalid",
+      ownerCanon: "projects",
+      repoRoot: root,
+      ns,
+    });
+    expect(desired).toEqual([
+      {
+        type: "CNAME",
+        name: "projects",
+        data: "projects.dukk.org.cdn.cloudflare.net.",
+        ttl: 300,
+      },
+    ]);
+    expect(desired.some((r) => r.data.replace(/\.$/, "") === "waf.dukk.org")).toBe(false);
+  });
+
   it("local NS records suppress the Cloudflare fallback CNAME and render below the apex", () => {
     const root = mkdtempSync(join(tmpdir(), "hdc-bind-projects-"));
     const cfDir = join(root, "clumps/infrastructure/cloudflare");

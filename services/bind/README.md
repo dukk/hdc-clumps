@@ -46,21 +46,9 @@ hdc run service bind maintain -- --only record --zone example.invalid --name pro
 - If install, reload, or the primary serial check fails, the previous file is restored and reloaded. The error says whether that rollback worked.
 - After the primary serves the new serial, maintain waits (time-limited) until the secondary serves the same serial and owner records. A secondary timeout exits non-zero, reports that the primary is already updated, and does not roll back.
 
-Local `records[]` win over Cloudflare fallback at the same owner, so NS (or any other local type) at `projects` keeps a fallback `CNAME` from being merged.
+Local `records[]` win over Cloudflare fallback at the same owner, so a local CNAME (or any other local type) at `projects` keeps a fallback `CNAME` from being merged.
 
-### NS delegation lab result
-
-A local BIND 9.18 lab used the clump `named.conf.options` shape: recursion yes, `dnssec-validation` as rendered, global forwarders, no `forward only`, no views, no `minimal-responses`. An internal zone held `projects NS` records. Findings:
-
-- Recursive A/AAAA/HTTPS answers followed the **forwarders** when the forwarder returned data. `+norecurse` returned the NS referral. Answers had `qr rd ra` and no `aa` bit.
-- When the forwarder returned NODATA for AAAA/HTTPS and the delegated servers had those records, BIND then followed the NS set. A still came from the forwarder, so the types were mixed across sources.
-- When both the forwarder and the delegated servers returned NODATA for AAAA or HTTPS, the internal servers answered **SERVFAIL**, not a clean empty NOERROR. The delegated SOA owner was the parent zone.
-- `dig NS projects.<zone>` returned SERVFAIL.
-- With `dnssec-validation auto`, recursive lookups for the delegated name timed out or returned SERVFAIL; names still inside the internal zone continued to resolve.
-- A cached NXDOMAIN from before the NS records were installed did not delay the next lookup in this BIND 9.18 lab.
-- A CNAME at the same owner to a name that exists **in the internal zone** returned authoritative answers. Empty AAAA/HTTPS were clean NODATA.
-
-NS records below the apex are accepted by merge and by the zone renderer. They do not make the name resolve reliably on these recursive authoritative servers. Prefer a CNAME (or A/AAAA) to a name the internal zone already serves.
+NS below the apex is unreliable on these servers: they recurse with global forwarders, so a lookup follows the forwarder when it has data and only sometimes follows the NS set. Mixed types, SERVFAIL on empty answers, and `dnssec-validation auto` failures showed up in a BIND 9.18 lab. Use a CNAME or A/AAAA instead.
 
 ## Common flags
 

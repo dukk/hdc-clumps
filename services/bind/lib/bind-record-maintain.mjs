@@ -8,13 +8,16 @@ import {
   resolveRecordOwner,
 } from "./bind-record-update.mjs";
 import { querySoa } from "./bind-query-remote.mjs";
+import {
+  readRemoteFileChecked,
+  removeUploadTemps,
+  shellQuote,
+  uploadZoneTemp,
+} from "./bind-record-upload.mjs";
 
 const ZONE_DIR = "/var/lib/bind/zones";
-
-/** @param {string} s */
-function shellQuote(s) {
-  return `'${String(s).replace(/'/g, `'\\''`)}'`;
-}
+const PRIMARY_SERIAL_WAIT_MS = 15000;
+const PRIMARY_SERIAL_INTERVAL_MS = 500;
 
 /**
  * @param {{ run: Function }} exec
@@ -92,7 +95,7 @@ export function inspectLiveZone(exec, zone) {
   const dynamicNo = /dynamic:\s*no/i.test(statusText);
   const zonestatusMissing = !statusText.trim();
   const dynamic = journal || dynamicYes || (!dynamicNo && zonestatusMissing);
-  const text = captureOk(exec, `cat ${shellQuote(path)}`).stdout;
+  const text = readRemoteFileChecked(exec, path);
   return { path, journalPath: jnl, journal, dynamic, modeLine, text, statusText };
 }
 
@@ -112,6 +115,8 @@ export function inspectLiveZone(exec, zone) {
  * @param {number} [opts.secondaryIntervalMs]
  * @param {string} [opts.dateSerial]
  * @param {() => string} [opts.nowStamp]
+ * @param {number} [opts.primaryWaitMs]
+ * @param {number} [opts.primaryIntervalMs]
  */
 export async function runBindRecordMaintain(opts) {
   const log = opts.log ?? (() => {});
@@ -243,9 +248,14 @@ async function liveRecordUpdate(opts) {
   let frozen = false;
   const thawIfNeeded = () => {
     if (!frozen) return { ok: true };
-    const r = capture(primaryExec, `rndc thaw ${shellQuote(owner.zone)}`);
-    frozen = false;
-    return { ok: r.status === 0, detail: `${r.stderr ?? ""}${r.stdout ?? ""}`.trim() };
+    try {
+      const r = capture(primaryExec, `rndc thaw ${shellQuote(owner.zone)}`);
+      if (r.status === 0) frozen = false;
+      return { ok: r.status === 0, detail: `${r.stderr ?? ""}${r.stdout ?? ""}`.trim() };
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      return { ok: false, detail };
+    }
   };
 
   try {
@@ -297,9 +307,8 @@ async function liveRecordUpdate(opts) {
 
     const tmp = `${fresh.path}.hdc-new.${stamp}`;
     const bak = `${fresh.path}.bak.${stamp}`;
-    const b64 = Buffer.from(plan.newText, "utf8").toString("base64");
-    captureOk(primaryExec, `echo ${shellQuote(b64)} | base64 -d > ${shellQuote(tmp)}`);
     try {
+      uploadZoneTemp(primaryExec, tmp, plan.newText);
       captureOk(primaryExec, `named-checkzone ${shellQuote(owner.zone)} ${shellQuote(tmp)}`);
       const beforeDump = captureOk(
         primaryExec,
@@ -319,7 +328,7 @@ async function liveRecordUpdate(opts) {
           `mv -f ${shellQuote(tmp)} ${shellQuote(fresh.path)}`,
       );
     } catch (e) {
-      capture(primaryExec, `rm -f ${shellQuote(tmp)}`);
+      removeUploadTemps(primaryExec, tmp, `${tmp}.b64`);
       throw e;
     }
 
@@ -327,16 +336,43 @@ async function liveRecordUpdate(opts) {
       ? `rndc thaw ${shellQuote(owner.zone)}`
       : `rndc reload ${shellQuote(owner.zone)}`;
     const reload = capture(primaryExec, reloadCmd);
-    frozen = false;
-    const served = querySoa(primaryExec, owner.zone);
-    if (reload.status !== 0 || !served.ok || served.serial !== plan.newSerial) {
-      const rollback = rollbackPrimary({
+    if (reload.status === 0) frozen = false;
+    if (reload.status !== 0) {
+      const rollback = await rollbackPrimary({
         primaryExec,
         zone: owner.zone,
         path: fresh.path,
         bak,
         oldSerial: plan.liveSerial,
         dynamic: live.dynamic || live.journal,
+        waitMs: opts.primaryWaitMs ?? PRIMARY_SERIAL_WAIT_MS,
+        intervalMs: opts.primaryIntervalMs ?? PRIMARY_SERIAL_INTERVAL_MS,
+        log,
+      });
+      const detail = `${reload.stderr ?? ""}${reload.stdout ?? ""}`.trim() || `exit ${reload.status}`;
+      throw new Error(
+        `install/reload failed (rndc error: ${detail}); ` +
+          `rollback ${rollback.ok ? "succeeded" : "FAILED"}: ${rollback.detail}`,
+      );
+    }
+    const served = await waitForPrimarySerial({
+      primaryExec,
+      zone: owner.zone,
+      serial: plan.newSerial,
+      waitMs: opts.primaryWaitMs ?? PRIMARY_SERIAL_WAIT_MS,
+      intervalMs: opts.primaryIntervalMs ?? PRIMARY_SERIAL_INTERVAL_MS,
+      log,
+    });
+    if (!served.ok || served.serial !== plan.newSerial) {
+      const rollback = await rollbackPrimary({
+        primaryExec,
+        zone: owner.zone,
+        path: fresh.path,
+        bak,
+        oldSerial: plan.liveSerial,
+        dynamic: live.dynamic || live.journal,
+        waitMs: opts.primaryWaitMs ?? PRIMARY_SERIAL_WAIT_MS,
+        intervalMs: opts.primaryIntervalMs ?? PRIMARY_SERIAL_INTERVAL_MS,
         log,
       });
       throw new Error(
@@ -393,7 +429,7 @@ function defaultStamp() {
 /**
  * @param {object} opts
  */
-function rollbackPrimary(opts) {
+async function rollbackPrimary(opts) {
   const { primaryExec, zone, path, bak, oldSerial, dynamic, log } = opts;
   log(`rolling back ${path} from ${bak}`);
   const restore = capture(
@@ -410,14 +446,47 @@ function rollbackPrimary(opts) {
     primaryExec,
     dynamic ? `rndc thaw ${shellQuote(zone)}` : `rndc reload ${shellQuote(zone)}`,
   );
-  const served = querySoa(primaryExec, zone);
-  const ok = reload.status === 0 && served.ok && served.serial === oldSerial;
+  if (reload.status !== 0) {
+    const detail = `${reload.stderr ?? ""}${reload.stdout ?? ""}`.trim() || `exit ${reload.status}`;
+    return { ok: false, detail: `rndc error: ${detail}` };
+  }
+  const served = await waitForPrimarySerial({
+    primaryExec,
+    zone,
+    serial: oldSerial,
+    waitMs: opts.waitMs ?? PRIMARY_SERIAL_WAIT_MS,
+    intervalMs: opts.intervalMs ?? PRIMARY_SERIAL_INTERVAL_MS,
+    log,
+  });
+  const ok = served.ok && served.serial === oldSerial;
   return {
     ok,
     detail: ok
       ? `restored serial ${oldSerial}`
       : `reload=${reload.status} served=${served.serial || "(none)"} expected=${oldSerial}`,
   };
+}
+
+/**
+ * Poll until the primary serves the expected SOA serial. Zone reload is asynchronous.
+ * @param {object} opts
+ */
+async function waitForPrimarySerial(opts) {
+  const deadline = Date.now() + opts.waitMs;
+  let last = querySoa(opts.primaryExec, opts.zone);
+  while (true) {
+    if (last.ok && last.serial === opts.serial) {
+      return last;
+    }
+    if (Date.now() >= deadline) {
+      return last;
+    }
+    opts.log?.(
+      `waiting for primary serial ${opts.serial} (now ${last.serial || "(none)"})`,
+    );
+    await sleep(opts.intervalMs);
+    last = querySoa(opts.primaryExec, opts.zone);
+  }
 }
 
 /**

@@ -1,6 +1,8 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { runBindRecordMaintain } from "./bind-record-maintain.mjs";
+import { READ_CHUNK, UPLOAD_CHUNK, WINDOWS_COMMAND_LINE_LIMIT } from "./bind-record-upload.mjs";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -53,6 +55,8 @@ function fakeHost(opts = {}) {
   let serial = opts.serial ?? "2026010101";
   let frozen = false;
   let reloadAttempts = 0;
+  let soaQueriesAfterReload = 0;
+  let pendingSerial = null;
   const records = opts.records ?? ["waf.example.invalid."];
   const host = {
     label: opts.label ?? "fake",
@@ -61,11 +65,20 @@ function fakeHost(opts = {}) {
     get serial() {
       return serial;
     },
+    get frozen() {
+      return frozen;
+    },
     setSerial(v) {
       serial = v;
     },
     run(cmd) {
       commands.push(cmd);
+      if (opts.throwOnUpload && (/base64 -d/.test(cmd) || /printf %s /.test(cmd))) {
+        throw new Error("ssh helper failed during upload");
+      }
+      if (opts.failUpload && (/base64 -d/.test(cmd) || /printf %s /.test(cmd))) {
+        return { status: 1, stdout: "", stderr: "upload failed" };
+      }
       if (opts.failReload && /rndc (reload|thaw)/.test(cmd) && !cmd.includes("freeze")) {
         reloadAttempts += 1;
         if (reloadAttempts === 1) {
@@ -89,9 +102,28 @@ function fakeHost(opts = {}) {
           stderr: "",
         };
       }
-      if (cmd.startsWith("cat ")) {
-        const path = cmd.match(/cat '([^']+)'/)?.[1];
-        return { status: 0, stdout: files[path] ?? "", stderr: "" };
+      if (cmd.startsWith("sha256sum ")) {
+        const path = cmd.match(/sha256sum '([^']+)'/)?.[1];
+        const text = path ? files[path] ?? "" : "";
+        const hex = opts.badChecksum && path?.includes(".hdc-new.")
+          ? "0".repeat(64)
+          : createHash("sha256").update(text, "utf8").digest("hex");
+        return { status: 0, stdout: `${hex}  ${path}\n`, stderr: "" };
+      }
+      if (cmd.startsWith("wc -c ")) {
+        const path = cmd.match(/wc -c < '([^']+)'/)?.[1];
+        const text = path ? files[path] ?? "" : "";
+        return { status: 0, stdout: `${Buffer.byteLength(text, "utf8")}\n`, stderr: "" };
+      }
+      if (cmd.startsWith("dd ")) {
+        const path = cmd.match(/dd if='([^']+)'/)?.[1];
+        const bs = Number(cmd.match(/bs=(\d+)/)?.[1] ?? READ_CHUNK);
+        const skip = Number(cmd.match(/skip=(\d+)/)?.[1] ?? 0);
+        const buf = Buffer.from(path ? files[path] ?? "" : "", "utf8");
+        const slice = buf.subarray(skip * bs, skip * bs + bs);
+        const b64 = slice.toString("base64");
+        const stdout = opts.crlfRead ? b64.replace(/(.{16})/g, "$1\r\n") : b64;
+        return { status: 0, stdout, stderr: "" };
       }
       if (cmd.startsWith("named-journalprint")) {
         return { status: 0, stdout: opts.journalPending ? "pending update\n" : "", stderr: "" };
@@ -107,10 +139,35 @@ function fakeHost(opts = {}) {
         const m =
           text.match(/SOA[\s\S]*?\(\s*(\d+)/i) ||
           text.match(/SOA\s+\S+\s+\S+\s+(\d+)/i);
+        if (opts.neverReload) {
+          return { status: 0, stdout: "zone reload queued\n", stderr: "" };
+        }
+        if (opts.delayReload && m) {
+          pendingSerial = m[1];
+          soaQueriesAfterReload = 0;
+          return { status: 0, stdout: "zone reload queued\n", stderr: "" };
+        }
         if (m) serial = m[1];
         return { status: 0, stdout: "ok\n", stderr: "" };
       }
-      if (cmd.includes("base64 -d >")) {
+      if (cmd.includes(": > ") && cmd.includes(".b64")) {
+        const path = cmd.match(/: > '([^']+)'/)?.[1];
+        if (path) files[path] = "";
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.startsWith("printf %s ")) {
+        const m = cmd.match(/printf %s '([A-Za-z0-9+/=]*)' >> '([^']+)'/);
+        if (m) files[m[2]] = `${files[m[2]] ?? ""}${m[1]}`;
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("base64 -d ") && cmd.includes(".b64")) {
+        const src = cmd.match(/base64 -d '([^']+)'/)?.[1];
+        const dest = cmd.match(/> '([^']+)'/)?.[1];
+        if (src && dest) files[dest] = Buffer.from(files[src] ?? "", "base64").toString("utf8");
+        if (src) delete files[src];
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("base64 -d >") || (cmd.includes("echo ") && cmd.includes("base64 -d"))) {
         const b64 = cmd.match(/echo '([^']+)'/)?.[1] ?? "";
         const path = cmd.match(/> '([^']+)'/)?.[1];
         files[path] = Buffer.from(b64, "base64").toString("utf8");
@@ -140,11 +197,19 @@ function fakeHost(opts = {}) {
         return { status: 0, stdout: "", stderr: "" };
       }
       if (cmd.startsWith("rm -f ")) {
-        const path = cmd.match(/rm -f '([^']+)'/)?.[1];
-        if (path) delete files[path];
+        for (const path of [...cmd.matchAll(/'([^']+)'/g)].map((m) => m[1])) {
+          delete files[path];
+        }
         return { status: 0, stdout: "", stderr: "" };
       }
       if (cmd.includes("dig +short SOA")) {
+        if (pendingSerial != null) {
+          soaQueriesAfterReload += 1;
+          if (soaQueriesAfterReload >= 3) {
+            serial = pendingSerial;
+            pendingSerial = null;
+          }
+        }
         return {
           status: 0,
           stdout: `ns.example.invalid. hostmaster.example.invalid. ${serial} 3600 1800 604800 86400\n`,
@@ -183,6 +248,8 @@ function baseOpts(primary, secondary) {
     dateSerial: "2026122901",
     secondaryWaitMs: 20,
     secondaryIntervalMs: 5,
+    primaryWaitMs: 80,
+    primaryIntervalMs: 10,
     nowStamp: () => "TESTSTAMP",
     log: () => {},
   };
@@ -204,7 +271,7 @@ describe("bind-record-maintain", () => {
     expect(logs.join("\n")).toMatch(/after:/);
     expect(logs.join("\n")).toMatch(/wrote nothing/);
     const writes = primary.commands.filter((c) =>
-      /rndc freeze|rndc thaw|rndc reload|base64 -d|mv -f|cp -a|rm -f|> /.test(c),
+      /rndc freeze|rndc thaw|rndc reload|base64 -d|printf %s |mv -f|cp -a|rm -f|> /.test(c),
     );
     expect(writes).toEqual([]);
     expect(primary.files["/var/lib/bind/zones/example_invalid.zone"]).toBe(LIVE);
@@ -247,7 +314,7 @@ describe("bind-record-maintain", () => {
     expect(result.changed).toBe(false);
     expect(result.new_serial).toBe("2026010101");
     expect(primary.files["/var/lib/bind/zones/example_invalid.zone"]).toBe(matching);
-    expect(primary.commands.some((c) => /base64 -d|mv -f/.test(c))).toBe(false);
+    expect(primary.commands.some((c) => /base64 -d|printf %s |mv -f/.test(c))).toBe(false);
   });
 
   it("refuses dry-run when the journal has pending updates", async () => {
@@ -255,7 +322,7 @@ describe("bind-record-maintain", () => {
     await expect(
       runBindRecordMaintain({ ...baseOpts(primary, null), dryRun: true }),
     ).rejects.toThrow(/journal with pending updates/);
-    expect(primary.commands.some((c) => /rndc freeze|base64 -d|mv -f/.test(c))).toBe(false);
+    expect(primary.commands.some((c) => /rndc freeze|base64 -d|printf %s |mv -f/.test(c))).toBe(false);
   });
 
   it("rolls back when reload fails and reports whether rollback worked", async () => {
@@ -273,6 +340,69 @@ describe("bind-record-maintain", () => {
     );
     expect(primary.files["/var/lib/bind/zones/example_invalid.zone"]).toContain("2026122901");
     expect(primary.files["/var/lib/bind/zones/example_invalid.zone"]).toContain("elly.ns.cloudflare.com.");
+  });
+
+  it("waits through a delayed reload instead of rolling back", async () => {
+    const primary = fakeHost({ delayReload: true, dynamic: true });
+    const result = await runBindRecordMaintain(baseOpts(primary, null));
+    expect(result.ok).toBe(true);
+    expect(result.new_serial).toBe("2026122901");
+    expect(primary.files["/var/lib/bind/zones/example_invalid.zone"]).toContain("2026122901");
+    expect(primary.commands.filter((c) => c.includes("dig +short SOA")).length).toBeGreaterThan(1);
+  });
+
+  it("rolls back when the new serial never appears", async () => {
+    const primary = fakeHost({ neverReload: true });
+    await expect(runBindRecordMaintain(baseOpts(primary, null))).rejects.toThrow(/rollback/);
+    expect(primary.files["/var/lib/bind/zones/example_invalid.zone"]).toContain("2026010101");
+  });
+
+  it("uploads a zone file larger than 100 KB in chunks under the Windows command limit", async () => {
+    const pad = `; ${"x".repeat(120)}\n`.repeat(900);
+    const big = `${LIVE}${pad}`;
+    expect(Buffer.byteLength(big, "utf8")).toBeGreaterThan(100 * 1024);
+    const primary = fakeHost({ zoneText: big, dynamic: true });
+    const result = await runBindRecordMaintain(baseOpts(primary, null));
+    expect(result.ok).toBe(true);
+    expect(primary.commands.some((c) => c.startsWith("printf %s "))).toBe(true);
+    expect(primary.commands.every((c) => c.length < WINDOWS_COMMAND_LINE_LIMIT)).toBe(true);
+    expect(primary.commands.some((c) => c.length > UPLOAD_CHUNK)).toBe(true);
+    expect(primary.files["/var/lib/bind/zones/example_invalid.zone"]).toContain("elly.ns.cloudflare.com.");
+    expect(primary.files["/var/lib/bind/zones/example_invalid.zone"]).toContain(pad.slice(0, 40));
+    expect(primary.commands.some((c) => c.startsWith("cat "))).toBe(false);
+    expect(primary.commands.some((c) => c.startsWith("dd "))).toBe(true);
+  });
+
+  it("reads the live zone through chunked base64 even when stdout has CRLF", async () => {
+    const primary = fakeHost({ crlfRead: true, dynamic: true });
+    const result = await runBindRecordMaintain({ ...baseOpts(primary, null), dryRun: true });
+    expect(result.ok).toBe(true);
+    expect(result.changed).toBe(true);
+    expect(primary.commands.some((c) => c.startsWith("cat "))).toBe(false);
+  });
+
+  it("aborts and removes the temp file when the upload checksum does not match", async () => {
+    const primary = fakeHost({ badChecksum: true, dynamic: true });
+    await expect(runBindRecordMaintain(baseOpts(primary, null))).rejects.toThrow(/checksum mismatch/);
+    expect(primary.files["/var/lib/bind/zones/example_invalid.zone"]).toBe(LIVE);
+    expect(Object.keys(primary.files).some((p) => p.includes(".hdc-new."))).toBe(false);
+    expect(primary.frozen).toBe(false);
+    expect(primary.commands.some((c) => c.startsWith("rndc thaw"))).toBe(true);
+  });
+
+  it("thaws the zone after an upload failure", async () => {
+    const primary = fakeHost({ failUpload: true, dynamic: true });
+    await expect(runBindRecordMaintain(baseOpts(primary, null))).rejects.toThrow(/upload failed/);
+    expect(primary.frozen).toBe(false);
+    expect(primary.commands.some((c) => c.startsWith("rndc thaw"))).toBe(true);
+    expect(primary.files["/var/lib/bind/zones/example_invalid.zone"]).toBe(LIVE);
+  });
+
+  it("thaws the zone when the SSH helper throws during upload", async () => {
+    const primary = fakeHost({ throwOnUpload: true, dynamic: true });
+    await expect(runBindRecordMaintain(baseOpts(primary, null))).rejects.toThrow(/ssh helper failed/);
+    expect(primary.frozen).toBe(false);
+    expect(primary.commands.some((c) => c.startsWith("rndc thaw"))).toBe(true);
   });
 
   it("record mode source skips full-maintain steps", () => {
