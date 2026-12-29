@@ -137,7 +137,7 @@ async function waitForWebUi(user, pveHost, vmid, netbootXyz) {
 export async function installNetbootXyzInCt(user, pveHost, vmid, netbootXyz, install) {
   errout.write(`[hdc] netboot-xyz install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "netboot-xyz install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -186,7 +186,7 @@ export async function installNetbootXyzInCt(user, pveHost, vmid, netbootXyz, ins
 export async function maintainNetbootXyzInCt(user, pveHost, vmid, netbootXyz, install, opts = {}) {
   errout.write(`[hdc] netboot-xyz maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "netboot-xyz maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

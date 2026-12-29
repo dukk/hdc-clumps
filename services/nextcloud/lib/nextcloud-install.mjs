@@ -101,7 +101,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installNextcloudInCt(user, pveHost, vmid, nextcloud, install) {
   errout.write(`[hdc] nextcloud install: AIO mastercontainer in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "nextcloud install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -141,7 +141,7 @@ export async function installNextcloudInCt(user, pveHost, vmid, nextcloud, insta
 export async function maintainNextcloudInCt(user, pveHost, vmid, nextcloud, install, opts = {}) {
   errout.write(`[hdc] nextcloud maintain: refreshing AIO mastercontainer in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "nextcloud maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

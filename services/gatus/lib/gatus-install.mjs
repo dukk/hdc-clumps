@@ -108,7 +108,7 @@ export async function installGatusInCt(user, pveHost, vmid, gatus, opts = {}) {
   const label = opts.upgrade ? "upgrade" : "install";
   errout.write(`[hdc] gatus ${label}: building Gatus in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, `gatus ${label}`);
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: label, message: `CT ${vmid} not reachable via pct exec` };
   }

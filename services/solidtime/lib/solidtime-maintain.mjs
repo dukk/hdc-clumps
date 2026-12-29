@@ -214,7 +214,7 @@ export async function maintainSolidtimeInCt(user, pveHost, vmid, solidtime, opts
     return { ok: true, upgraded: false, message: "upgrade skipped" };
   }
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "solidtime maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

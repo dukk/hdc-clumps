@@ -111,7 +111,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installStirlingPdfInCt(user, pveHost, vmid, stirlingPdf, install, adminPassword) {
   errout.write(`[hdc] stirling-pdf install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "stirling-pdf install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -154,7 +154,7 @@ export async function installStirlingPdfInCt(user, pveHost, vmid, stirlingPdf, i
 export async function maintainStirlingPdfInCt(user, pveHost, vmid, stirlingPdf, install, adminPassword, opts = {}) {
   errout.write(`[hdc] stirling-pdf maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "stirling-pdf maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

@@ -119,7 +119,7 @@ export async function installWaddleViewControllerInCt(
 ) {
   errout.write(`[hdc] waddle-view-controller install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "waddle-view-controller install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -170,7 +170,7 @@ export async function maintainWaddleViewControllerInCt(
 ) {
   errout.write(`[hdc] waddle-view-controller maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "waddle-view-controller maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

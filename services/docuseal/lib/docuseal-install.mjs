@@ -113,7 +113,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installDocusealInCt(user, pveHost, vmid, docuseal, install, secrets) {
   errout.write(`[hdc] docuseal install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "docuseal install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -156,7 +156,7 @@ export async function installDocusealInCt(user, pveHost, vmid, docuseal, install
 export async function maintainDocusealInCt(user, pveHost, vmid, docuseal, install, secrets, opts = {}) {
   errout.write(`[hdc] docuseal maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "docuseal maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

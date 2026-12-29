@@ -27,7 +27,7 @@ function systemctlActive(user, pveHost, vmid, unit) {
  * @param {Record<string, unknown>} solidtime
  */
 export async function querySolidtimeInCt(user, pveHost, vmid, solidtime) {
-  const ready = await waitForCt(user, pveHost, vmid, 1500, "solidtime query");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

@@ -107,7 +107,7 @@ export async function maintainPostizUpgradeInCt(
   envContent,
   opts = {},
 ) {
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "postiz maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

@@ -71,7 +71,7 @@ export function buildHealthVerifyScript() {
 export async function maintainUptimeKumaInCt(user, pveHost, vmid, uptimeKuma, opts = {}) {
   errout.write(`[hdc] uptime-kuma maintain: CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "uptime-kuma maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

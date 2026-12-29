@@ -241,7 +241,7 @@ async function runHermesStackOnGuest(exec, hermes, install, secrets, opts = {}) 
 export async function installHermesInCt(user, pveHost, vmid, hermes, install, secrets) {
   errout.write(`[hdc] hermes install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "hermes install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -318,7 +318,7 @@ export async function installHermesInQemu(opts) {
 export async function maintainHermesInCt(user, pveHost, vmid, hermes, install, secrets, opts = {}) {
   errout.write(`[hdc] hermes maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "hermes maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

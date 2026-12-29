@@ -106,7 +106,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installMemosInCt(user, pveHost, vmid, memos, install) {
   errout.write(`[hdc] memos install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "memos install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -148,7 +148,7 @@ export async function installMemosInCt(user, pveHost, vmid, memos, install) {
 export async function maintainMemosInCt(user, pveHost, vmid, memos, install, opts = {}) {
   errout.write(`[hdc] memos maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "memos maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

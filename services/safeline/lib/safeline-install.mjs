@@ -181,7 +181,7 @@ export async function resetAdminInCt(user, pveHost, vmid, vault, safeline) {
 export async function installSafelineInCt(user, pveHost, vmid, safeline, install, postgresPassword, opts = {}) {
   errout.write(`[hdc] safeline install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "safeline install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -247,7 +247,7 @@ export async function installSafelineInCt(user, pveHost, vmid, safeline, install
 export async function maintainSafelineInCt(user, pveHost, vmid, safeline, install, postgresPassword, opts = {}) {
   errout.write(`[hdc] safeline maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "safeline maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
 
   const envContent = renderSafelineEnv(safeline, postgresPassword, install);

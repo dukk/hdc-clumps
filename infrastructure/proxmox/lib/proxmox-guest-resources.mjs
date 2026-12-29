@@ -187,36 +187,181 @@ async function getQemuRuntimeStatus(opts) {
   return "";
 }
 
+/** Seconds passed to LXC `/status/shutdown` (`timeout`). */
+export const LXC_SHUTDOWN_TIMEOUT_SEC = 120;
+
+const LXC_READBACK_ATTEMPTS = 8;
+const LXC_READBACK_DELAY_MS = 250;
+const MIB_BYTES = 1024 * 1024;
+
 /**
- * POST .../status/stop and wait for task (LXC).
- * @param {object} opts
+ * @param {number} ms
  */
-async function stopLxc(opts) {
+function sleepMs(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+/**
+ * @param {number} memoryMb
+ */
+function memoryMbToBytes(memoryMb) {
+  return memoryMb * MIB_BYTES;
+}
+
+/**
+ * @param {unknown} v
+ * @returns {number | undefined}
+ */
+function asNonNegativeInt(v) {
+  const n = typeof v === "number" ? v : typeof v === "string" && /^\d+$/.test(v.trim()) ? Number(v.trim()) : NaN;
+  if (!Number.isFinite(n) || n < 0) return undefined;
+  return Math.floor(n);
+}
+
+/**
+ * Full LXC `/status/current` payload (status, mem, maxmem, …).
+ * @param {object} opts
+ * @returns {Promise<Record<string, unknown>>}
+ */
+async function getLxcStatusCurrent(opts) {
   const { apiBase, authorization, rejectUnauthorized, node, vmid } = opts;
-  const log = opts.log ?? ((line) => errout.write(`${line}\n`));
-  const path = `/nodes/${encodeURIComponent(node)}/lxc/${encodeURIComponent(String(vmid))}/status/stop`;
-  log(`Stopping LXC ${vmid} on ${node} …`);
+  const path = `/nodes/${encodeURIComponent(node)}/lxc/${encodeURIComponent(String(vmid))}/status/current`;
   const body = await pveJsonRequest(
-    "POST",
+    "GET",
     apiBase,
     path,
     authorization,
     rejectUnauthorized,
-    pveFormBody({}),
+    undefined,
   );
-  const upid = extractPveUpid(pveData(body));
-  if (upid) {
-    await waitForPveTask({
+  const data = pveData(body);
+  return data && typeof data === "object" && !Array.isArray(data)
+    ? /** @type {Record<string, unknown>} */ (data)
+    : {};
+}
+
+/**
+ * LXC pending config rows, or null when the endpoint is absent.
+ * @param {object} opts
+ * @returns {Promise<Record<string, unknown>[] | null>}
+ */
+async function getLxcPendingConfig(opts) {
+  const { apiBase, authorization, rejectUnauthorized, node, vmid } = opts;
+  const path = `/nodes/${encodeURIComponent(node)}/lxc/${encodeURIComponent(String(vmid))}/pending`;
+  try {
+    const body = await pveJsonRequest(
+      "GET",
       apiBase,
-      node,
-      upid,
+      path,
       authorization,
       rejectUnauthorized,
-      timeoutMs: 300_000,
-      log,
-    });
+      undefined,
+    );
+    const data = pveData(body);
+    return Array.isArray(data)
+      ? data.filter((row) => row && typeof row === "object" && !Array.isArray(row))
+      : [];
+  } catch {
+    return null;
   }
-  log(`LXC ${vmid} stop finished on ${node}.`);
+}
+
+/**
+ * @param {Record<string, unknown>[] | null} rows
+ * @param {string} key
+ * @returns {unknown}
+ */
+function pendingField(rows, key) {
+  if (!rows) return undefined;
+  const row = rows.find((r) => r.key === key);
+  if (!row) return undefined;
+  if (row.pending !== undefined && row.pending !== null && row.pending !== "") return row.pending;
+  return row.value;
+}
+
+/**
+ * POST .../status/shutdown with forceStop=0 and wait for the task.
+ * Never falls back to `/status/stop`.
+ * @param {object} opts
+ */
+async function shutdownLxcGracefully(opts) {
+  const { apiBase, authorization, rejectUnauthorized, node, vmid } = opts;
+  const log = opts.log ?? ((line) => errout.write(`${line}\n`));
+  const timeoutSec =
+    typeof opts.shutdownTimeoutSec === "number" && opts.shutdownTimeoutSec > 0
+      ? Math.floor(opts.shutdownTimeoutSec)
+      : LXC_SHUTDOWN_TIMEOUT_SEC;
+  const path = `/nodes/${encodeURIComponent(node)}/lxc/${encodeURIComponent(String(vmid))}/status/shutdown`;
+  log(`Shutting down LXC ${vmid} on ${node} (timeout=${timeoutSec}s, forceStop=0) …`);
+  let body;
+  try {
+    body = await pveJsonRequest(
+      "POST",
+      apiBase,
+      path,
+      authorization,
+      rejectUnauthorized,
+      pveFormBody({ timeout: timeoutSec, forceStop: 0 }),
+    );
+  } catch (e) {
+    const status = await getLxcRuntimeStatus(opts);
+    throw new Error(
+      `LXC ${vmid} shutdown request failed: ${/** @type {Error} */ (e).message}. Container status: ${status || "unknown"}${status === "running" ? " (still running)" : ""}. Config was not changed.`,
+    );
+  }
+  const upid = extractPveUpid(pveData(body));
+  if (upid) {
+    try {
+      await waitForPveTask({
+        apiBase,
+        node,
+        upid,
+        authorization,
+        rejectUnauthorized,
+        timeoutMs: (timeoutSec + 30) * 1000,
+        log,
+      });
+    } catch (e) {
+      const status = await getLxcRuntimeStatus(opts);
+      throw new Error(
+        `LXC ${vmid} shutdown did not finish cleanly: ${/** @type {Error} */ (e).message}. Container status: ${status || "unknown"}${status === "running" ? " (still running)" : ""}. Config was not changed.`,
+      );
+    }
+  }
+  const after = await getLxcRuntimeStatus(opts);
+  if (after === "running") {
+    throw new Error(
+      `LXC ${vmid} shutdown finished but the container is still running. Config was not changed.`,
+    );
+  }
+  if (after && after !== "stopped") {
+    throw new Error(
+      `LXC ${vmid} shutdown finished but status is ${JSON.stringify(after)}, not stopped. Config was not changed.`,
+    );
+  }
+  log(`LXC ${vmid} shutdown finished on ${node} (status: ${after || "stopped"}).`);
+}
+
+/**
+ * Decide whether a running LXC can take the pending resource change live.
+ * Memory, swap, and cores are applied by Proxmox cgroup updates. A memory
+ * decrease is live only when current usage is at or below the new limit.
+ *
+ * @param {object} args
+ * @param {boolean} args.running
+ * @param {number | undefined} args.previousMemory
+ * @param {number} args.memoryMb
+ * @param {number | undefined} args.currentMemBytes
+ */
+export function lxcResourceChangeNeedsRestart(args) {
+  if (!args.running) return false;
+  const decreasing =
+    args.previousMemory !== undefined && args.memoryMb < args.previousMemory;
+  if (!decreasing) return false;
+  if (args.currentMemBytes === undefined) return true;
+  return args.currentMemBytes > memoryMbToBytes(args.memoryMb);
 }
 
 /**
@@ -421,6 +566,78 @@ export async function applyQemuGuestResources(opts) {
 
 /**
  * @param {object} opts
+ * @param {number} opts.memoryMb
+ * @param {number} opts.cores
+ * @param {boolean} opts.expectRunning
+ */
+async function readBackLxcResources(opts) {
+  const log = opts.log ?? ((line) => errout.write(`${line}\n`));
+  const attempts =
+    typeof opts.readbackAttempts === "number" && opts.readbackAttempts > 0
+      ? Math.floor(opts.readbackAttempts)
+      : LXC_READBACK_ATTEMPTS;
+  const delayMs =
+    typeof opts.readbackDelayMs === "number" && opts.readbackDelayMs >= 0
+      ? opts.readbackDelayMs
+      : LXC_READBACK_DELAY_MS;
+  const wantBytes = memoryMbToBytes(opts.memoryMb);
+  /** @type {string[]} */
+  let problems = [];
+
+  for (let i = 1; i <= attempts; i++) {
+    problems = [];
+    const cfg = await getLxcConfig(opts);
+    const storedMemory = asPositiveInt(cfg.memory);
+    const storedCores = asPositiveInt(cfg.cores);
+    if (storedMemory !== opts.memoryMb) {
+      problems.push(`config memory=${storedMemory ?? "?"} MiB (want ${opts.memoryMb})`);
+    }
+    if (storedCores !== opts.cores) {
+      problems.push(`config cores=${storedCores ?? "?"} (want ${opts.cores})`);
+    }
+
+    const pending = await getLxcPendingConfig(opts);
+    if (pending) {
+      const pendingMemory = asPositiveInt(pendingField(pending, "memory"));
+      const pendingCores = asPositiveInt(pendingField(pending, "cores"));
+      if (pendingMemory !== undefined && pendingMemory !== opts.memoryMb) {
+        problems.push(`pending memory=${pendingMemory} MiB (want ${opts.memoryMb})`);
+      }
+      if (pendingCores !== undefined && pendingCores !== opts.cores) {
+        problems.push(`pending cores=${pendingCores} (want ${opts.cores})`);
+      }
+    }
+
+    if (opts.expectRunning) {
+      const current = await getLxcStatusCurrent(opts);
+      const status = typeof current.status === "string" ? current.status.trim() : "";
+      const maxmem = asNonNegativeInt(current.maxmem);
+      if (status !== "running") {
+        problems.push(`runtime status=${status || "unknown"} (want running)`);
+      }
+      if (maxmem !== wantBytes) {
+        problems.push(
+          `running maxmem=${maxmem ?? "?"} bytes (want ${wantBytes} bytes = ${opts.memoryMb} MiB)`,
+        );
+      }
+    }
+
+    if (problems.length === 0) {
+      log(
+        `LXC ${opts.vmid}: readback ok — config memory=${opts.memoryMb} MiB cores=${opts.cores}${opts.expectRunning ? `, maxmem=${wantBytes} bytes` : ""}.`,
+      );
+      return;
+    }
+    if (i < attempts && delayMs > 0) await sleepMs(delayMs);
+  }
+
+  throw new Error(
+    `LXC ${opts.vmid}: resource readback mismatch after ${attempts} attempt(s): ${problems.join("; ")}`,
+  );
+}
+
+/**
+ * @param {object} opts
  * @param {string} opts.apiBase
  * @param {string} opts.authorization
  * @param {boolean} opts.rejectUnauthorized
@@ -430,46 +647,124 @@ export async function applyQemuGuestResources(opts) {
  * @param {number} opts.cores
  * @param {boolean} [opts.reboot]
  * @param {boolean} [opts.rebootOnChange]
+ * @param {boolean} [opts.dryRun]
+ * @param {number} [opts.shutdownTimeoutSec]
+ * @param {number} [opts.readbackAttempts]
+ * @param {number} [opts.readbackDelayMs]
  * @param {(line: string) => void} [opts.log]
  */
 export async function applyLxcGuestResources(opts) {
   const { apiBase, authorization, rejectUnauthorized, node, vmid, memoryMb, cores } = opts;
   const log = opts.log ?? ((line) => errout.write(`${line}\n`));
-  const statusOpts = { apiBase, authorization, rejectUnauthorized, node, vmid };
+  const statusOpts = {
+    apiBase,
+    authorization,
+    rejectUnauthorized,
+    node,
+    vmid,
+    log,
+    shutdownTimeoutSec: opts.shutdownTimeoutSec,
+    readbackAttempts: opts.readbackAttempts,
+    readbackDelayMs: opts.readbackDelayMs,
+  };
 
   const beforeCfg = await getLxcConfig(statusOpts);
   const previous = readConfigMemoryCores(beforeCfg);
   const needsChange = previous.memory !== memoryMb || previous.cores !== cores;
+  const previousOut = { memory: previous.memory, cores: previous.cores };
+  const applied = { memory: memoryMb, cores };
 
   if (!needsChange) {
     log(`LXC ${vmid}: memory=${memoryMb} cores=${cores} already match config — skipping.`);
     return {
       ok: true,
       changed: false,
-      previous: { memory: previous.memory, cores: previous.cores },
-      applied: { memory: memoryMb, cores },
+      previous: previousOut,
+      applied,
     };
   }
 
-  const wasRunning = (await getLxcRuntimeStatus(statusOpts)) === "running";
-  if (wasRunning) {
-    await stopLxc({ ...statusOpts, log });
+  const current = await getLxcStatusCurrent(statusOpts);
+  const runtimeStatus = typeof current.status === "string" ? current.status.trim() : "";
+  const wasRunning = runtimeStatus === "running";
+  const currentMemBytes = asNonNegativeInt(current.mem);
+  const needsRestart = lxcResourceChangeNeedsRestart({
+    running: wasRunning,
+    previousMemory: previous.memory,
+    memoryMb,
+    currentMemBytes,
+  });
+  const applyMode = !wasRunning ? "stopped" : needsRestart ? "restart" : "live";
+
+  if (opts.dryRun) {
+    const modeLabel =
+      applyMode === "live"
+        ? "live (no shutdown)"
+        : applyMode === "restart"
+          ? "restart (graceful shutdown, forceStop=0)"
+          : "config write on stopped container (will not start it)";
+    log(
+      `[dry-run] LXC ${vmid}: would set memory=${memoryMb} cores=${cores} (was memory=${previous.memory ?? "?"} cores=${previous.cores ?? "?"}) — ${modeLabel}.`,
+    );
+    return {
+      ok: true,
+      changed: true,
+      dryRun: true,
+      applyMode,
+      live: applyMode === "live",
+      previous: previousOut,
+      applied,
+    };
   }
 
   const configPath = `/nodes/${encodeURIComponent(node)}/lxc/${encodeURIComponent(String(vmid))}/config`;
-  log(
-    `LXC ${vmid}: setting memory=${memoryMb} cores=${cores} (was memory=${previous.memory ?? "?"} cores=${previous.cores ?? "?"}) …`,
-  );
-  await pveJsonRequest(
-    "PUT",
-    apiBase,
-    configPath,
-    authorization,
-    rejectUnauthorized,
-    pveFormBody({ memory: memoryMb, cores }),
-  );
+  const putConfig = async () => {
+    log(
+      `LXC ${vmid}: setting memory=${memoryMb} cores=${cores} (was memory=${previous.memory ?? "?"} cores=${previous.cores ?? "?"}) [${applyMode}] …`,
+    );
+    await pveJsonRequest(
+      "PUT",
+      apiBase,
+      configPath,
+      authorization,
+      rejectUnauthorized,
+      pveFormBody({ memory: memoryMb, cores }),
+    );
+  };
 
-  if (wasRunning) {
+  if (applyMode === "live") {
+    await putConfig();
+    await readBackLxcResources({
+      ...statusOpts,
+      memoryMb,
+      cores,
+      expectRunning: true,
+    });
+  } else if (applyMode === "restart") {
+    await shutdownLxcGracefully(statusOpts);
+    try {
+      await putConfig();
+      await readBackLxcResources({
+        ...statusOpts,
+        memoryMb,
+        cores,
+        expectRunning: false,
+      });
+    } catch (e) {
+      log(`LXC ${vmid}: change failed after clean shutdown — starting container again …`);
+      try {
+        await startLxc({ ...statusOpts, log });
+        const afterStart = await getLxcRuntimeStatus(statusOpts);
+        if (afterStart !== "running") {
+          throw new Error(`start after failed change left status ${afterStart || "unknown"}`);
+        }
+      } catch (startErr) {
+        throw new Error(
+          `LXC ${vmid}: ${/** @type {Error} */ (e).message}; also failed to start the container again: ${/** @type {Error} */ (startErr).message}`,
+        );
+      }
+      throw e;
+    }
     try {
       await startLxc({ ...statusOpts, log });
     } catch (e) {
@@ -479,23 +774,43 @@ export async function applyLxcGuestResources(opts) {
         `LXC ${vmid} start after resize reported ${/** @type {Error} */ (e).message} but container is running — continuing.`,
       );
     }
-    if (opts.reboot || opts.rebootOnChange) {
-      log(`LXC ${vmid}: restarted after resize (stop/start).`);
+    const afterStart = await getLxcRuntimeStatus(statusOpts);
+    if (afterStart !== "running") {
+      throw new Error(
+        `LXC ${vmid}: started after resource change but status is ${afterStart || "unknown"}.`,
+      );
     }
+    await readBackLxcResources({
+      ...statusOpts,
+      memoryMb,
+      cores,
+      expectRunning: true,
+    });
   } else {
+    await putConfig();
+    await readBackLxcResources({
+      ...statusOpts,
+      memoryMb,
+      cores,
+      expectRunning: false,
+    });
     const status = await getLxcRuntimeStatus(statusOpts);
     const shouldReboot = Boolean(opts.reboot || opts.rebootOnChange);
     if (shouldReboot && status === "running") {
       await rebootLxcGuest({ ...statusOpts, log });
     } else if (shouldReboot) {
       log(`LXC ${vmid}: reboot skipped (container not running).`);
+    } else {
+      log(`LXC ${vmid}: config updated while stopped — leaving it stopped.`);
     }
   }
 
   return {
     ok: true,
     changed: true,
-    previous: { memory: previous.memory, cores: previous.cores },
-    applied: { memory: memoryMb, cores },
+    applyMode,
+    live: applyMode === "live",
+    previous: previousOut,
+    applied,
   };
 }

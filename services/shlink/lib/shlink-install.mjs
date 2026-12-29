@@ -113,7 +113,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installShlinkInCt(user, pveHost, vmid, shlink, install, secrets) {
   errout.write(`[hdc] shlink install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "shlink install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -158,7 +158,7 @@ export async function installShlinkInCt(user, pveHost, vmid, shlink, install, se
 export async function maintainShlinkInCt(user, pveHost, vmid, shlink, install, secrets, opts = {}) {
   errout.write(`[hdc] shlink maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "shlink maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

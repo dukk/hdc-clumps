@@ -107,7 +107,7 @@ function buildPasswdScriptWithSecrets(mosquitto, secrets) {
  */
 export async function installMosquittoInCt(user, pveHost, vmid, mosquitto, secrets, opts = {}) {
   errout.write(`[hdc] mosquitto install: apt + config in CT ${vmid} …\n`);
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "mosquitto install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "mosquitto", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -155,7 +155,7 @@ export async function installMosquittoInCt(user, pveHost, vmid, mosquitto, secre
  */
 export async function maintainMosquittoInCt(user, pveHost, vmid, mosquitto, secrets, opts = {}) {
   errout.write(`[hdc] mosquitto maintain: re-applying config in CT ${vmid} …\n`);
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "mosquitto maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

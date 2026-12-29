@@ -109,7 +109,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installOpenWebuiInCt(user, pveHost, vmid, openWebui, install, secretKey, opts = {}) {
   errout.write(`[hdc] open-webui install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "open-webui install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -156,7 +156,7 @@ export async function installOpenWebuiInCt(user, pveHost, vmid, openWebui, insta
 export async function maintainOpenWebuiInCt(user, pveHost, vmid, openWebui, install, secretKey, opts = {}) {
   errout.write(`[hdc] open-webui maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "open-webui maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

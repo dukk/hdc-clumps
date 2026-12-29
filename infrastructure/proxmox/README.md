@@ -31,13 +31,25 @@ hdc help run infrastructure proxmox
 
 | Service id | Verb | Invoke | Summary |
 |------------|------|--------|---------|
-| `lxc-create` | deploy | `create-container` | Create LXC from ostemplate |
+| `lxc-create` | deploy | `create-container` | Create LXC from ostemplate. After create, memory/cores from config are applied; a running container is not force-stopped for those live cgroup changes |
 | `qemu-clone` | deploy | `create-vm` | Full clone from QEMU template (`agent=1` after clone) |
 | `qemu-list-templates` | deploy | `list-templates` | List template VMIDs |
 | `verify-templates` | maintain | — | SSH keys, APT sources, firewall, templates, NAS storage, `local-lvm-data` nodes, pvestatd drop-in, scheduled backup jobs, replication jobs, HA groups/resources/rules, guest startup order, host upgrades, QEMU guest agent report |
 | `cluster-snapshot` | query | — | Hypervisors and guests JSON |
 
 Bootstrap the local `hdc` user on Ubuntu hosts with `run infrastructure ubuntu maintain` or `users bootstrap-hdc` — not from `proxmox maintain`.
+
+### LXC memory and cores
+
+Service deploy and guest maintain sync `memory_mb` and `cores` through `applyLxcGuestResources`. Config values are MiB; `/status/current` `maxmem` is bytes.
+
+- Matching values: no config write and no restart.
+- Running container, memory increase or cores change: live `PUT .../lxc/{vmid}/config`, then read back stored config and running `maxmem`. No shutdown.
+- Running container, memory decrease: live only when current `mem` is at or below the new limit; otherwise graceful `/status/shutdown` with `timeout` and `forceStop=0`. A failed or timed-out shutdown leaves the config unchanged and never calls `/status/stop`.
+- Already stopped: config is updated and the container is left stopped. Deploy starts it later with `ensureLxcStarted` when install needs `pct exec`.
+- QEMU CPU-type changes still stop/start the VM (`/status/stop`); that path is separate.
+
+Swap, disk growth, and `features` are not applied by this helper.
 
 ## Common flags
 

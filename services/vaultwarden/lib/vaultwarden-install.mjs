@@ -164,7 +164,7 @@ export function resolveAdminTokenForEnv(user, pveHost, vmid, adminToken) {
 export async function installVaultwardenInCt(user, pveHost, vmid, vaultwarden, install, adminToken) {
   errout.write(`[hdc] vaultwarden install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "vaultwarden install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -209,7 +209,7 @@ export async function installVaultwardenInCt(user, pveHost, vmid, vaultwarden, i
 export async function maintainVaultwardenInCt(user, pveHost, vmid, vaultwarden, install, adminToken, opts = {}) {
   errout.write(`[hdc] vaultwarden maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "vaultwarden maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

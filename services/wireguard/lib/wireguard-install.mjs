@@ -66,7 +66,7 @@ function buildMaintainScript(configContent) {
  */
 export async function installWireguardInCt(user, pveHost, vmid, configContent) {
   errout.write(`[hdc] wireguard install: apt + config in CT ${vmid} …\n`);
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "wireguard install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "wireguard", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -86,7 +86,7 @@ export async function installWireguardInCt(user, pveHost, vmid, configContent) {
  */
 export async function maintainWireguardInCt(user, pveHost, vmid, configContent) {
   errout.write(`[hdc] wireguard maintain: re-applying wg0.conf in CT ${vmid} …\n`);
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "wireguard maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

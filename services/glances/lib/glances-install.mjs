@@ -101,7 +101,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installGlancesInCt(user, pveHost, vmid, glances, install) {
   errout.write(`[hdc] glances install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "glances install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -142,7 +142,7 @@ export async function installGlancesInCt(user, pveHost, vmid, glances, install) 
 export async function maintainGlancesInCt(user, pveHost, vmid, glances, install, opts = {}) {
   errout.write(`[hdc] glances maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "glances maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

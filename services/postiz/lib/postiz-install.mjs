@@ -402,7 +402,7 @@ export function stopPostizServicesInCt(user, pveHost, vmid) {
 export async function installPostizInCt(user, pveHost, vmid, postiz, install, dbPassword, jwtSecret, release) {
   errout.write(`[hdc] postiz install: native stack in CT ${vmid} (build may take several minutes) …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "postiz install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "native", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -469,7 +469,7 @@ export async function maintainPostizInCt(
   jwtSecret,
   opts = {},
 ) {
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "postiz maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

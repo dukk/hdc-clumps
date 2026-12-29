@@ -189,7 +189,7 @@ export async function setAdminPasswordInCt(user, pveHost, vmid, adminPassword) {
 export async function installYacyInCt(user, pveHost, vmid, yacy, install, opts = {}) {
   errout.write(`[hdc] yacy install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "yacy install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -254,7 +254,7 @@ export async function installYacyInCt(user, pveHost, vmid, yacy, install, opts =
 export async function maintainYacyInCt(user, pveHost, vmid, yacy, install, opts = {}) {
   errout.write(`[hdc] yacy maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "yacy maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

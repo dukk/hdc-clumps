@@ -114,7 +114,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installMeshcentralInCt(user, pveHost, vmid, meshcentral, install, mongoPassword) {
   errout.write(`[hdc] meshcentral install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "meshcentral install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -169,7 +169,7 @@ export async function maintainMeshcentralInCt(
 ) {
   errout.write(`[hdc] meshcentral maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "meshcentral maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

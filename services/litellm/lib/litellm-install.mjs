@@ -218,7 +218,7 @@ function renderStackFiles(litellm, secrets) {
 export async function installLitellmInCt(user, pveHost, vmid, litellm, install, secrets) {
   errout.write(`[hdc] litellm install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "litellm install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -273,7 +273,7 @@ export async function maintainLitellmInCt(user, pveHost, vmid, litellm, install,
     );
   }
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "litellm maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

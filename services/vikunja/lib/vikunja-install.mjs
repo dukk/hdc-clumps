@@ -115,7 +115,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installVikunjaInCt(user, pveHost, vmid, vikunja, install, secrets) {
   errout.write(`[hdc] vikunja install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "vikunja install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -158,7 +158,7 @@ export async function installVikunjaInCt(user, pveHost, vmid, vikunja, install, 
 export async function maintainVikunjaInCt(user, pveHost, vmid, vikunja, install, secrets, opts = {}) {
   errout.write(`[hdc] vikunja maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "vikunja maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

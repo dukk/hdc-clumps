@@ -146,7 +146,7 @@ async function waitForSearxngHttp(user, pveHost, vmid, searxng) {
 export async function installSearxngInCt(user, pveHost, vmid, searxng, install, secret) {
   errout.write(`[hdc] searxng install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "searxng install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -197,7 +197,7 @@ export async function installSearxngInCt(user, pveHost, vmid, searxng, install, 
 export async function maintainSearxngInCt(user, pveHost, vmid, searxng, install, secret, opts = {}) {
   errout.write(`[hdc] searxng maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "searxng maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

@@ -98,7 +98,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installScanopyInCt(user, pveHost, vmid, scanopy, install, postgresPassword) {
   errout.write(`[hdc] scanopy install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "scanopy install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -139,7 +139,7 @@ export async function installScanopyInCt(user, pveHost, vmid, scanopy, install, 
 export async function maintainScanopyInCt(user, pveHost, vmid, install) {
   errout.write(`[hdc] scanopy maintain: refreshing images in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "scanopy maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

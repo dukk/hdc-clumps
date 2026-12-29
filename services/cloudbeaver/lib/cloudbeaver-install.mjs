@@ -111,7 +111,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installCloudbeaverInCt(user, pveHost, vmid, cloudbeaver, install, adminPassword) {
   errout.write(`[hdc] cloudbeaver install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "cloudbeaver install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -162,7 +162,7 @@ export async function maintainCloudbeaverInCt(
 ) {
   errout.write(`[hdc] cloudbeaver maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "cloudbeaver maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

@@ -138,7 +138,7 @@ export function uptimeKumaInstalled(user, pveHost, vmid) {
 export async function installUptimeKumaInCt(user, pveHost, vmid, uptimeKuma) {
   errout.write(`[hdc] uptime-kuma install: release + npm install in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "uptime-kuma install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "tarball", message: `CT ${vmid} not reachable via pct exec` };
   }

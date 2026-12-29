@@ -111,7 +111,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installUnleashInCt(user, pveHost, vmid, unleash, install, secrets) {
   errout.write(`[hdc] unleash install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "unleash install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -154,7 +154,7 @@ export async function installUnleashInCt(user, pveHost, vmid, unleash, install, 
 export async function maintainUnleashInCt(user, pveHost, vmid, unleash, install, secrets, opts = {}) {
   errout.write(`[hdc] unleash maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "unleash maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

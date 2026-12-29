@@ -309,7 +309,7 @@ export function buildInstallScript(solidtime, dbPassword) {
 export async function installSolidtimeInCt(user, pveHost, vmid, solidtime, dbPassword) {
   errout.write(`[hdc] solidtime install: unattended install in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "solidtime install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "unattended", message: `CT ${vmid} not reachable via pct exec` };
   }

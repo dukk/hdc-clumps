@@ -139,7 +139,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installAppriseInCt(user, pveHost, vmid, apprise, install) {
   errout.write(`[hdc] apprise install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "apprise install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -181,7 +181,7 @@ export async function installAppriseInCt(user, pveHost, vmid, apprise, install) 
 export async function maintainAppriseInCt(user, pveHost, vmid, apprise, install, opts = {}) {
   errout.write(`[hdc] apprise maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "apprise maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

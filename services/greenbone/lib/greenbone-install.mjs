@@ -101,7 +101,7 @@ function buildComposeDownScript(composeDirPath) {
  */
 export async function installGreenboneInCt(user, pveHost, vmid, greenbone, install, adminPassword) {
   errout.write(`[hdc] greenbone install: Docker Compose in CT ${vmid} …\n`);
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "greenbone install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -126,7 +126,7 @@ export async function installGreenboneInCt(user, pveHost, vmid, greenbone, insta
  */
 export async function maintainGreenboneInCt(user, pveHost, vmid, greenbone, install, adminPassword) {
   errout.write(`[hdc] greenbone maintain: refreshing stack in CT ${vmid} …\n`);
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "greenbone maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

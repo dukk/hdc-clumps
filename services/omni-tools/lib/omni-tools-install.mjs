@@ -101,7 +101,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installOmniToolsInCt(user, pveHost, vmid, OmniTools, install) {
   errout.write(`[hdc] omni-tools install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "omni-tools install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -142,7 +142,7 @@ export async function installOmniToolsInCt(user, pveHost, vmid, OmniTools, insta
 export async function maintainOmniToolsInCt(user, pveHost, vmid, OmniTools, install, opts = {}) {
   errout.write(`[hdc] omni-tools maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "omni-tools maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

@@ -101,7 +101,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installOpenspeedtestInCt(user, pveHost, vmid, openspeedtest, install) {
   errout.write(`[hdc] openspeedtest install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "openspeedtest install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -142,7 +142,7 @@ export async function installOpenspeedtestInCt(user, pveHost, vmid, openspeedtes
 export async function maintainOpenspeedtestInCt(user, pveHost, vmid, openspeedtest, install, opts = {}) {
   errout.write(`[hdc] openspeedtest maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "openspeedtest maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

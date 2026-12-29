@@ -101,7 +101,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installItToolsInCt(user, pveHost, vmid, itTools, install) {
   errout.write(`[hdc] it-tools install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "it-tools install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -142,7 +142,7 @@ export async function installItToolsInCt(user, pveHost, vmid, itTools, install) 
 export async function maintainItToolsInCt(user, pveHost, vmid, itTools, install, opts = {}) {
   errout.write(`[hdc] it-tools maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "it-tools maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

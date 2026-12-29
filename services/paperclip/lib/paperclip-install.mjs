@@ -143,7 +143,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installPaperclipInCt(user, pveHost, vmid, paperclip, install, secrets) {
   errout.write(`[hdc] paperclip install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "paperclip install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -186,7 +186,7 @@ export async function installPaperclipInCt(user, pveHost, vmid, paperclip, insta
 export async function maintainPaperclipInCt(user, pveHost, vmid, paperclip, install, secrets, opts = {}) {
   errout.write(`[hdc] paperclip maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "paperclip maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

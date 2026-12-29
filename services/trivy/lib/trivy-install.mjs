@@ -51,7 +51,7 @@ export function buildInstallScript(trivy, opts = {}) {
 export async function installTrivyInCt(user, pveHost, vmid, trivy, opts = {}) {
   const label = opts.upgrade ? "upgrade" : "install";
   errout.write(`[hdc] trivy ${label}: configuring CT ${vmid} ...\n`);
-  const ready = await waitForCt(user, pveHost, vmid, 2000, `trivy ${label}`);
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) return { ok: false, method: label, message: `CT ${vmid} not reachable via pct exec` };
   const r = pctExec(user, pveHost, vmid, buildInstallScript(trivy, opts));
   if (r.status !== 0) {

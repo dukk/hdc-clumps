@@ -118,7 +118,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installRackulaInCt(user, pveHost, vmid, rackula, install, apiWriteToken = null) {
   errout.write(`[hdc] rackula install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "rackula install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -161,7 +161,7 @@ export async function installRackulaInCt(user, pveHost, vmid, rackula, install, 
 export async function maintainRackulaInCt(user, pveHost, vmid, rackula, install, opts = {}) {
   errout.write(`[hdc] rackula maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "rackula maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

@@ -41,7 +41,7 @@ export function buildAsteriskInstallScript(opts = {}) {
 export async function installAsteriskInCt(user, pveHost, vmid, opts = {}) {
   errout.write(`[hdc] asterisk install: CT ${vmid} on ${pveHost} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "asterisk install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

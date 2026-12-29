@@ -67,7 +67,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
  */
 export async function installZabbixInCt(user, pveHost, vmid, zabbix, install, dbPassword, dbRootPassword) {
   errout.write(`[hdc] zabbix install: Docker Compose in CT ${vmid} ...\n`);
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "zabbix install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -101,7 +101,7 @@ export async function maintainZabbixInCt(
   opts = {},
 ) {
   errout.write(`[hdc] zabbix maintain: refreshing stack in CT ${vmid} ...\n`);
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "zabbix maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   const inner = buildMaintainScript(install, zabbix, dbPassword, dbRootPassword, opts);
   const r = pctExec(user, pveHost, vmid, inner);

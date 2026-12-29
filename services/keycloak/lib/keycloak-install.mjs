@@ -110,7 +110,7 @@ export function buildComposeDownScript(composeDirPath) {
 export async function installKeycloakInCt(user, pveHost, vmid, keycloak, install, secrets) {
   errout.write(`[hdc] keycloak install: Docker Compose in CT ${vmid} …\n`);
   warnPublicUrlMismatch(keycloak, { write: (s) => errout.write(s) });
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "keycloak install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -144,7 +144,7 @@ export async function installKeycloakInCt(user, pveHost, vmid, keycloak, install
 export async function maintainKeycloakInCt(user, pveHost, vmid, keycloak, install, secrets, opts = {}) {
   errout.write(`[hdc] keycloak maintain: refreshing stack in CT ${vmid} …\n`);
   warnPublicUrlMismatch(keycloak, { write: (s) => errout.write(s) });
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "keycloak maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

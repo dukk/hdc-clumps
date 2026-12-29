@@ -112,7 +112,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installA2aRegistryInCt(user, pveHost, vmid, a2aRegistry, install) {
   errout.write(`[hdc] a2a-registry install: Docker Compose build in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "a2a-registry install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -154,7 +154,7 @@ export async function installA2aRegistryInCt(user, pveHost, vmid, a2aRegistry, i
 export async function maintainA2aRegistryInCt(user, pveHost, vmid, a2aRegistry, install, opts = {}) {
   errout.write(`[hdc] a2a-registry maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "a2a-registry maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

@@ -199,7 +199,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installGitlabInCt(user, pveHost, vmid, gitlab, install) {
   errout.write(`[hdc] gitlab install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "gitlab install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -265,7 +265,7 @@ export async function installGitlabInCt(user, pveHost, vmid, gitlab, install) {
 export async function maintainGitlabInCt(user, pveHost, vmid, gitlab, install, opts = {}) {
   errout.write(`[hdc] gitlab maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "gitlab maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

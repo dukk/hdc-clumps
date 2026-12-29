@@ -111,7 +111,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installDawarichInCt(user, pveHost, vmid, dawarich, install, secrets) {
   errout.write(`[hdc] dawarich install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "dawarich install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -154,7 +154,7 @@ export async function installDawarichInCt(user, pveHost, vmid, dawarich, install
 export async function maintainDawarichInCt(user, pveHost, vmid, dawarich, install, secrets, opts = {}) {
   errout.write(`[hdc] dawarich maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "dawarich maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

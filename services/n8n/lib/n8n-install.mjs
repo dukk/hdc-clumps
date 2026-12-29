@@ -108,7 +108,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installN8nInCt(user, pveHost, vmid, n8n, install, encryptionKey) {
   errout.write(`[hdc] n8n install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "n8n install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -151,7 +151,7 @@ export async function installN8nInCt(user, pveHost, vmid, n8n, install, encrypti
 export async function maintainN8nInCt(user, pveHost, vmid, n8n, install, encryptionKey, opts = {}) {
   errout.write(`[hdc] n8n maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "n8n maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

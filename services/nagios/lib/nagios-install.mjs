@@ -57,7 +57,7 @@ export function buildNagiosInstallScript(opts = {}) {
 export async function ensureNagiosApacheInCt(user, pveHost, vmid) {
   errout.write(`[hdc] nagios apache: enable CGI and restart apache2 on CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "nagios apache");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -85,7 +85,7 @@ export async function installNagiosInCt(user, pveHost, vmid, opts = {}) {
   const label = opts.upgrade ? "upgrade" : "install";
   errout.write(`[hdc] nagios ${label}: packages in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, `nagios ${label}`);
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: label, message: `CT ${vmid} not reachable via pct exec` };
   }

@@ -177,7 +177,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
  */
 export async function installWazuhInCt(user, pveHost, vmid, wazuh, install, apiPassword, agentPassword, opts = {}) {
   errout.write(`[hdc] wazuh install: Docker Compose in CT ${vmid} ...\n`);
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "wazuh install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -211,7 +211,7 @@ export async function maintainWazuhInCt(
   opts = {},
 ) {
   errout.write(`[hdc] wazuh maintain: refreshing stack in CT ${vmid} ...\n`);
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "wazuh maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   const envContent = renderWazuhEnv(wazuh, apiPassword, agentPassword);
   const inner = buildMaintainScript(install, envContent, apiPassword, opts.mailSettings ?? null, {

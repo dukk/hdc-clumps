@@ -122,7 +122,7 @@ export function readPublicKey(user, pveHost, vmid, install) {
 export async function installRustdeskInCt(user, pveHost, vmid, rustdesk, install) {
   errout.write(`[hdc] rustdesk install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "rustdesk install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -178,7 +178,7 @@ export async function installRustdeskInCt(user, pveHost, vmid, rustdesk, install
 export async function maintainRustdeskInCt(user, pveHost, vmid, rustdesk, install, opts = {}) {
   errout.write(`[hdc] rustdesk maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "rustdesk maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

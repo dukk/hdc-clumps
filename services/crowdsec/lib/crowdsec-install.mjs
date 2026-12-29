@@ -140,7 +140,7 @@ export function buildInstallScript(lapiPort, opts = {}) {
 export async function installCrowdsecInCt(user, pveHost, vmid, crowdsec, opts = {}) {
   const label = opts.upgrade ? "upgrade" : "install";
   errout.write(`[hdc] crowdsec ${label}: configuring CT ${vmid} ...\n`);
-  const ready = await waitForCt(user, pveHost, vmid, 2000, `crowdsec ${label}`);
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: label, message: `CT ${vmid} not reachable via pct exec` };
   }

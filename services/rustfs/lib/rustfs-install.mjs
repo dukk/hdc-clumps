@@ -153,7 +153,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installRustfsInCt(user, pveHost, vmid, rustfs, install, ctx) {
   errout.write(`[hdc] rustfs install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "rustfs install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -213,7 +213,7 @@ export async function installRustfsInCt(user, pveHost, vmid, rustfs, install, ct
 export async function maintainRustfsInCt(user, pveHost, vmid, rustfs, install, ctx) {
   errout.write(`[hdc] rustfs maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "rustfs maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

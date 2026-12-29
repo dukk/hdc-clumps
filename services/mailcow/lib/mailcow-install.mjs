@@ -173,7 +173,7 @@ export async function installMailcowOnHost(exec, mailcow, install, secrets, data
 export async function installMailcowInCt(user, pveHost, vmid, mailcow, install, secrets) {
   errout.write(`[hdc] mailcow install: mailcow-dockerized in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "mailcow install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "mailcow-dockerized", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -279,7 +279,7 @@ export async function maintainMailcowStackOnHost(exec, mailcow, install, opts = 
 export async function maintainMailcowStackInCt(user, pveHost, vmid, mailcow, install, opts = {}) {
   errout.write(`[hdc] mailcow maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "mailcow maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

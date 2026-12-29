@@ -165,7 +165,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installHdcAgentsInCt(user, pveHost, vmid, hdcAgents, install, opts = {}) {
   errout.write(`[hdc] hdc-agents install: Docker Compose build in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "hdc-agents install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }

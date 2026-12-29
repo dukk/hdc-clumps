@@ -109,7 +109,7 @@ export function readCtPrimaryIp(user, pveHost, vmid) {
 export async function installGlobalpingInCt(user, pveHost, vmid, globalping, install, adoptionToken) {
   errout.write(`[hdc] globalping install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "globalping install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -149,7 +149,7 @@ export async function installGlobalpingInCt(user, pveHost, vmid, globalping, ins
 export async function maintainGlobalpingInCt(user, pveHost, vmid, globalping, install, opts = {}) {
   errout.write(`[hdc] globalping maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "globalping maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }

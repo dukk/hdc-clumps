@@ -68,7 +68,7 @@ function buildInstallScript(pihole, webPassword) {
 export async function installPiHoleInCt(user, pveHost, vmid, pihole, webPassword) {
   errout.write(`[hdc] pi-hole install: unattended install in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "pi-hole install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "unattended", message: `CT ${vmid} not reachable via pct exec` };
   }

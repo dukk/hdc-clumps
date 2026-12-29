@@ -139,7 +139,7 @@ function resolveCopilotConfigJson(affine, secrets) {
 export async function installAffineInCt(user, pveHost, vmid, affine, install, secrets) {
   errout.write(`[hdc] affine install: Docker Compose in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "affine install");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, method: "docker-compose", message: `CT ${vmid} not reachable via pct exec` };
   }
@@ -186,7 +186,7 @@ export async function installAffineInCt(user, pveHost, vmid, affine, install, se
 export async function maintainAffineInCt(user, pveHost, vmid, affine, install, secrets, opts = {}) {
   errout.write(`[hdc] affine maintain: refreshing stack in CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid, 2000, "affine maintain");
+  const ready = await waitForCt(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }
