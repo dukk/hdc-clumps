@@ -176,11 +176,63 @@ export async function integrationPaginatedGet(base, apiKey, urlPath, rejectUnaut
     const totalCount =
       body && typeof body === "object" && !Array.isArray(body) && typeof body.totalCount === "number"
         ? body.totalCount
-        : chunk.length;
-    if (chunk.length < limit || all.length >= totalCount) break;
-    offset += limit;
+        : null;
+    if (totalCount !== null) {
+      if (all.length > totalCount) {
+        throw new Error(`Paged list collected ${all.length} rows but totalCount is ${totalCount}`);
+      }
+      if (all.length === totalCount) break;
+      if (!chunk.length) throw new Error(`Paged list stopped at ${all.length} of ${totalCount}`);
+      offset += chunk.length;
+      continue;
+    }
+    if (!chunk.length || chunk.length < limit) break;
+    offset += chunk.length;
   }
   return all;
+}
+
+/**
+ * Page an Integration API list and refuse a partial result.
+ * Firewall ordering and prune must not run on an incomplete policy or zone list.
+ * @param {string} base
+ * @param {string} apiKey
+ * @param {string} urlPath
+ * @param {boolean} rejectUnauthorized
+ */
+export async function integrationPaginatedGetComplete(base, apiKey, urlPath, rejectUnauthorized) {
+  /** @type {Record<string, unknown>[]} */
+  const all = [];
+  let offset = 0;
+  const limit = 200;
+  let expected = null;
+  for (;;) {
+    const sep = urlPath.includes("?") ? "&" : "?";
+    const url = `${base}/proxy/network/integration/v1/${urlPath}${sep}offset=${offset}&limit=${limit}`;
+    const body = await requestJson({
+      url,
+      headers: {
+        Accept: "application/json",
+        "X-API-KEY": apiKey,
+      },
+      rejectUnauthorized,
+    });
+    if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.totalCount !== "number") {
+      throw new Error(`Paged list ${urlPath} did not return totalCount`);
+    }
+    if (expected === null) expected = body.totalCount;
+    else if (body.totalCount !== expected) {
+      throw new Error(`Paged list ${urlPath} totalCount changed from ${expected} to ${body.totalCount}`);
+    }
+    const chunk = integrationPageData(body);
+    all.push(...chunk);
+    if (all.length > expected) {
+      throw new Error(`Paged list ${urlPath} collected ${all.length} rows but totalCount is ${expected}`);
+    }
+    if (all.length === expected) return all;
+    if (!chunk.length) throw new Error(`Paged list ${urlPath} stopped at ${all.length} of ${expected}`);
+    offset += chunk.length;
+  }
 }
 
 /**
@@ -397,7 +449,7 @@ export async function integrationListPendingDevices(base, apiKey, rejectUnauthor
  * @param {boolean} rejectUnauthorized
  */
 export async function integrationListFirewallPolicies(base, apiKey, siteId, rejectUnauthorized) {
-  return integrationPaginatedGet(
+  return integrationPaginatedGetComplete(
     base,
     apiKey,
     `sites/${encodeURIComponent(siteId)}/firewall/policies`,
@@ -412,7 +464,7 @@ export async function integrationListFirewallPolicies(base, apiKey, siteId, reje
  * @param {boolean} rejectUnauthorized
  */
 export async function integrationListFirewallZones(base, apiKey, siteId, rejectUnauthorized) {
-  return integrationPaginatedGet(
+  return integrationPaginatedGetComplete(
     base,
     apiKey,
     `sites/${encodeURIComponent(siteId)}/firewall/zones`,

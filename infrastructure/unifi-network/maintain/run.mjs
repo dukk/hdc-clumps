@@ -381,7 +381,10 @@ async function main() {
       firewall: declaredFirewall,
       zones,
       policies,
-      networks: liveNetworks.map((row) => ({ id: String(row.id ?? ""), name: String(row.name ?? "") })),
+      networks: liveNetworks.map((row) => {
+        const view = liveNetworkView(row);
+        return { id: view.id, name: view.name, subnet: view.subnet };
+      }),
       ordering,
       controllerNetworkId: controllerHits.length === 1 ? controllerHits[0].id : "",
       controllerKnown: controllerHits.length === 1,

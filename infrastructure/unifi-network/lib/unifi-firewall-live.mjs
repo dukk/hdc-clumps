@@ -103,7 +103,8 @@ export function createLiveFirewallApi(ctx) {
 }
 
 /**
- * Load ordering for every source/destination pair that has a user policy.
+ * Load ordering for every source/destination pair that has a user-defined policy.
+ * System and derived policies are not ordered by this endpoint.
  * @param {ReturnType<typeof createLiveFirewallApi>} api
  * @param {Record<string, unknown>[]} policies
  */
@@ -112,6 +113,8 @@ export async function fetchFirewallOrdering(api, policies) {
   const ordering = {};
   const seen = new Set();
   for (const policy of policies) {
+    const origin = policy.metadata && typeof policy.metadata === "object" ? String(policy.metadata.origin ?? "") : "";
+    if (origin !== "USER_DEFINED") continue;
     const source = policy.source && typeof policy.source === "object" ? String(policy.source.zoneId ?? "") : "";
     const destination = policy.destination && typeof policy.destination === "object" ? String(policy.destination.zoneId ?? "") : "";
     if (!source || !destination) continue;

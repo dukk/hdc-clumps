@@ -5,7 +5,7 @@
  */
 
 import { cloneJson, diffDeclaredFields, formatFieldChanges, mergeDeclaredFields } from "./unifi-declared-diff.mjs";
-import { isIpv4, parseCidr, strField } from "./unifi-netaddr.mjs";
+import { ipInCidr, isIpv4, parseCidr, strField } from "./unifi-netaddr.mjs";
 import { metadataOrigin } from "./unifi-prune-guard.mjs";
 
 export const NAT_WRITE_BLOCKED =
@@ -37,6 +37,30 @@ export function isSystemFirewallItem(row) {
   const origin = metadataOrigin(row);
   return origin === "SYSTEM_DEFINED" || origin === "DERIVED" || origin === "ORCHESTRATED";
 }
+
+/**
+ * @param {unknown} row
+ */
+export function isUserFirewallPolicy(row) {
+  return metadataOrigin(row) === "USER_DEFINED";
+}
+
+const POLICY_WRITE_KEYS = [
+  "action",
+  "connectionStateFilter",
+  "description",
+  "destination",
+  "enabled",
+  "ipProtocolScope",
+  "ipsecFilter",
+  "loggingEnabled",
+  "name",
+  "reportFlowEnabled",
+  "schedule",
+  "source",
+];
+
+const LOCKED_ZONE_NAMES = new Set(["Gateway", "Vpn", "External"]);
 
 /**
  * @param {unknown} raw
@@ -168,7 +192,7 @@ function normalizeEndpoint(raw, label) {
   const row = /** @type {Record<string, unknown>} */ (raw);
   const zone = strField(row.zone);
   if (!zone) throw new Error(`firewall.policies ${label}.zone is required`);
-  /** @type {{ zone: string; network?: string; ip?: string; subnet?: string; port?: number }} */
+  /** @type {{ zone: string; network?: string; ip?: string; subnet?: string; port?: number; ports?: ({ start: number; stop: number } | number)[] }} */
   const endpoint = { zone };
   if (row.network !== undefined) endpoint.network = strField(row.network);
   if (row.ip !== undefined) {
@@ -181,14 +205,49 @@ function normalizeEndpoint(raw, label) {
     endpoint.subnet = cidr.cidr;
   }
   if (row.ip && row.subnet) throw new Error(`firewall.policies ${label} cannot set both ip and subnet`);
+  if (row.network && (row.ip || row.subnet)) {
+    throw new Error(`firewall.policies ${label} cannot set network together with ip or subnet`);
+  }
+  if (row.port !== undefined && row.ports !== undefined) {
+    throw new Error(`firewall.policies ${label} cannot set both port and ports`);
+  }
   if (row.port !== undefined) {
-    const port = Number(row.port);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      throw new Error(`firewall.policies ${label}.port must be an integer from 1 to 65535`);
+    endpoint.port = requirePort(row.port, `firewall.policies ${label}.port`);
+  }
+  if (row.ports !== undefined) {
+    if (!Array.isArray(row.ports) || !row.ports.length) {
+      throw new Error(`firewall.policies ${label}.ports must be a non-empty array`);
     }
-    endpoint.port = port;
+    endpoint.ports = row.ports.map((item, i) => normalizePortItem(item, `firewall.policies ${label}.ports[${i}]`));
   }
   return endpoint;
+}
+
+/**
+ * @param {unknown} value
+ * @param {string} label
+ */
+function requirePort(value, label) {
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`${label} must be an integer from 1 to 65535`);
+  }
+  return port;
+}
+
+/**
+ * @param {unknown} item
+ * @param {string} label
+ */
+function normalizePortItem(item, label) {
+  if (item && typeof item === "object" && !Array.isArray(item)) {
+    const row = /** @type {Record<string, unknown>} */ (item);
+    const start = requirePort(row.start, `${label}.start`);
+    const stop = requirePort(row.stop, `${label}.stop`);
+    if (stop < start) throw new Error(`${label} stop must be >= start`);
+    return { start, stop };
+  }
+  return requirePort(item, label);
 }
 
 /**
@@ -248,7 +307,28 @@ export function zoneView(live) {
     name: strField(live.name),
     networks: Array.isArray(live.networkIds) ? live.networkIds.map((id) => String(id)) : [],
     origin: metadataOrigin(live) || "USER_DEFINED",
+    configurable: zoneConfigurable(live),
   };
+}
+
+/**
+ * @param {Record<string, unknown>} live
+ */
+export function zoneConfigurable(live) {
+  const origin = metadataOrigin(live);
+  if (origin === "USER_DEFINED") return true;
+  const meta = live.metadata && typeof live.metadata === "object" && !Array.isArray(live.metadata) ? live.metadata : null;
+  return Boolean(meta && /** @type {Record<string, unknown>} */ (meta).configurable === true);
+}
+
+/**
+ * Membership may change on user zones and on built-in zones with configurable true.
+ * Gateway, Vpn, and External stay locked even if a sample omitted the flag.
+ * @param {Record<string, unknown>} live
+ */
+export function zoneMembershipWritable(live) {
+  if (LOCKED_ZONE_NAMES.has(strField(live.name))) return false;
+  return zoneConfigurable(live);
 }
 
 /**
@@ -279,10 +359,28 @@ export function policyView(live) {
  * @param {Record<string, unknown>} live
  */
 export function firewallPolicyWriteBody(live) {
-  const body = /** @type {Record<string, unknown>} */ (cloneJson(live) ?? {});
-  delete body.id;
-  delete body.metadata;
-  delete body.index;
+  const source = live && typeof live === "object" ? live : {};
+  /** @type {Record<string, unknown>} */
+  const body = {};
+  for (const key of POLICY_WRITE_KEYS) {
+    if (source[key] !== undefined) body[key] = cloneJson(source[key]);
+  }
+  if (body.source) body.source = endpointWriteBody(body.source);
+  if (body.destination) body.destination = endpointWriteBody(body.destination);
+  return body;
+}
+
+/**
+ * Source and destination writes keep only the OpenAPI fields zoneId and trafficFilter.
+ * @param {unknown} endpoint
+ */
+function endpointWriteBody(endpoint) {
+  if (!isObject(endpoint)) return endpoint;
+  const row = /** @type {Record<string, unknown>} */ (endpoint);
+  /** @type {Record<string, unknown>} */
+  const body = {};
+  if (row.zoneId !== undefined) body.zoneId = row.zoneId;
+  if (row.trafficFilter !== undefined) body.trafficFilter = row.trafficFilter;
   return body;
 }
 
@@ -329,10 +427,7 @@ function endpointBody(endpoint, refs, liveEndpoint) {
   const live = isObject(liveEndpoint) ? /** @type {Record<string, unknown>} */ (cloneJson(liveEndpoint)) : {};
   /** @type {Record<string, unknown>} */
   const body = { ...live, zoneId: zone.id };
-  const portFilter =
-    endpoint.port !== undefined
-      ? { type: "PORTS", matchOpposite: false, items: [{ type: "PORT_NUMBER", value: endpoint.port }] }
-      : undefined;
+  const portFilter = portFilterBody(endpoint);
   if (endpoint.network) {
     const network = resolveExact(refs.networks, endpoint.network, "network");
     body.trafficFilter = {
@@ -357,6 +452,28 @@ function endpointBody(endpoint, refs, liveEndpoint) {
 }
 
 /**
+ * Single port uses OpenAPI PORT_NUMBER. A range uses the live sample PORT_NUMBER_RANGE.
+ * Several ports are the OpenAPI items array of those two item shapes.
+ * @param {{ port?: number; ports?: ({ start: number; stop: number } | number)[] }} endpoint
+ */
+function portFilterBody(endpoint) {
+  /** @type {({ start: number; stop: number } | number)[]} */
+  const items = [];
+  if (endpoint.port !== undefined) items.push(endpoint.port);
+  if (endpoint.ports) items.push(...endpoint.ports);
+  if (!items.length) return undefined;
+  return {
+    type: "PORTS",
+    matchOpposite: false,
+    items: items.map((item) =>
+      typeof item === "number"
+        ? { type: "PORT_NUMBER", value: item }
+        : { type: "PORT_NUMBER_RANGE", start: item.start, stop: item.stop },
+    ),
+  };
+}
+
+/**
  * @param {Record<string, unknown>} declared
  * @param {unknown} liveScope
  */
@@ -371,10 +488,11 @@ function protocolScope(declared, liveScope) {
     if (protocol === "tcp_udp") {
       scope.protocolFilter = { type: "PRESET", preset: { name: "TCP_UDP" } };
     } else {
+      const names = { tcp: "TCP", udp: "UDP", icmp: "ICMP" };
       scope.protocolFilter = {
         type: "NAMED_PROTOCOL",
         matchOpposite: false,
-        protocol: { name: protocol },
+        protocol: { name: names[protocol] },
       };
     }
   } else if (live.protocolFilter) {
@@ -501,6 +619,11 @@ export function planFirewallSync(opts) {
       next = declared.networks.map((ref) => resolveExact(networkRefs, ref, "network").id);
     }
     if (before.join("\0") !== next.join("\0")) {
+      if (!zoneMembershipWritable(live)) {
+        throw new Error(
+          `Zone ${strField(live.name) || zoneId} cannot change network membership (built-in and not configurable)`,
+        );
+      }
       const left = before.filter((id) => !next.includes(id));
       zoneMoves.push({
         live,
@@ -595,7 +718,9 @@ export function planFirewallSync(opts) {
     else policyUpdates.push(item);
   }
 
+  assertOrderingMatchesPolicies(opts);
   const orderPlans = planOrdering(opts, policyCreates);
+  const zoneMoveNotes = zoneMoveDefaultNotes(opts, zoneMoves, zoneCreates);
 
   const zoneDeletes = [];
   const policyDeletes = [];
@@ -612,7 +737,7 @@ export function planFirewallSync(opts) {
     for (const policy of opts.policies) {
       const id = strField(policy.id);
       if (matchedPolicyIds.has(id)) continue;
-      if (isSystemFirewallItem(policy)) continue;
+      if (!isUserFirewallPolicy(policy)) continue;
       policyDeletes.push(policy);
     }
   }
@@ -631,6 +756,7 @@ export function planFirewallSync(opts) {
     policyUnchanged,
     policyDeletes,
     orderPlans,
+    zoneMoveNotes,
     lockout,
     summary: {
       zone_create: zoneCreates.length,
@@ -679,13 +805,111 @@ function matchZone(declared, live) {
 function matchPolicy(declared, live) {
   if (declared.id) {
     const hits = live.filter((row) => strField(row.id) === declared.id);
-    if (hits.length === 1) return hits[0];
+    if (hits.length === 1) {
+      if (!isUserFirewallPolicy(hits[0])) {
+        throw new Error(`Policy id ${declared.id} is not a user-defined policy`);
+      }
+      return hits[0];
+    }
     throw new Error(`Policy id ${declared.id} was not found`);
   }
-  const hits = live.filter((row) => strField(row.name) === declared.name);
+  const hits = live.filter((row) => isUserFirewallPolicy(row) && strField(row.name) === declared.name);
   if (hits.length > 1) throw new Error(`Policy name ${JSON.stringify(declared.name)} is not unique`);
   if (hits.length === 1) return hits[0];
+  const other = live.filter((row) => !isUserFirewallPolicy(row) && strField(row.name) === declared.name);
+  if (other.length) {
+    throw new Error(`Policy ${JSON.stringify(declared.name)} matched only a non-user policy`);
+  }
   return null;
+}
+
+/**
+ * User-defined policy ids for a zone pair must be exactly the ordering ids.
+ * @param {object} opts
+ */
+function assertOrderingMatchesPolicies(opts) {
+  const ordering = opts.ordering ?? {};
+  /** @type {Map<string, string[]>} */
+  const listed = new Map();
+  for (const policy of opts.policies) {
+    if (!isUserFirewallPolicy(policy)) continue;
+    const view = policyView(policy);
+    if (!view.source_zone || !view.destination_zone || !view.id) continue;
+    const key = `${view.source_zone}|${view.destination_zone}`;
+    if (!listed.has(key)) listed.set(key, []);
+    listed.get(key).push(view.id);
+  }
+  const keys = new Set([...listed.keys(), ...Object.keys(ordering)]);
+  for (const key of keys) {
+    const order = ordering[key];
+    if (!order) throw new Error(`Firewall ordering is missing zone pair ${key}`);
+    const ordered = [...(order.beforeSystemDefined ?? []), ...(order.afterSystemDefined ?? [])];
+    const policies = listed.get(key) ?? [];
+    const orderedSet = new Set(ordered);
+    const policySet = new Set(policies);
+    if (orderedSet.size !== ordered.length) throw new Error(`Firewall ordering for ${key} repeats a policy id`);
+    for (const id of policies) {
+      if (!orderedSet.has(id)) throw new Error(`User policy ${id} is in the policy list but not in ordering for ${key}`);
+    }
+    for (const id of ordered) {
+      if (!policySet.has(id)) throw new Error(`Ordering for ${key} has policy ${id} that is not a user policy in the list`);
+    }
+  }
+}
+
+/**
+ * Default actions come from SYSTEM_DEFINED policies already on the controller.
+ * A zone that does not exist yet has no such rows, so its defaults cannot be known.
+ * @param {object} opts
+ * @param {object[]} zoneMoves
+ * @param {object[]} zoneCreates
+ */
+function zoneMoveDefaultNotes(opts, zoneMoves, zoneCreates) {
+  /** @type {string[]} */
+  const notes = [];
+  if (!zoneMoves.length) return notes;
+  notes.push(
+    "Moving a network into another zone changes which built-in default policies apply. Devices on that network could lose access to other networks, the internet, DNS, or DHCP.",
+  );
+  const createdNames = new Set(zoneCreates.map((item) => item.declared.name));
+  for (const move of zoneMoves) {
+    const zoneName = move.live ? strField(move.live.name) : move.name;
+    const zoneId = move.live ? strField(move.live.id) : "";
+    if (!zoneId || createdNames.has(zoneName)) {
+      notes.push(
+        `Zone ${zoneName} is new, so its built-in default actions cannot be known until the zone exists.`,
+      );
+      continue;
+    }
+    for (const other of opts.zones) {
+      const otherId = strField(other.id);
+      if (!otherId || otherId === zoneId) continue;
+      notes.push(
+        `Default ${zoneName} -> ${strField(other.name)}: ${defaultActionBetween(opts.policies, zoneId, otherId)}`,
+      );
+      notes.push(
+        `Default ${strField(other.name)} -> ${zoneName}: ${defaultActionBetween(opts.policies, otherId, zoneId)}`,
+      );
+    }
+  }
+  return notes;
+}
+
+/**
+ * @param {Record<string, unknown>[]} policies
+ * @param {string} source
+ * @param {string} destination
+ */
+function defaultActionBetween(policies, source, destination) {
+  const hits = policies.filter((policy) => {
+    if (metadataOrigin(policy) !== "SYSTEM_DEFINED") return false;
+    const view = policyView(policy);
+    return view.source_zone === source && view.destination_zone === destination;
+  });
+  if (!hits.length) return "not shown by the policy list";
+  return hits
+    .map((policy) => `${policyView(policy).action || "unknown"} (${strField(policy.name) || strField(policy.id)})`)
+    .join(", ");
 }
 
 /**
@@ -698,7 +922,9 @@ function planOrdering(opts, policyCreates) {
     : opts.firewall.policies.map((p) => p.id || p.name).filter(Boolean);
   const declaredIds = [];
   for (const ref of orderRefs) {
-    const live = opts.policies.find((p) => strField(p.id) === ref || strField(p.name) === ref);
+    const liveHits = opts.policies.filter((p) => isUserFirewallPolicy(p) && (strField(p.id) === ref || strField(p.name) === ref));
+    if (liveHits.length > 1) throw new Error(`firewall.policy_order ${JSON.stringify(ref)} is not unique`);
+    const live = liveHits[0];
     const created = opts.firewall.policies.find((p) => p.id === ref || p.name === ref);
     if (!live && !created) throw new Error(`firewall.policy_order ${JSON.stringify(ref)} matched nothing`);
     declaredIds.push(live ? strField(live.id) : `pending:${created.name}`);
@@ -740,7 +966,7 @@ function planOrdering(opts, policyCreates) {
     }
     const changed = nextBefore.join("\0") !== pair.before.join("\0") || nextAfter.join("\0") !== pair.after.join("\0");
     const system = opts.policies
-      .filter((p) => isSystemFirewallItem(p) && policyView(p).source_zone === pair.source && policyView(p).destination_zone === pair.destination)
+      .filter((p) => !isUserFirewallPolicy(p) && policyView(p).source_zone === pair.source && policyView(p).destination_zone === pair.destination)
       .sort((a, b) => (policyView(a).index ?? 0) - (policyView(b).index ?? 0))
       .map((p) => strField(p.id));
     plans.push({
@@ -789,13 +1015,32 @@ export function lockoutWarnings(opts) {
     const destZone = opts.zones.find((z) => strField(z.id) === dest || strField(z.name) === dest);
     if (controllerZoneId && destZone && strField(destZone.id) === controllerZoneId) {
       reasons.push(`policy ${policy.name || policy.id} is a ${policy.action} toward the controller zone`);
+      if (strField(controllerZone?.name) === "Internal") {
+        reasons.push(`policy ${policy.name || policy.id} is a ${policy.action} toward Internal, which contains the controller`);
+      }
     }
-    if (destZone && strField(destZone.name).toLowerCase() === "gateway") {
+    if (destZone && strField(destZone.name) === "Gateway") {
       reasons.push(`policy ${policy.name || policy.id} is a ${policy.action} toward the Gateway zone`);
     }
-    const port = policy.destination?.port ?? policy.source?.port;
-    if (port === 53 || port === 67 || port === 68) {
-      reasons.push(`policy ${policy.name || policy.id} can block DNS or DHCP port ${port}`);
+    const hdcZones = localAddressZoneIds(opts);
+    if (destZone && hdcZones.has(strField(destZone.id))) {
+      reasons.push(`policy ${policy.name || policy.id} is a ${policy.action} toward the zone of the machine running hdc`);
+    }
+    const ports = [];
+    for (const endpoint of [policy.destination, policy.source]) {
+      if (endpoint?.port !== undefined) ports.push(endpoint.port);
+      if (Array.isArray(endpoint?.ports)) {
+        for (const item of endpoint.ports) {
+          if (typeof item === "number") ports.push(item);
+          else if (item && typeof item === "object") {
+            for (let port = item.start; port <= item.stop; port++) ports.push(port);
+          }
+        }
+      }
+    }
+    const dnsOrDhcp = ports.find((port) => port === 53 || port === 67 || port === 68);
+    if (dnsOrDhcp !== undefined) {
+      reasons.push(`policy ${policy.name || policy.id} can block DNS or DHCP port ${dnsOrDhcp}`);
     }
   }
   for (const zone of opts.firewall.zones) {
@@ -805,10 +1050,53 @@ export function lockoutWarnings(opts) {
     if (liveHas && !wantsController) reasons.push("declared zones move the controller network");
     if (!liveHas && wantsController) reasons.push("declared zones move the controller network");
   }
-  if (opts.localAddresses?.length) {
-    reasons.push(`hdc addresses considered: ${opts.localAddresses.join(", ")}`);
+  const localNetworks = localAddressNetworkIds(opts);
+  if (localNetworks.size) {
+    for (const zone of opts.firewall.zones) {
+      if (!zone.networks) continue;
+      const movesLocal = [...localNetworks].some((networkId) => {
+        const liveHas = opts.zones.some(
+          (z) => Array.isArray(z.networkIds) && z.networkIds.includes(networkId) && (strField(z.id) === zone.id || strField(z.name) === zone.name),
+        );
+        const wants = zone.networks.some(
+          (ref) => ref === networkId || opts.networks.some((n) => n.id === networkId && n.name === ref),
+        );
+        return liveHas !== wants;
+      });
+      if (movesLocal) reasons.push("declared zones move a network used by the machine running hdc");
+    }
   }
-  return { required: reasons.some((r) => !r.startsWith("hdc addresses")), reasons };
+  return { required: reasons.length > 0, reasons };
+}
+
+/**
+ * @param {object} opts
+ */
+function localAddressNetworkIds(opts) {
+  /** @type {Set<string>} */
+  const ids = new Set();
+  for (const address of opts.localAddresses ?? []) {
+    for (const network of opts.networks ?? []) {
+      const cidr = network.subnet ? parseCidr(network.subnet) : null;
+      if (cidr && isIpv4(address) && ipInCidr(address, cidr)) ids.add(network.id);
+    }
+  }
+  return ids;
+}
+
+/**
+ * @param {object} opts
+ */
+function localAddressZoneIds(opts) {
+  const networks = localAddressNetworkIds(opts);
+  /** @type {Set<string>} */
+  const zones = new Set();
+  for (const zone of opts.zones) {
+    if (Array.isArray(zone.networkIds) && zone.networkIds.some((id) => networks.has(String(id)))) {
+      zones.add(strField(zone.id));
+    }
+  }
+  return zones;
 }
 
 /**
@@ -854,6 +1142,7 @@ export async function applyFirewallSync(api, plan, opts) {
   const steps = [];
 
   for (const reason of plan.lockout.reasons) log(`WARN lockout: ${reason}`);
+  for (const note of plan.zoneMoveNotes ?? []) log(`WARN zone move: ${note}`);
 
   const run = async (label, fn) => {
     steps.push(label);
@@ -876,9 +1165,7 @@ export async function applyFirewallSync(api, plan, opts) {
       await run(`update policy ${strField(item.live.id)}`, async () => {
         await api.updatePolicy(strField(item.live.id), item.body);
         const back = await api.getPolicy(strField(item.live.id));
-        if (item.declared.name !== undefined && strField(back.name) !== item.declared.name) {
-          throw new Error("readback mismatch: name");
-        }
+        assertPolicyReadback(item.live, back, item.declared);
       });
     }
     for (const item of plan.policyCreates.filter((p) => p.declared.action === "allow")) {
@@ -888,7 +1175,19 @@ export async function applyFirewallSync(api, plan, opts) {
       )) {
         log(line);
       }
-      await run(`create allow policy ${item.declared.name}`, async () => api.createPolicy(await resolvePendingZones(api, item.body)));
+      await run(`create allow policy ${item.declared.name}`, async () => {
+        const created = await api.createPolicy(await resolvePendingZones(api, item.body));
+        let id = strField(created && typeof created === "object" ? created.id : "");
+        if (!id) {
+          const hits = (await api.listPolicies()).filter(
+            (row) => isUserFirewallPolicy(row) && strField(row.name) === item.declared.name,
+          );
+          if (hits.length !== 1) throw new Error(`created policy ${item.declared.name} was not found for readback`);
+          id = strField(hits[0].id);
+        }
+        const back = await api.getPolicy(id);
+        assertPolicyReadback(null, back, item.declared);
+      });
     }
     for (const item of plan.policyCreates.filter((p) => p.declared.action !== "allow")) {
       await run(`create disabled ${item.declared.action} policy ${item.declared.name}`, async () => {
@@ -916,7 +1215,7 @@ export async function applyFirewallSync(api, plan, opts) {
     }
     for (const item of plan.policyCreates.filter((p) => p.enableAfterOrder)) {
       await run(`enable policy ${item.declared.name}`, async () => {
-        const live = (await api.listPolicies()).find((p) => strField(p.name) === item.declared.name);
+        const live = (await api.listPolicies()).find((p) => isUserFirewallPolicy(p) && strField(p.name) === item.declared.name);
         if (!live) throw new Error(`created policy ${item.declared.name} was not found for enable`);
         await api.updatePolicy(strField(live.id), { ...firewallPolicyWriteBody(live), enabled: true });
       });
@@ -985,8 +1284,36 @@ async function resolvePendingZones(api, body) {
 function realPolicyId(id, policies) {
   if (!id.startsWith("pending:")) return id;
   const name = id.slice("pending:".length);
-  const hit = policies.find((p) => strField(p.name) === name);
-  return hit ? strField(hit.id) : id;
+  const hits = policies.filter((p) => isUserFirewallPolicy(p) && strField(p.name) === name);
+  if (hits.length > 1) throw new Error(`created policy name ${JSON.stringify(name)} is not unique`);
+  return hits[0] ? strField(hits[0].id) : id;
+}
+
+/**
+ * @param {Record<string, unknown> | null} before
+ * @param {Record<string, unknown>} after
+ * @param {Record<string, unknown>} declared
+ */
+function assertPolicyReadback(before, after, declared) {
+  if (!after || typeof after !== "object") throw new Error("readback missing policy");
+  if (!isUserFirewallPolicy(after)) throw new Error("readback policy is not user-defined");
+  if (declared.name !== undefined && strField(after.name) !== declared.name) throw new Error("readback mismatch: name");
+  if (declared.enabled !== undefined && Boolean(after.enabled) !== declared.enabled) throw new Error("readback mismatch: enabled");
+  if (before) {
+    for (const field of ["description", "reportFlowEnabled"]) {
+      if (JSON.stringify(before[field] ?? null) !== JSON.stringify(after[field] ?? null)) {
+        throw new Error(`readback mismatch: ${field}`);
+      }
+    }
+    if (before.connectionStateFilter === undefined && after.connectionStateFilter !== undefined) {
+      throw new Error("readback mismatch: connectionStateFilter");
+    }
+    const beforeScope = before.ipProtocolScope && typeof before.ipProtocolScope === "object" ? before.ipProtocolScope : {};
+    const afterScope = after.ipProtocolScope && typeof after.ipProtocolScope === "object" ? after.ipProtocolScope : {};
+    if (beforeScope.protocolFilter === undefined && afterScope.protocolFilter !== undefined && declared.protocol === undefined) {
+      throw new Error("readback mismatch: protocolFilter");
+    }
+  }
 }
 
 /**

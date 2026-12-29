@@ -24,7 +24,7 @@ function zone(overrides = {}) {
     id: ZONE_INTERNAL,
     name: "Internal",
     networkIds: [NET_CTRL],
-    metadata: { origin: "SYSTEM_DEFINED" },
+    metadata: { origin: "SYSTEM_DEFINED", configurable: true },
     ...overrides,
   };
 }
@@ -56,7 +56,7 @@ function networks() {
 function baseZones() {
   return [
     zone(),
-    zone({ id: ZONE_GATEWAY, name: "Gateway", networkIds: [] }),
+    zone({ id: ZONE_GATEWAY, name: "Gateway", networkIds: [], metadata: { origin: "SYSTEM_DEFINED", configurable: false } }),
     zone({
       id: ZONE_LAB,
       name: "Lab",
@@ -187,7 +187,10 @@ describe("firewall plan and apply", () => {
       allowLockoutRisk: true,
     });
     expect(planned.policyUpdates).toHaveLength(1);
-    expect(planned.policyUpdates[0].body.vendorMysteryField).toBe("keep-me");
+    expect(planned.policyUpdates[0].body.vendorMysteryField).toBeUndefined();
+    expect(planned.policyUpdates[0].body.id).toBeUndefined();
+    expect(planned.policyUpdates[0].body.index).toBeUndefined();
+    expect(planned.policyUpdates[0].body.metadata).toBeUndefined();
     const api = createMockApi({ zones: baseZones(), policies: [live] });
     const result = await applyFirewallSync(api, planned, { dryRun: false, log: () => {} });
     expect(result.ok).toBe(true);
@@ -256,7 +259,7 @@ describe("firewall plan and apply", () => {
         firewall: { policies: [{ id: POL_SYS, enabled: false }] },
         policies: [system],
       }),
-    ).toThrow(/system-defined/);
+    ).toThrow(/not a user-defined policy/);
     const planned = plan({
       firewall: { zones: [{ id: ZONE_LAB }], policies: [{ id: POL_A, name: "allow-lab" }] },
       policies: [policy(), system],
@@ -269,6 +272,9 @@ describe("firewall plan and apply", () => {
       firewall: { zones: [{ id: ZONE_LAB }], policies: [{ id: POL_A, name: "allow-lab" }] },
       policies: [policy(), policy({ id: POL_B, name: "extra-user" }), system],
       prune: true,
+      ordering: {
+        [`${ZONE_LAB}|${ZONE_GATEWAY}`]: { beforeSystemDefined: [POL_A, POL_B], afterSystemDefined: [] },
+      },
     });
     expect(pruned.policyDeletes.map((row) => row.id)).toEqual([POL_B]);
     expect(() =>
