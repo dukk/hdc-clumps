@@ -4,7 +4,7 @@
  * and optional Proxmox guest client alias sync.
  *
  * Usage: hdc run infrastructure unifi-network maintain --
- *   [--dry-run] [--prune] [--rule <id>]
+ *   [--dry-run] [--prune] [--rule <id>] [--only ssids] [--ssid <id-or-name>] [--help]
  *   [--block <ip> --days 30 --reason <text>] [--unblock <ip>] [--prune-expired]
  *   [--skip-client-aliases] [--skip-port-forwards] [--with-port-forwards]
  *   [--no-report] [--report <path>]
@@ -17,6 +17,10 @@ import { fileURLToPath } from "node:url";
 import { stderr as errout } from "node:process";
 
 import { parseArgvFlags, flagGet } from "hdc/package/parse-argv-flags.mjs";
+import { parseUnifiMaintainArgv, UNIFI_MAINTAIN_USAGE } from "hdc/package/unifi-argv.mjs";
+import { createLiveSsidApi, fetchLiveSsidDetails } from "hdc/package/unifi-ssid-live.mjs";
+import { applySsidSync, planSsidSync } from "hdc/package/unifi-ssid.mjs";
+import { createUnifiVaultAccess } from "hdc/package/vault-deps.mjs";
 import {
   createOperationReportContext,
   recordStep,
@@ -77,6 +81,18 @@ function parseDays(flags) {
 
 async function main() {
   const argv = process.argv.slice(2);
+  const parsed = parseUnifiMaintainArgv(argv);
+  if (parsed.help && parsed.ok) {
+    errout.write(`${UNIFI_MAINTAIN_USAGE}\n`);
+    return;
+  }
+  if (!parsed.ok) {
+    for (const err of parsed.errors) log(`maintain: ${err}`);
+    errout.write(`${UNIFI_MAINTAIN_USAGE}\n`);
+    process.exitCode = 1;
+    return;
+  }
+
   const flags = parseArgvFlags(argv);
   const ruleId = flagGet(flags, "rule");
   const prune = flags.prune === "1";
@@ -87,6 +103,8 @@ async function main() {
   const skipPortForwards = flags["skip-port-forwards"] === "1";
   const reason = flagGet(flags, "reason") ?? undefined;
   const daysFlag = parseDays(flags);
+  const onlySsids = Boolean(parsed.only && parsed.only.has("ssids"));
+  const ssidFilters = parsed.ssids;
 
   if (blockIp && unblockIp) {
     throw new Error("use only one of --block / --unblock");
@@ -121,6 +139,98 @@ async function main() {
   /** @type {Record<string, unknown>} */
   const stdoutPayload = { site_id: ctx.siteId };
   let overallOk = true;
+
+  const declaredSsids = Array.isArray(ctx.config.ssids) ? ctx.config.ssids : [];
+  const runSsids = onlySsids || ssidFilters.length > 0 || declaredSsids.length > 0;
+  if ((onlySsids || ssidFilters.length) && !declaredSsids.length) {
+    throw new Error("No ssids[] entries in config");
+  }
+
+  if (runSsids && !ipBlockMode && !ruleId) {
+    log(
+      `SSID maintain${onlySsids ? " (--only ssids)" : ""}${ssidFilters.length ? ` filter=${ssidFilters.join(",")}` : ""}`,
+    );
+    const ssidApi = createLiveSsidApi(ctx);
+    const liveDetails = await fetchLiveSsidDetails(ssidApi, log);
+    const networks = await ssidApi.listNetworks();
+    const vault = createUnifiVaultAccess();
+    const plan = await planSsidSync({
+      declared: declaredSsids,
+      liveDetails,
+      networks,
+      prune: prune && (onlySsids || !ruleId),
+      ssidFilters,
+      readVaultKey: async (key) => {
+        const value = await vault.getSecret(key, { optional: true });
+        return typeof value === "string" ? value : "";
+      },
+    });
+    log(
+      `SSID plan: create=${plan.summary.create} update=${plan.summary.update} delete=${plan.summary.delete} unchanged=${plan.summary.unchanged}`,
+    );
+    const ssidResult = await applySsidSync(ssidApi, plan, {
+      dryRun: reportCtx.dryRun,
+      log,
+      networks,
+    });
+    recordStep(reportCtx, {
+      id: "ssid-sync",
+      title: "Sync Wi-Fi SSIDs",
+      ran: true,
+      ok: ssidResult.ok,
+      notes: [
+        `create ${plan.summary.create}, update ${plan.summary.update}, delete ${plan.summary.delete}, unchanged ${plan.summary.unchanged}`,
+        ...ssidResult.applied.map((s) => `applied ${s}`),
+        ...ssidResult.results.filter((r) => !r.ok).map((r) => `${r.action} ${r.id || r.name}: ${r.error}`),
+      ],
+    });
+    stdoutPayload.ssid_plan = plan.summary;
+    stdoutPayload.ssid_results = ssidResult.results;
+    stdoutPayload.ssid_applied = ssidResult.applied;
+    if (!ssidResult.ok) {
+      overallOk = false;
+      pushWarning(reportCtx, "SSID maintain stopped at the first failure");
+      setOutcome(reportCtx, { ok: false, dryRun: reportCtx.dryRun, exitCode: 1 });
+      setStdoutPayload(reportCtx, stdoutPayload);
+      await runOperationReportTail({
+        ctx: reportCtx,
+        clumpRoot,
+        repoRoot: repoRoot(),
+        verb,
+        argv,
+        log,
+        ok: false,
+        payload: reportCtx.stdoutPayload,
+      });
+      log(`${verb}: completed with errors`);
+      process.exitCode = 1;
+      return;
+    }
+  } else if (onlySsids || ssidFilters.length) {
+    throw new Error("SSID maintain cannot combine with --block/--unblock/--rule");
+  }
+
+  if (onlySsids || ssidFilters.length) {
+    setOutcome(reportCtx, {
+      ok: overallOk,
+      dryRun: reportCtx.dryRun,
+      exitCode: overallOk ? 0 : 1,
+    });
+    setStdoutPayload(reportCtx, stdoutPayload);
+    await runOperationReportTail({
+      ctx: reportCtx,
+      clumpRoot,
+      repoRoot: repoRoot(),
+      verb,
+      argv,
+      log,
+      ok: overallOk,
+      payload: reportCtx.stdoutPayload,
+    });
+    log(overallOk ? `${verb}: completed successfully` : `${verb}: completed with errors`);
+    process.exitCode = overallOk ? 0 : 1;
+    return;
+  }
 
   if (ipBlockMode) {
     const ledgerPath = resolveIpBlocksPath(repoRoot());

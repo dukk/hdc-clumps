@@ -1,6 +1,8 @@
 import https from "node:https";
 import http from "node:http";
 
+import { redactSecrets, redactSecretsJson } from "./unifi-secrets.mjs";
+
 /**
  * @param {import("node:https").RequestOptions & { url: string; body?: string }} opts
  */
@@ -35,12 +37,13 @@ export function requestJson(opts) {
             return;
           }
           if (res.statusCode === undefined || res.statusCode < 200 || res.statusCode >= 300) {
-            const detail = formatUniFiApiError(parsed);
+            const redacted = redactSecrets(parsed);
+            const detail = formatUniFiApiError(redacted);
             const err = new Error(detail ? `HTTP ${res.statusCode} ${url}: ${detail}` : `HTTP ${res.statusCode} ${url}`);
             // @ts-expect-error attach
             err.statusCode = res.statusCode;
             // @ts-expect-error attach
-            err.body = parsed;
+            err.body = redacted;
             reject(err);
             return;
           }
@@ -58,13 +61,22 @@ export function requestJson(opts) {
  * @param {unknown} body
  */
 export function formatUniFiApiError(body) {
-  if (!body || typeof body !== "object" || Array.isArray(body)) return "";
-  const o = /** @type {Record<string, unknown>} */ (body);
+  const redacted = redactSecrets(body);
+  if (!redacted || typeof redacted !== "object" || Array.isArray(redacted)) return "";
+  const o = /** @type {Record<string, unknown>} */ (redacted);
   const meta = o.meta && typeof o.meta === "object" && !Array.isArray(o.meta) ? o.meta : null;
-  if (!meta) return "";
   const parts = [];
-  if (typeof meta.msg === "string" && meta.msg.trim()) parts.push(meta.msg.trim());
-  if (typeof meta.rc === "string" && meta.rc.trim() && meta.rc !== "ok") parts.push(`rc=${meta.rc.trim()}`);
+  if (meta) {
+    const m = /** @type {Record<string, unknown>} */ (meta);
+    if (typeof m.msg === "string" && m.msg.trim()) parts.push(m.msg.trim());
+    if (typeof m.rc === "string" && m.rc.trim() && m.rc !== "ok") parts.push(`rc=${m.rc.trim()}`);
+  }
+  if (typeof o.message === "string" && o.message.trim()) parts.push(o.message.trim());
+  if (typeof o.code === "string" && o.code.trim()) parts.push(o.code.trim());
+  if (!parts.length) {
+    const dumped = redactSecretsJson(redacted);
+    if (dumped && dumped !== "{}" && dumped !== "null") parts.push(dumped);
+  }
   return parts.join("; ");
 }
 
@@ -520,4 +532,127 @@ export async function integrationNetworkDetail(base, apiKey, siteId, netId, reje
     },
     rejectUnauthorized,
   });
+}
+
+/**
+ * Integration API JSON helper (official Network Integration API v1).
+ *
+ * @param {string} base
+ * @param {string} apiKey
+ * @param {string} urlPath path after /proxy/network/integration/v1 (no leading slash)
+ * @param {boolean} rejectUnauthorized
+ * @param {{ method?: string; payload?: unknown }} [opts]
+ */
+export async function integrationJson(base, apiKey, urlPath, rejectUnauthorized, opts = {}) {
+  const method = opts.method ?? "GET";
+  const url = `${base}/proxy/network/integration/v1/${urlPath}`;
+  /** @type {Record<string, string>} */
+  const headers = {
+    Accept: "application/json",
+    "X-API-KEY": apiKey,
+  };
+  let body;
+  if (opts.payload !== undefined && method !== "GET" && method !== "DELETE") {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(opts.payload);
+  }
+  return requestJson({
+    url,
+    method,
+    headers,
+    body,
+    rejectUnauthorized,
+  });
+}
+
+/**
+ * @param {string} base
+ * @param {string} apiKey
+ * @param {string} siteId
+ * @param {boolean} rejectUnauthorized
+ */
+export async function integrationListAllWifiBroadcasts(base, apiKey, siteId, rejectUnauthorized) {
+  return integrationPaginatedGet(
+    base,
+    apiKey,
+    `sites/${encodeURIComponent(siteId)}/wifi/broadcasts`,
+    rejectUnauthorized,
+  );
+}
+
+/**
+ * @param {string} base
+ * @param {string} apiKey
+ * @param {string} siteId
+ * @param {string} wifiBroadcastId
+ * @param {boolean} rejectUnauthorized
+ */
+export async function integrationWifiBroadcastDetail(base, apiKey, siteId, wifiBroadcastId, rejectUnauthorized) {
+  return integrationJson(
+    base,
+    apiKey,
+    `sites/${encodeURIComponent(siteId)}/wifi/broadcasts/${encodeURIComponent(wifiBroadcastId)}`,
+    rejectUnauthorized,
+  );
+}
+
+/**
+ * PUT replaces the WiFi broadcast object (OpenAPI request body is the full create/update DTO).
+ *
+ * @param {string} base
+ * @param {string} apiKey
+ * @param {string} siteId
+ * @param {string} wifiBroadcastId
+ * @param {Record<string, unknown>} payload
+ * @param {boolean} rejectUnauthorized
+ */
+export async function integrationUpdateWifiBroadcast(
+  base,
+  apiKey,
+  siteId,
+  wifiBroadcastId,
+  payload,
+  rejectUnauthorized,
+) {
+  return integrationJson(
+    base,
+    apiKey,
+    `sites/${encodeURIComponent(siteId)}/wifi/broadcasts/${encodeURIComponent(wifiBroadcastId)}`,
+    rejectUnauthorized,
+    { method: "PUT", payload },
+  );
+}
+
+/**
+ * @param {string} base
+ * @param {string} apiKey
+ * @param {string} siteId
+ * @param {Record<string, unknown>} payload
+ * @param {boolean} rejectUnauthorized
+ */
+export async function integrationCreateWifiBroadcast(base, apiKey, siteId, payload, rejectUnauthorized) {
+  return integrationJson(
+    base,
+    apiKey,
+    `sites/${encodeURIComponent(siteId)}/wifi/broadcasts`,
+    rejectUnauthorized,
+    { method: "POST", payload },
+  );
+}
+
+/**
+ * @param {string} base
+ * @param {string} apiKey
+ * @param {string} siteId
+ * @param {string} wifiBroadcastId
+ * @param {boolean} rejectUnauthorized
+ */
+export async function integrationDeleteWifiBroadcast(base, apiKey, siteId, wifiBroadcastId, rejectUnauthorized) {
+  return integrationJson(
+    base,
+    apiKey,
+    `sites/${encodeURIComponent(siteId)}/wifi/broadcasts/${encodeURIComponent(wifiBroadcastId)}`,
+    rejectUnauthorized,
+    { method: "DELETE" },
+  );
 }

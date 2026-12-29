@@ -12,7 +12,7 @@
       "id": "network-snapshot",
       "title": "UniFi network snapshot",
       "verb": "query",
-      "summary": "Sites, clients, networks, firewall policies, port forwards (JSON on stdout); --export-inventory writes automated overlay."
+      "summary": "Sites, clients, networks, SSIDs, firewall policies, port forwards (JSON on stdout); --export-inventory writes automated overlay."
     },
     {
       "id": "port-forward-sync",

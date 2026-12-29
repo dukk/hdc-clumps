@@ -10,6 +10,9 @@ import {
 } from "hdc/package/automated-ids.mjs";
 import { writeAutomatedInventorySidecars } from "hdc/package/automated-inventory-write.mjs";
 import { parseArgvFlags } from "hdc/package/parse-argv-flags.mjs";
+import { parseUnifiQueryArgv, UNIFI_QUERY_USAGE } from "hdc/package/unifi-argv.mjs";
+import { fetchLiveSsidDetails, createLiveSsidApi } from "hdc/package/unifi-ssid-live.mjs";
+import { formatSsidQueryBlock, ssidQueryRecord } from "hdc/package/unifi-ssid.mjs";
 import {
   classicActiveStations,
   classicRestListWithFallback,
@@ -608,11 +611,23 @@ function formatFirewallPolicyBlock(row, zoneMap) {
 async function main() {
   const t0 = Date.now();
   const argv = process.argv.slice(2);
+  const parsed = parseUnifiQueryArgv(argv);
+  if (parsed.help && parsed.ok) {
+    errout.write(`${UNIFI_QUERY_USAGE}\n`);
+    return;
+  }
+  if (!parsed.ok) {
+    for (const err of parsed.errors) errout.write(`[unifi-network] ${err}\n`);
+    errout.write(`${UNIFI_QUERY_USAGE}\n`);
+    process.exitCode = 1;
+    return;
+  }
   const flags = parseArgvFlags(argv);
   const importPortForwards = flags["import-port-forwards"] === "1";
   const exportInventory = flags["export-inventory"] === "1";
   const prune = flags.prune === "1";
   const yes = flags.yes === "1";
+  const ssidFilters = parsed.ssids;
 
   logUser(`query starting (cwd: ${process.cwd().replace(/\\/g, "/")})`);
   logUser(`clump root: ${clumpRoot.replace(/\\/g, "/")}`);
@@ -944,6 +959,35 @@ async function main() {
     }
   }
 
+  logUser(`Listing WiFi broadcasts: GET …/integration/v1/sites/${integrationSiteId}/wifi/broadcasts …`);
+  const ssidApi = createLiveSsidApi({
+    base,
+    apiKey,
+    siteId: integrationSiteId,
+    rejectUnauthorized,
+  });
+  let ssidDetails = await fetchLiveSsidDetails(ssidApi, logUser);
+  const networkRows = await ssidApi.listNetworks();
+  /** @type {Map<string, string>} */
+  const networkNames = new Map(networkRows.map((n) => [n.id, n.name]));
+  if (ssidFilters.length) {
+    const matched = ssidDetails.filter((row) => {
+      const id = typeof row.id === "string" ? row.id : "";
+      const name = typeof row.name === "string" ? row.name : "";
+      return ssidFilters.includes(id) || ssidFilters.includes(name);
+    });
+    for (const f of ssidFilters) {
+      const hit = ssidDetails.some((row) => row.id === f || row.name === f);
+      if (!hit) {
+        throw new Error(`--ssid ${JSON.stringify(f)} matched nothing`);
+      }
+    }
+    ssidDetails = matched;
+  }
+  const ssids = ssidDetails.map((row) => ssidQueryRecord(row, networkNames));
+  errout.write(`\n[unifi-network] — Wi-Fi SSIDs (${ssids.length}) —\n\n`);
+  for (const row of ssidDetails) errout.write(formatSsidQueryBlock(row, networkNames));
+
   const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
   logUser(`Finished in ${elapsed}s. JSON summary on stdout for hdc.`);
 
@@ -963,6 +1007,8 @@ async function main() {
     firewall_zone_count: firewall_zones.length,
     firewall_policy_count: firewall_policies.length,
     port_forward_count: port_forwards.length,
+    ssid_count: ssids.length,
+    ssids,
     port_forward_sync: {
       summary: port_forward_sync.summary,
       error: port_forward_sync.error ?? null,

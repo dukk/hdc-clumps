@@ -1,6 +1,6 @@
 # UniFi Network (`unifi-network`)
 
-Pull sites, clients, networks, firewall policies, and port forwards from the UniFi Network API. Maintain applies `port_forwards[]` from config to the controller, optional IP blocks, and optional **client alias** sync for Proxmox guests.
+Pull sites, clients, networks, Wi-Fi SSIDs, firewall policies, and port forwards from the UniFi Network API. Maintain applies `port_forwards[]` and declared `ssids[]` from config to the controller, optional IP blocks, and optional **client alias** sync for Proxmox guests.
 
 ## Prerequisites
 
@@ -12,8 +12,8 @@ Pull sites, clients, networks, firewall policies, and port forwards from the Uni
 
 | Verb | Purpose |
 |------|---------|
-| `query` | Network snapshot (JSON on stdout); optional `--export-inventory`, `--import-port-forwards` |
-| `maintain` | Apply managed `port_forwards[]`, IP blocks, and client aliases |
+| `query` | Network snapshot (JSON on stdout), including SSID ids and fields; optional `--export-inventory`, `--import-port-forwards`, `--ssid` |
+| `maintain` | Apply managed `port_forwards[]`, declared `ssids[]`, IP blocks, and client aliases |
 
 ```bash
 hdc run infrastructure unifi-network query --
@@ -45,6 +45,39 @@ hdc run infrastructure unifi-network query -- --import-port-forwards --yes
 ```
 
 Replaces `port_forwards[]` in hdc-private `config.json` with the current controller rules (all marked `managed: true`). Imported rules include `destination_ip` (WAN bind address) when the controller provides it.
+
+## Wi-Fi SSIDs
+
+Query lists every live SSID with the controller `id` so config can match by id. Passphrases appear only as `passphrase_set: yes|no`.
+
+Maintain matches `ssids[]` by `id` when present (rename is in-place). Without `id`, the exact unique live name is used; a missing name is a create only when `create: true`. Omitted fields keep live values. Undeclared SSIDs are deleted only with `--prune`. System-managed broadcasts (`metadata.origin` `DERIVED` or `ORCHESTRATED`) are never pruned.
+
+Passphrases come only from `passphrase_vault_key`. With no key, the live passphrase is left unchanged. Diffs say `passphrase: will change` or `unchanged`.
+
+```json
+"ssids": [
+  {
+    "id": "11111111-2222-4333-8444-555555555555",
+    "name": "example-wifi-a",
+    "network": "lan-example",
+    "bands": ["2.4", "5"],
+    "client_isolation": false,
+    "security": "wpa2-wpa3",
+    "pmf": "optional",
+    "hidden": false,
+    "enabled": true,
+    "passphrase_vault_key": "HDC_UNIFI_SSID_EXAMPLE_A"
+  }
+]
+```
+
+```bash
+hdc run infrastructure unifi-network query -- --ssid 11111111-2222-4333-8444-555555555555
+hdc run infrastructure unifi-network maintain -- --dry-run --only ssids --ssid 11111111-2222-4333-8444-555555555555
+hdc run infrastructure unifi-network maintain -- --only ssids --ssid 11111111-2222-4333-8444-555555555555
+```
+
+`--only ssids` skips port-forward, IP-block, and client-alias maintain. `--ssid` is repeatable and fails if it matches nothing. `--help` prints usage and does not call the API.
 
 ## Port forward maintain behavior
 
@@ -79,9 +112,9 @@ Use `any` only when a single public IP or intentionally binding to all WAN addre
 
 ## Common flags
 
-**query:** `--export-inventory`, `--import-port-forwards`, `--prune` (with export-inventory only), `--yes` (skip confirmation)
+**query:** `--export-inventory`, `--import-port-forwards`, `--prune` (with export-inventory only), `--yes` (skip confirmation), `--ssid <id-or-name>` (repeatable), `--help`
 
-**maintain:** `--dry-run`, `--prune` (delete live rules not in config), `--rule <id>`, `--skip-client-aliases`, `--skip-port-forwards`, `--no-report`, `--report <path>`
+**maintain:** `--dry-run`, `--prune` (delete live rules / undeclared SSIDs not in config), `--rule <id>`, `--only ssids`, `--ssid <id-or-name>` (repeatable), `--skip-client-aliases`, `--skip-port-forwards`, `--no-report`, `--report <path>`, `--help`
 
 ## Related
 
