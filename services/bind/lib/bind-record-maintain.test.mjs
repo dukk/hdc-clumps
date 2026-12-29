@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { runBindRecordMaintain } from "./bind-record-maintain.mjs";
 import { READ_CHUNK, UPLOAD_CHUNK, WINDOWS_COMMAND_LINE_LIMIT } from "./bind-record-upload.mjs";
+import { parseZoneFile } from "./bind-zonefile.mjs";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +22,30 @@ intranet 3600 IN A 192.0.2.50
 projects 3600 IN CNAME waf.example.invalid.
 other 3600 IN A 192.0.2.9
 `;
+
+/**
+ * Stand-in for remote named-checkzone when the unit-test runner has no BIND.
+ * @param {string} text
+ * @param {boolean} dump
+ */
+function fakeNamedCheckzone(text, dump) {
+  try {
+    const parsed = parseZoneFile(text, ZONE);
+    if (!parsed.soa) {
+      return { status: 1, stdout: "", stderr: "zone has no SOA" };
+    }
+    if (!dump) return { status: 0, stdout: "OK\n", stderr: "" };
+    const lines = parsed.records.map((rec) => {
+      const owner = rec.ownerAbs ? `${rec.ownerAbs}.` : ".";
+      const ttl = rec.ttl ?? 0;
+      return `${owner} ${ttl} IN ${rec.type} ${rec.rdata}`;
+    });
+    return { status: 0, stdout: `${lines.join("\n")}\n`, stderr: "" };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return { status: 1, stdout: "", stderr: detail };
+  }
+}
 
 const ns = {
   primaryNs: "bind-a.hdc.example.invalid.",
@@ -181,6 +206,11 @@ function fakeHost(opts = {}) {
           input: text,
           encoding: "utf8",
         });
+        // GitHub's test runner has no BIND tools. The fake host still has to
+        // answer the remote named-checkzone the maintain path runs over SSH.
+        if (r.error && /** @type {NodeJS.ErrnoException} */ (r.error).code === "ENOENT") {
+          return fakeNamedCheckzone(text, dump);
+        }
         return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
       }
       if (cmd.startsWith("cp -a ")) {
