@@ -1326,9 +1326,26 @@ export function renderCertSyncScript(opts) {
 set -euo pipefail
 PEER=${JSON.stringify(peer)}
 RSYNC_OPTS="-az --delete"
+LE="\${HDC_LE_DIR:-/etc/letsencrypt}"
+RETIRED_FILE="\${HDC_NGINX_WAF_RETIRED_CERTS:-/etc/hdc/nginx-waf-retired-certs.json}"
+EXCLUDES=()
+if [ -f "\${RETIRED_FILE}" ]; then
+  while IFS= read -r name; do
+    [ -n "\${name}" ] || continue
+    EXCLUDES+=(--exclude "/\${name}" --exclude "/\${name}/**")
+  done < <(python3 -c 'import json,sys
+data=json.load(open(sys.argv[1], encoding="utf-8"))
+for n in data.get("retired_certificates") or []:
+    if isinstance(n, str) and n:
+        print(n)' "\${RETIRED_FILE}")
+fi
 for dir in live archive; do
-  if [ -d "/etc/letsencrypt/\${dir}" ]; then
-    rsync \${RSYNC_OPTS} "/etc/letsencrypt/\${dir}/" "\${PEER}:/etc/letsencrypt/\${dir}/"
+  if [ -d "\${LE}/\${dir}" ]; then
+    if [ "\${#EXCLUDES[@]}" -gt 0 ]; then
+      rsync \${RSYNC_OPTS} "\${EXCLUDES[@]}" "\${LE}/\${dir}/" "\${PEER}:\${LE}/\${dir}/"
+    else
+      rsync \${RSYNC_OPTS} "\${LE}/\${dir}/" "\${PEER}:\${LE}/\${dir}/"
+    fi
   fi
 done
 nginx -t

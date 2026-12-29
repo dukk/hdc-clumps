@@ -69,6 +69,12 @@ import { resolveNginxWafWazuhLogCollection } from "../lib/wazuh-log-collection.m
 import { createPackageVaultAccess } from "hdc/package/package-vault-access.mjs";
 import { runOperationReportTail } from "hdc/package/operation-report.mjs";
 import { MAINTAIN_USAGE, runMaintainDryRun, validateMaintainArgv } from "../lib/nginx-waf-dry-run.mjs";
+import { applyCertificateRetirements } from "../lib/retire-certificates.mjs";
+import {
+  collectRetiredCertificatePlan,
+  findRetiredCertificateConflicts,
+  retiredCertificatesForHost,
+} from "../lib/retired-certificates.mjs";
 import { repoRoot } from "hdc/cli/paths.mjs";
 import { loadClumpConfigFromClumpRoot, tryLoadClumpConfigFromClumpRoot } from "hdc/package/clump-run-config.mjs";
 import { ensureQemuGuestAgentForDeploymentMaintain } from "../../../infrastructure/proxmox/lib/proxmox-qemu-guest-agent-for-deployment.mjs";
@@ -146,6 +152,7 @@ async function main() {
   // --skip-certs: push sites only; never run certbot obtain/expand (e.g. verify ACME forwarding first).
   const skipCerts = flagGet(flags, "skip-certs") !== undefined;
   const siteFilter = flagGet(flags, "site");
+  const retireCerts = flagGet(flags, "retire-certs") !== undefined;
 
   let groupContexts;
   let deployments;
@@ -158,6 +165,31 @@ async function main() {
     process.stdout.write(`${JSON.stringify({ ok: false, target, verb, message: msg }, null, 2)}\n`);
     process.exitCode = 1;
     return;
+  }
+
+  try {
+    collectRetiredCertificatePlan(cfg);
+    const conflicts = findRetiredCertificateConflicts(
+      cfg,
+      groupContexts.map((g) => g.groupId),
+    );
+    if (conflicts.length && (retireCerts || (!siteFilter && !syncCerts && !renewCerts))) {
+      const msg = `refusing certificate retirement: ${conflicts.join("; ")}`;
+      errout.write(`[hdc] ${target} ${verb}: ${msg}\n`);
+      process.stdout.write(`${JSON.stringify({ ok: false, target, verb, message: msg, conflicts }, null, 2)}\n`);
+      process.exitCode = 1;
+      return;
+    }
+  } catch (e) {
+    const msg = String(/** @type {Error} */ (e).message || e);
+    errout.write(`[hdc] ${target} ${verb}: ${msg}\n`);
+    process.stdout.write(`${JSON.stringify({ ok: false, target, verb, message: msg }, null, 2)}\n`);
+    process.exitCode = 1;
+    return;
+  }
+
+  if (siteFilter && !dryRun) {
+    errout.write(`[hdc] ${target} ${verb}: --site set; certificate retirements skipped.\n`);
   }
 
   if (dryRun) {
@@ -191,6 +223,7 @@ async function main() {
   const vault = createNginxWafVaultAccess();
   const needVault =
     renewCerts ||
+    retireCerts ||
     groupContexts.some(
       (ctx) =>
         ctx.acme?.cert_ha?.enabled === true ||
@@ -213,6 +246,43 @@ async function main() {
   const groupAllDeployments = (groupId) => allGroups.find((g) => g.groupId === groupId)?.deployments ?? [];
   // Per-node steps honour --instance / --system-id.
   const allDeployments = deployments;
+  if (retireCerts) {
+    errout.write(`[hdc] ${target} ${verb}: retiring declared certificate lineages only.\n`);
+    const retirement = applyCertificateRetirements({
+      cfg,
+      groupContexts: groupContexts.map((ctx) => ({
+        ...ctx,
+        deployments: groupAllDeployments(ctx.groupId),
+      })),
+      allGroups: allGroups,
+      makeExec: configureExecFromDeployment,
+      log,
+      requireNoNginxRef: true,
+      progress: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+    });
+    const payload = {
+      ok: retirement.ok,
+      target,
+      verb,
+      retire_certs: true,
+      retirement,
+      generated_at: new Date().toISOString(),
+    };
+    runOperationReportTail({
+      clumpRoot,
+      repoRoot: root,
+      verb,
+      argv: process.argv.slice(2),
+      payload,
+      ok: retirement.ok,
+      log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+      extraSections: nginxWafReportExtraSections,
+    });
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    process.exitCode = retirement.ok ? 0 : 1;
+    return;
+  }
+
   if (!skipGuestAgent) {
     for (const deployment of allDeployments) {
       if (deployment.mode !== "proxmox-qemu") continue;
@@ -322,6 +392,7 @@ async function main() {
           errout.write(`[hdc] ${target} ${verb}: group ${ctx.groupId}: cert HA on ${deployment.systemId} …\n`);
           const existing = results.find((r) => r.system_id === deployment.systemId);
           try {
+            const hostRetired = retiredCertificatesForHost(cfg, deployment.systemId);
             const certHa = installCertHaOnNode({
               exec: configureExecFromDeployment(deployment),
               log,
@@ -332,6 +403,7 @@ async function main() {
               trustRoots: ha.trustRoots,
               global,
               tsigSecret,
+              ...(hostRetired.keyPresent ? { retiredCertificates: hostRetired.names } : {}),
             });
             if (existing) existing.cert_ha = certHa;
             else results.push({ ok: true, system_id: deployment.systemId, role: deployment.role, cert_ha: certHa });
@@ -465,6 +537,33 @@ async function main() {
             results.push({ ok: false, system_id: deployment.systemId, message: msg });
           }
         }
+      }
+    }
+  }
+
+  /** @type {Record<string, unknown> | null} */
+  let retirement = null;
+  if (!siteFilter && !syncCerts && !renewCerts) {
+    const plan = collectRetiredCertificatePlan(cfg);
+    const anyRetired = plan.groups.some(
+      (g) => groupContexts.some((ctx) => ctx.groupId === g.groupId) && (g.names.length || g.keyPresent),
+    );
+    if (anyRetired) {
+      errout.write(`[hdc] ${target} ${verb}: retiring declared certificate lineages after vhost prune …\n`);
+      retirement = applyCertificateRetirements({
+        cfg,
+        groupContexts: groupContexts.map((ctx) => ({
+          ...ctx,
+          deployments: groupAllDeployments(ctx.groupId),
+        })),
+        allGroups,
+        makeExec: configureExecFromDeployment,
+        log,
+        requireNoNginxRef: false,
+        progress: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+      });
+      if (!retirement.ok) {
+        errout.write(`[hdc] ${target} ${verb}: certificate retirement did not complete on every node\n`);
       }
     }
   }
@@ -652,13 +751,14 @@ async function main() {
     }
   }
 
-  const ok = results.length === 0 || results.every((r) => r.ok !== false);
+  const ok = (results.length === 0 || results.every((r) => r.ok !== false)) && (retirement === null || retirement.ok !== false);
   const payload = {
     ok,
     target,
     verb,
     results,
     certificates: certStatus,
+    ...(retirement ? { retirement } : {}),
     generated_at: new Date().toISOString(),
   };
   runOperationReportTail({

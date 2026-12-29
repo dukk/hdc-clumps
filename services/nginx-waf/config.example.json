@@ -70,6 +70,7 @@
         "email_vault_key": "HDC_NGINX_WAF_LETS_ENCRYPT_EMAIL",
         "staging": false,
         "cert_primary_system_id": "vm-nginx-waf-a",
+        "retired_certificates": [],
         "challenge": "http-01",
         "webroot": "/var/www/letsencrypt",
         "dns": {

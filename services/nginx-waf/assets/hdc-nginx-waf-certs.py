@@ -40,6 +40,7 @@ import time
 import urllib.request
 
 CONFIG_PATH = os.environ.get("HDC_NGINX_WAF_CERTS_CONFIG", "/etc/hdc/nginx-waf-certs.json")
+RETIRED_PATH = os.environ.get("HDC_NGINX_WAF_RETIRED_CERTS", "/etc/hdc/nginx-waf-retired-certs.json")
 LE_DIR = os.environ.get("HDC_LE_DIR", "/etc/letsencrypt")
 STATE_DIR = os.environ.get("HDC_NGINX_WAF_CERTS_STATE", "/var/lib/hdc-nginx-waf-certs")
 SELF_PATH = "/usr/local/sbin/hdc-nginx-waf-certs"
@@ -86,6 +87,19 @@ def self_node(cfg):
 
 def peers(cfg):
     return [n for n in cfg["nodes"] if n["id"] != cfg["self"]]
+
+
+def retired_names():
+    """Exact lineage names this node must not send, receive, renew, or alert on."""
+    data = read_json(RETIRED_PATH, {})
+    raw = data.get("retired_certificates") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return set()
+    return {n for n in raw if isinstance(n, str) and n}
+
+
+def is_retired(name):
+    return bool(name) and name in retired_names()
 
 
 def read_json(path, default):
@@ -341,6 +355,8 @@ def nginx_reload():
 def receive_lineage(name, data):
     if not name or "/" in name or name.startswith("."):
         raise ValueError("bad lineage name")
+    if is_retired(name):
+        return {"ok": True, "skipped": "retired"}
     prefixes = [f"live/{name}", f"archive/{name}", f"renewal/{name}.conf"]
     stage = tempfile.mkdtemp(prefix="recv-", dir=STATE_DIR)
     try:
@@ -516,6 +532,8 @@ def sync_to_peers(cfg, only=None, simulate_down=()):
         for name, info in me["certs"].items():
             if only and name not in only:
                 continue
+            if is_retired(name):
+                continue
             theirs = st.get("certs", {}).get(name)
             if newer_than(info, theirs, my_prio, node.get("priority", 99)):
                 ok, msg = push_lineage_to(cfg, node, name)
@@ -525,6 +543,8 @@ def sync_to_peers(cfg, only=None, simulate_down=()):
         # pull lineages where the peer holds the newest valid copy (or we lack it)
         for name, theirs in st.get("certs", {}).items():
             if only and name not in only:
+                continue
+            if is_retired(name):
                 continue
             mine = lineage_info(name) if name in me["certs"] else None
             if newer_than(theirs, mine, node.get("priority", 99), my_prio):
@@ -610,6 +630,8 @@ def fleet_cert_min_days(statuses):
         if not st:
             continue
         for name, c in st.get("certs", {}).items():
+            if is_retired(name):
+                continue
             if c.get("present") and c.get("renewal_conf", True):
                 d = (c["expires"] - now()) / 86400
                 m = d if m is None else min(m, d)
@@ -677,6 +699,9 @@ def distribute_certs(cfg, only=None):
     actions, problems = [], []
     for target in distribute_targets(cfg, only):
         for name in target["cert_names"]:
+            if is_retired(name):
+                actions.append(f"distribute {name} -> {target.get('id')}: skipped retired")
+                continue
             if not os.path.isfile(os.path.join(LE_DIR, "live", name, "fullchain.pem")):
                 problems.append(f"distribute {name} -> {target.get('id')}: lineage missing locally")
                 continue
@@ -703,18 +728,42 @@ def cmd_renew(cfg, args):
         return 0
     started = now()
     try:
-        cmd = ["certbot", "renew", "--non-interactive", "--no-random-sleep-on-renew"]
-        if dry:
-            cmd.append("--dry-run")
-        r = run(cmd)
-        out = (r.stdout + r.stderr)
-        sys.stderr.write(out[-6000:])
+        retired = retired_names()
         failed = []
-        for line in out.splitlines():
-            line = line.strip()
-            if line.startswith("/etc/letsencrypt/live/") and "(failure)" in line:
-                failed.append(line.split("/")[4])
-        state = {"started": started, "finished": now(), "ok": r.returncode == 0, "failed": sorted(set(failed)),
+        if not retired:
+            cmd = ["certbot", "renew", "--non-interactive", "--no-random-sleep-on-renew"]
+            if dry:
+                cmd.append("--dry-run")
+            r = run(cmd)
+            out = (r.stdout + r.stderr)
+            sys.stderr.write(out[-6000:])
+            for line in out.splitlines():
+                line = line.strip()
+                if line.startswith("/etc/letsencrypt/live/") and "(failure)" in line:
+                    failed.append(line.split("/")[4])
+            renew_rc = r.returncode
+        else:
+            # Renew each non-retired lineage by exact --cert-name. A leftover retired
+            # renewal conf must not fail the job.
+            renew_rc = 0
+            renewal_dir = os.path.join(LE_DIR, "renewal")
+            names = []
+            if os.path.isdir(renewal_dir):
+                names = sorted(fn[:-5] for fn in os.listdir(renewal_dir) if fn.endswith(".conf"))
+            for name in names:
+                if name in retired:
+                    log(f"skip retired lineage {name}")
+                    continue
+                cmd = ["certbot", "renew", "--cert-name", name, "--non-interactive", "--no-random-sleep-on-renew"]
+                if dry:
+                    cmd.append("--dry-run")
+                r = run(cmd)
+                out = (r.stdout + r.stderr)
+                sys.stderr.write(out[-6000:])
+                if r.returncode != 0:
+                    renew_rc = r.returncode
+                    failed.append(name)
+        state = {"started": started, "finished": now(), "ok": renew_rc == 0, "failed": sorted(set(failed)),
                  "dry_run": dry, "reason": why}
         if not dry:
             write_json(RENEW_STATE, state)
@@ -728,12 +777,12 @@ def cmd_renew(cfg, args):
                     log(a)
                 problems.extend(d_problems)
             probs = [f"renewal failed on {cfg['self']}: {n}" for n in state["failed"]]
-            if r.returncode != 0 and not probs:
-                probs = [f"certbot renew exited {r.returncode} on {cfg['self']}"]
+            if renew_rc != 0 and not probs:
+                probs = [f"certbot renew exited {renew_rc} on {cfg['self']}"]
             report_problems(cfg, probs, "renew")
         else:
-            log(f"dry-run result: rc={r.returncode} failed={state['failed']}")
-        return 0 if r.returncode == 0 else 1
+            log(f"dry-run result: rc={renew_rc} failed={state['failed']}")
+        return 0 if renew_rc == 0 else 1
     finally:
         fleet_release(cfg, taken)
 
@@ -747,6 +796,8 @@ def cmd_check(cfg, args):
     me = local_status(cfg)
     warn = cfg["warn_days"]
     for name, c in me["certs"].items():
+        if is_retired(name):
+            continue
         if not c.get("present"):
             problems.append(f"{name}: unreadable on {cfg['self']}")
             continue
@@ -761,6 +812,8 @@ def cmd_check(cfg, args):
         if not st:
             continue
         for name, c in me["certs"].items():
+            if is_retired(name):
+                continue
             t = st.get("certs", {}).get(name)
             if not t or not t.get("present"):
                 if c.get("valid"):
@@ -773,6 +826,8 @@ def cmd_check(cfg, args):
             continue
         rs = st.get("renew") or {}
         for n in rs.get("failed", []):
+            if is_retired(n):
+                continue
             problems.append(f"renewal failed on {st['id']}: {n}")
     leader_fresh = any(
         st and now() - ((st.get("renew") or {}).get("finished", 0)) < cfg["takeover_after_hours"] * 3600
@@ -821,6 +876,9 @@ def cmd_deploy_hook(cfg, args):
     ok, msg = nginx_reload()
     if not ok:
         send_alert(cfg, f"nginx-waf certs: nginx reload failed on {cfg['self']}", msg)
+    if name and is_retired(name):
+        log(f"deploy-hook: not pushing retired lineage {name}")
+        return 0
     if name:
         with push_lock():
             actions, problems, _ = sync_to_peers(cfg, only={name})
@@ -916,12 +974,18 @@ def cmd_serve_root(cfg, args):
         print(cur.get("holder"))
         return 3
     if verb == "receive" and len(rest) == 1:
+        if is_retired(rest[0]):
+            print(json.dumps({"ok": True, "skipped": "retired"}))
+            return 0
         data = sys.stdin.buffer.read()
         with local_lock():
             res = receive_lineage(rest[0], data)
         print(json.dumps(res))
         return 0
     if verb == "send" and len(rest) == 1 and rest[0] in lineages():
+        if is_retired(rest[0]):
+            print("retired", file=sys.stderr)
+            return 2
         sys.stdout.buffer.write(lineage_tar(rest[0]))
         return 0
     if verb == "receive-accounts" and not rest:

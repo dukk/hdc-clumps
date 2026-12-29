@@ -29,6 +29,7 @@ export const CERT_HA_TOOL_ASSET = join(libDir, "..", "assets", "hdc-nginx-waf-ce
 
 export const CERT_HA_TOOL_PATH = "/usr/local/sbin/hdc-nginx-waf-certs";
 export const CERT_HA_CONFIG_PATH = "/etc/hdc/nginx-waf-certs.json";
+export const CERT_HA_RETIRED_PATH = "/etc/hdc/nginx-waf-retired-certs.json";
 export const CERT_HA_KEY_DIR = "/etc/hdc/nginx-waf-certs";
 export const CERT_HA_KEY_PATH = `${CERT_HA_KEY_DIR}/id_ed25519`;
 export const CERT_HA_KNOWN_HOSTS_PATH = `${CERT_HA_KEY_DIR}/known_hosts`;
@@ -459,6 +460,12 @@ export function installCertHaOnNode(opts) {
   const tool = readFileSync(CERT_HA_TOOL_ASSET, "utf8");
   uploadFile(exec, CERT_HA_TOOL_PATH, tool, log, "755");
   uploadFile(exec, CERT_HA_CONFIG_PATH, renderCertHaConfig(self.id, nodes, settings), log, "644");
+  // Only rewrite the retired list when the caller supplies it. Configs without the key leave any
+  // existing host file untouched, and a missing file means the tool skips nothing.
+  if (Array.isArray(opts.retiredCertificates)) {
+    const body = `${JSON.stringify({ retired_certificates: opts.retiredCertificates }, null, 2)}\n`;
+    uploadFile(exec, CERT_HA_RETIRED_PATH, body, log, "644");
+  }
   uploadFile(exec, CERT_HA_KEY_PATH, `${peerPrivateKey.replace(/\r\n?/g, "\n").trim()}\n`, log, "600");
 
   // 3. sudo rule for the forced command (validated before install)

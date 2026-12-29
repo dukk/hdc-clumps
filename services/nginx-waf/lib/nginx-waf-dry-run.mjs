@@ -21,6 +21,8 @@ import { configureNginxWafSites, maintainModsecurityCrs } from "./nginx-waf-conf
 import { acmeChallengeProxyFor, findCertPrimaryDeployment, maintainSiteLists } from "./deployments.mjs";
 import { acmeVhostOptions, certHaNodes, parseCertHaSettings } from "./cert-ha.mjs";
 import { groupUsesModsecurity } from "./nginx-waf-policies.mjs";
+import { planCertificateRetirement } from "./retire-certificates.mjs";
+import { findRetiredCertificateConflicts } from "./retired-certificates.mjs";
 
 /** Flags that take a value (`--site <id>`). */
 export const MAINTAIN_VALUE_FLAGS = Object.freeze([
@@ -41,6 +43,7 @@ export const MAINTAIN_BOOLEAN_FLAGS = Object.freeze([
   "read-host",
   "sync-certs",
   "renew-certs",
+  "retire-certs",
   "skip-certs",
   "skip-guest-agent",
   "skip-clamav",
@@ -90,7 +93,7 @@ export const MAINTAIN_BOOLEAN_FLAGS = Object.freeze([
 
 export const MAINTAIN_USAGE =
   "hdc run service nginx-waf maintain -- [--group <id>] [--instance <a|b|…> | --system-id <id>] [--site <id>] " +
-  "[--skip-certs | --sync-certs | --renew-certs] [--skip-guest-agent] [--skip-disk-resize] [--skip-clamav] " +
+  "[--skip-certs | --sync-certs | --renew-certs | --retire-certs] [--skip-guest-agent] [--skip-disk-resize] [--skip-clamav] " +
   "[--skip-wazuh-log-collection] [guest baseline --skip-* flags] " +
   "[--dry-run [--read-host] [--render-dir <path>]]";
 
@@ -147,8 +150,11 @@ export function validateMaintainArgv(argv) {
   if (seen.has("reboot") && (seen.has("no-reboot") || seen.has("no_reboot"))) {
     errors.push("--reboot and --no-reboot conflict");
   }
-  const certModes = ["skip-certs", "sync-certs", "renew-certs"].filter((k) => seen.has(k));
+  const certModes = ["skip-certs", "sync-certs", "renew-certs", "retire-certs"].filter((k) => seen.has(k));
   if (certModes.length > 1) errors.push(`conflicting flags: ${certModes.map((k) => `--${k}`).join(", ")}`);
+  if (seen.has("retire-certs") && seen.has("site")) {
+    errors.push("--retire-certs cannot be combined with --site");
+  }
   return { ok: errors.length === 0, errors };
 }
 
@@ -156,6 +162,9 @@ export function validateMaintainArgv(argv) {
 export const READ_ONLY_COMMAND_PATTERNS = Object.freeze([
   /^test -f '[^'\n]+'$/,
   /^test -f \/etc\/letsencrypt\/live\/[A-Za-z0-9._-]+\/fullchain\.pem$/,
+  /^test -e '\/etc\/letsencrypt\/(?:live|archive)\/[A-Za-z0-9][A-Za-z0-9._-]*'$/,
+  /^test -f '\/etc\/letsencrypt\/renewal\/[A-Za-z0-9][A-Za-z0-9._-]*\.conf'$/,
+  /^grep -R -F -l --dereference-recursive -- '\/etc\/letsencrypt\/live\/[A-Za-z0-9][A-Za-z0-9._-]*\/' '\/etc\/nginx'$/,
   /^ls -1 \/etc\/nginx\/sites-enabled\/hdc-\*\.conf 2>\/dev\/null \|\| true$/,
   /^ls -1 \/etc\/modsecurity\/hdc-waf-\*\.conf 2>\/dev\/null \|\| true$/,
   /^sh -c 'ls [A-Za-z0-9_./*-]+ 2>\/dev\/null \| head -1'$/,
@@ -340,6 +349,7 @@ export function describeSkippedSteps(flags, systemIds) {
   if (!has("skip-disk-resize", "skip_disk_resize")) out.push(`root disk resize check on ${nodes}`);
   if (has("renew-certs")) out.push("certificate renew + peer sync");
   else if (has("sync-certs")) out.push("certificate sync to peers");
+  else if (has("retire-certs")) out.push("certificate lineage retirement only (no site push, baseline, or cert obtain)");
   else {
     out.push("cert HA tool install on each node (when acme.cert_ha.enabled)");
     if (!has("skip-certs")) out.push("certificate obtain/expand check on the issuing node");
@@ -368,6 +378,8 @@ export function describeSkippedSteps(flags, systemIds) {
 export function runMaintainDryRun(o) {
   const syncCerts = o.flags["sync-certs"] !== undefined;
   const renewCerts = o.flags["renew-certs"] !== undefined;
+  const retireCerts = o.flags["retire-certs"] !== undefined;
+  const siteFilter = o.siteFilter;
   /** @type {Record<string, unknown>[]} */
   const nodes = [];
   const systemIds = o.groupContexts.flatMap((ctx) => ctx.deployments.map((d) => d.systemId));
@@ -378,7 +390,7 @@ export function runMaintainDryRun(o) {
         ? o.renderDir
         : mkdtempSync(join(tmpdir(), "hdc-nginx-waf-dry-run-"));
 
-  if (!syncCerts && !renewCerts) {
+  if (!syncCerts && !renewCerts && !retireCerts) {
     for (const ctx of o.groupContexts) {
       const global = ctx.global;
       const { allSites, partialSiteUpdate } = maintainSiteLists(global, o.cfg, o.siteFilter, ctx.groupId);
@@ -471,11 +483,36 @@ export function runMaintainDryRun(o) {
     }
   }
 
+  const retirementSkipped = Boolean(siteFilter);
+  let retirement = null;
+  let retirementConflicts = [];
+  if (retirementSkipped) {
+    retirement = { skipped: true, message: "certificate retirements skipped because --site was set" };
+  } else if (!syncCerts && !renewCerts) {
+    retirementConflicts = findRetiredCertificateConflicts(
+      o.cfg,
+      o.groupContexts.map((g) => g.groupId),
+    );
+    retirement = planCertificateRetirement({
+      cfg: o.cfg,
+      groupContexts: o.groupContexts.map((ctx) => ({
+        ...ctx,
+        deployments: o.allGroups.find((g) => g.groupId === ctx.groupId)?.deployments ?? ctx.deployments,
+      })),
+      makeExec: (deployment) => (o.readHost ? createReadOnlyExec(o.makeExec(deployment)) : o.makeExec(deployment)),
+      readHost: o.readHost,
+      requireNoNginxRef: retireCerts,
+      groupIds: o.groupContexts.map((g) => g.groupId),
+    });
+  }
+
   return {
-    ok: nodes.every((n) => n.ok !== false),
+    ok: nodes.every((n) => n.ok !== false) && retirementConflicts.length === 0 && (retirement === null || retirement.skipped || retirement.ok !== false),
     dry_run: true,
     read_host: o.readHost,
-    remote_commands: o.readHost ? "read-only (test -f, ls -1, cat)" : "none",
+    remote_commands: o.readHost ? "read-only (test -f, test -e, ls -1, cat, grep)" : "none",
+    retirement_conflicts: retirementConflicts,
+    retirement,
     render_dir: renderRoot,
     nginx_config_test:
       "skipped: a local nginx -t cannot load the host's modules/certs/CRS, and a remote one would need an upload; the live run tests with nginx -t before reload",

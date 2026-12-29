@@ -13,7 +13,7 @@ Nginx with ModSecurity (OWASP CRS), reverse proxy `sites[]`, catalog-driven secu
 | Verb | Purpose |
 |------|---------|
 | `deploy` | QEMU (optional) + nginx + ModSecurity + CRS; push sites; ACME on cert-primary per group |
-| `maintain` | Grow root disk when `defaults.proxmox.qemu.rootfs_gb` exceeds live size (`--skip-disk-resize`); re-push CRS and group sites; `--renew-certs`; `--sync-certs`; `--site <id>` (certificate scope only); `--group <id>`; `--dry-run` (changes nothing, see [Dry run](#dry-run)). Unknown flags are refused. |
+| `maintain` | Grow root disk when `defaults.proxmox.qemu.rootfs_gb` exceeds live size (`--skip-disk-resize`); re-push CRS and group sites; `--renew-certs`; `--sync-certs`; `--retire-certs` (declared lineage removal only); `--site <id>` (certificate scope only; retirements skipped); `--group <id>`; `--dry-run` (changes nothing, see [Dry run](#dry-run)). Unknown flags are refused. |
 | `query` | nginx, ModSecurity profiles, CRS rule count, policy summary per site, certs, upstream probes; `--live` adds vhost drift audit vs config |
 
 ```bash
@@ -45,15 +45,20 @@ It runs the real site-push code against a recording exec, so the output matches 
 CRS, and a remote test in a temp dir would need an upload. The live run still runs `nginx -t` before it reloads.
 
 `--site` only narrows certificate scope; all of the group's sites are rendered (and pushed on a live run), and
-stale-site pruning is off. Flags are validated before anything runs: an unknown or typo'd flag, `--flag=value`,
+stale-site pruning is off. A `--site` run also skips certificate retirement and prints that note.
+Flags are validated before anything runs: an unknown or typo'd flag, `--flag=value`,
 a value flag with no value, or a stray argument exits 1 instead of running live.
+
+Dry-run retirement: without `--read-host` the result says host state wasn't checked. With `--read-host`,
+each host lists the exact `live/`, `archive/`, and `renewal/` paths that would be removed, or `already gone`,
+and any refusal. The dry run writes nothing.
 
 ## Config layout (schema v4)
 
 Top-level **`deployment_groups[]`** each contain:
 
 - `id` — slug (`edge`, `internal`, …)
-- `acme` — group ACME defaults (`provider`: `lets_encrypt` or `custom` + `server` URL for step-ca)
+- `acme` — group ACME defaults (`provider`: `lets_encrypt` or `custom` + `server` URL for step-ca). Optional `retired_certificates` is an array of exact Let's Encrypt lineage names to remove; see [Retiring a certificate lineage](#retiring-a-certificate-lineage).
 - `sites[]` — vhosts pushed only to that group's nodes
 - `deployments[]` — exactly one `cert-primary` and optional `peer` per group
 - `default_site.enabled` — catch-all 404 page for unmatched hostnames (default **true**)
@@ -155,7 +160,55 @@ Legacy `waf` / `access` fields still work for one release via normalize-time mig
 
 ## Common flags
 
-`--group <id>`, `--instance a|b`, `--destroy-existing`, `--skip-provision`, `--renew-certs`, `--sync-certs`, `--site <id>`, `--skip-disk-resize`, `--dry-run` (`maintain`: plus `--read-host`, `--render-dir <path>`). `maintain` refuses any flag it does not read.
+`--group <id>`, `--instance a|b`, `--destroy-existing`, `--skip-provision`, `--renew-certs`, `--sync-certs`, `--retire-certs`, `--site <id>`, `--skip-disk-resize`, `--dry-run` (`maintain`: plus `--read-host`, `--render-dir <path>`). `maintain` refuses any flag it does not read.
+
+## Retiring a certificate lineage
+
+Dropping a site prunes its vhost. It does **not** delete the Let's Encrypt lineage. A leftover lineage
+(`live/`, `archive/`, `renewal/`) makes nightly `certbot renew` fail. Retirement is explicit and never
+inferred from a missing site: lineages that have no site here (for example a certificate issued for
+another service) stay untouched unless they are named.
+
+Add exact lineage names under the group's certificate config:
+
+```json
+"acme": {
+  "retired_certificates": ["old.example.invalid"]
+}
+```
+
+Each entry is one lineage name. Wildcards, slashes, `..`, leading dots or dashes, whitespace, empty
+strings, and duplicates are rejected. Retiring `old.example.invalid` never matches
+`mail.old.example.invalid` or `old.example.invalid-0001`.
+
+Maintain refuses before changing any host if an enabled site or a `certificate_only` entry still uses
+that name as its `cert_name`, whether set explicitly or derived from the first host name, in this
+group or in another group that shares these hosts. On each host, deletion is refused if any nginx
+config still references `/etc/letsencrypt/live/<name>/`.
+
+Removal prefers `certbot delete --cert-name <name> --non-interactive` and does not revoke. Partial
+leftovers are removed only at the exact paths `live/<name>`, `archive/<name>`, and
+`renewal/<name>.conf`. The name is removed on every node in the group's cert HA set. A second run
+with the lineage already gone is a no-op. An offline node is reported as offline, not as success.
+
+Order on a full maintain: vhost prune and nginx reload first, then deletion, then `nginx -t`.
+`--renew-certs` and `--sync-certs` do not delete lineages. `--site` skips retirement.
+
+`--retire-certs` runs only this retirement (no site push, guest baseline, or certificate obtain).
+It applies the same config checks and refuses before deleting anything if a vhost still references
+the cert or a node is offline.
+
+Copy-back: maintain writes `/etc/hdc/nginx-waf-retired-certs.json` and refreshes the cert HA tool.
+`hdc-nginx-waf-certs` skips retired names when sending and when receiving, and the renew/check jobs
+do not fail on a retired name. The legacy cert-sync script excludes those exact directory names.
+A node that was offline and returns with its old copy cannot push that lineage onto a node that
+already has the retired list. Clearing the list (`"retired_certificates": []`) lets normal issuance
+and sync work again. Omitting the key leaves existing host behaviour unchanged.
+
+```bash
+hdc run service nginx-waf maintain -- --retire-certs --dry-run --read-host
+hdc run service nginx-waf maintain -- --retire-certs
+```
 
 ## Related
 
@@ -196,6 +249,7 @@ Installed on each node by `lib/cert-ha.mjs`:
 |------|------|
 | `/usr/local/sbin/hdc-nginx-waf-certs` | on-host tool (`assets/hdc-nginx-waf-certs.py`): `renew`, `check`, `push`, `status`, `deploy-hook`, `serve` |
 | `/etc/hdc/nginx-waf-certs.json` | self id, ordered peer list (`priority` 0 = leader), thresholds, alert recipients |
+| `/etc/hdc/nginx-waf-retired-certs.json` | exact retired lineage names; the tool skips these on send, receive, renew, and check |
 | `/etc/hdc/nginx-waf-certs/id_ed25519` | shared node-to-node key (vault `cert_ha.peer_ssh_key_vault_key`, default `HDC_NGINX_WAF_CERT_PEER_SSH_KEY`) |
 | `~hdc/.ssh/authorized_keys` | one managed line for that key: forced `command=… serve`, `from=` peer IPs, no pty/forwarding (other keys untouched) |
 | `/etc/sudoers.d/hdc-nginx-waf-certs` | `hdc` may run only `hdc-nginx-waf-certs serve-root *` as root |
