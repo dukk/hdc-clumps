@@ -119,6 +119,20 @@ function liveState() {
         url: "http://pi-hole-a.home.example.invalid/admin",
         tags: [],
       },
+      {
+        id: 20,
+        name: "typotests.example",
+        type: "http",
+        url: "https://typotests.example",
+        tags: [],
+      },
+      {
+        id: 21,
+        name: "mail.typotests.example",
+        type: "http",
+        url: "https://mail.typotests.example",
+        tags: [],
+      },
     ],
     pages: [
       {
@@ -131,6 +145,7 @@ function liveState() {
 }
 
 async function runNamed(argv, state = liveState()) {
+  state.proxmoxCalls = state.proxmoxCalls ?? 0;
   const result = await runUptimeKumaMaintain({
     clumpRoot: "/tmp/uptime-kuma",
     repoRoot: "/tmp",
@@ -152,7 +167,10 @@ async function runNamed(argv, state = liveState()) {
         state.guestCalls += 1;
         return { ok: true };
       },
-      resolvePveSshForHost: () => ({ user: "root", host: "pve.example.invalid" }),
+      resolvePveSshForHost: () => {
+        state.proxmoxCalls += 1;
+        return { user: "root", host: "pve.example.invalid" };
+      },
       resolveCredentials: async () => ({
         username: "admin",
         password: "x",
@@ -164,6 +182,14 @@ async function runNamed(argv, state = liveState()) {
   });
   return { result, state };
 }
+
+const LISTING_AND_SESSION = new Set([
+  "login",
+  "disconnect",
+  "getMonitorList",
+  "getStatusPageList",
+  "getStatusPage public",
+]);
 
 describe("uptime-kuma named monitor prune argv", () => {
   it("rejects unknown flags, --only prune without monitors, and --monitor without --only prune", () => {
@@ -229,6 +255,21 @@ describe("uptime-kuma named monitor prune", () => {
     expect(result.named_prune.results[0].found.map((m) => m.name)).toEqual(["typotests.com"]);
   });
 
+  it("does not treat mail.typotests.example as a match for typotests.example", async () => {
+    const { result, state } = await runNamed([
+      "--instance",
+      "a",
+      "--only",
+      "prune",
+      "--monitor",
+      "typotests.example",
+      "--dry-run",
+    ]);
+    expect(result.ok).toBe(true);
+    expect(result.named_prune.results[0].found.map((m) => m.name)).toEqual(["typotests.example"]);
+    expect(state.monitors.some((m) => m.name === "mail.typotests.example")).toBe(true);
+  });
+
   it("refuses duplicate names unless --monitor-id is given", async () => {
     const refused = await runNamed(["--instance", "a", "--only", "prune", "--monitor", "dup"]);
     expect(refused.result.ok).toBe(false);
@@ -257,7 +298,11 @@ describe("uptime-kuma named monitor prune", () => {
       "Pi-hole A",
     ]);
     expect(declared.result.ok).toBe(false);
+    expect(declared.result.named_prune.results[0].errors.join("\n")).toMatch(
+      /still declared in config/,
+    );
     expect(declared.state.calls.filter((c) => c.mutating)).toEqual([]);
+    expect(declared.state.monitors.some((m) => m.name === "Pi-hole A")).toBe(true);
 
     const group = await runNamed(["--instance", "a", "--only", "prune", "--monitor", "Public"]);
     expect(group.result.ok).toBe(false);
@@ -283,6 +328,37 @@ describe("uptime-kuma named monitor prune", () => {
     expect(state.guestCalls).toBe(0);
   });
 
+  it("live --only prune calls only listing and delete of the named monitor", async () => {
+    const { result, state } = await runNamed([
+      "--instance",
+      "a",
+      "--only",
+      "prune",
+      "--monitor",
+      "typotests.example",
+    ]);
+    expect(result.ok).toBe(true);
+    expect(state.guestCalls).toBe(0);
+    expect(state.proxmoxCalls).toBe(0);
+    expect(state.calls.filter((c) => c.mutating).map((c) => c.detail)).toEqual(["deleteMonitor 20"]);
+    expect(
+      state.calls.every(
+        (c) => LISTING_AND_SESSION.has(c.detail) || c.detail === "deleteMonitor 20",
+      ),
+    ).toBe(true);
+    expect(state.calls.map((c) => c.detail)).toEqual([
+      "login",
+      "getMonitorList",
+      "getStatusPageList",
+      "getStatusPage public",
+      "deleteMonitor 20",
+      "getMonitorList",
+      "disconnect",
+    ]);
+    expect(state.monitors.some((m) => m.id === 20)).toBe(false);
+    expect(state.monitors.some((m) => m.id === 21)).toBe(true);
+  });
+
   it("selects ext-a without a Proxmox container", async () => {
     const { result, state } = await runNamed([
       "--instance",
@@ -296,6 +372,25 @@ describe("uptime-kuma named monitor prune", () => {
     expect(result.ok).toBe(true);
     expect(result.named_prune.results[0].system_id).toBe("uptime-kuma-ext-a");
     expect(state.guestCalls).toBe(0);
+    expect(state.proxmoxCalls).toBe(0);
     expect(state.calls.filter((c) => c.mutating)).toEqual([]);
+  });
+
+  it("live --only prune deletes a named monitor on ext-a with no Proxmox container", async () => {
+    const { result, state } = await runNamed([
+      "--instance",
+      "ext-a",
+      "--only",
+      "prune",
+      "--monitor",
+      "mail.typotests.example",
+    ]);
+    expect(result.ok).toBe(true);
+    expect(result.named_prune.results[0].system_id).toBe("uptime-kuma-ext-a");
+    expect(state.guestCalls).toBe(0);
+    expect(state.proxmoxCalls).toBe(0);
+    expect(state.calls.filter((c) => c.mutating).map((c) => c.detail)).toEqual(["deleteMonitor 21"]);
+    expect(state.monitors.some((m) => m.id === 21)).toBe(false);
+    expect(state.monitors.some((m) => m.id === 20)).toBe(true);
   });
 });
