@@ -7,12 +7,7 @@ import {
   normalizeReleaseTag,
   resolveReleaseTarget,
 } from "./uptime-kuma-release.mjs";
-import {
-  CHROMIUM_SYMLINK_SHELL,
-  readInstalledReleaseTag,
-  readInstalledReleaseTagOverSsh,
-  sshRunAsUser,
-} from "./uptime-kuma-install.mjs";
+import { CHROMIUM_SYMLINK_SHELL, sshRunAsUser } from "./uptime-kuma-install.mjs";
 
 /**
  * @param {string} tag
@@ -62,30 +57,76 @@ export function buildHealthVerifyScript() {
 }
 
 /**
+ * @param {{ skipUpgrade?: boolean; dryRun?: boolean }} [opts]
+ */
+function dryRunRequested(opts) {
+  return opts?.dryRun === true;
+}
+
+/**
+ * @param {string | null} current
+ * @param {string} targetTag
+ */
+function dryRunUpgradePreview(current, targetTag) {
+  const behind = !current || compareVersions(current, targetTag) < 0;
+  const message = behind
+    ? `dry-run: would upgrade ${current ?? "unknown"} → ${targetTag} (no stop, download, install, or restart)`
+    : `dry-run: already at ${current} (target ${targetTag}); would restart uptime-kuma on a live run`;
+  errout.write(`[hdc] uptime-kuma maintain: ${message}\n`);
+  return {
+    ok: true,
+    dry_run: true,
+    message,
+    upgraded: false,
+    installed: current,
+    target: targetTag,
+    would_upgrade: behind,
+    would_restart: !behind,
+  };
+}
+
+/**
  * @param {string} user
  * @param {string} pveHost
  * @param {number} vmid
  * @param {Record<string, unknown>} uptimeKuma
- * @param {{ skipUpgrade?: boolean }} [opts]
+ * @param {{ skipUpgrade?: boolean; dryRun?: boolean; io?: Record<string, unknown> }} [opts]
  */
 export async function maintainUptimeKumaInCt(user, pveHost, vmid, uptimeKuma, opts = {}) {
+  const io = opts.io && typeof opts.io === "object" ? opts.io : {};
+  const exec = typeof io.pctExec === "function" ? io.pctExec : pctExec;
+  const wait = typeof io.waitForCt === "function" ? io.waitForCt : waitForCt;
+  const resolveRelease =
+    typeof io.resolveReleaseTarget === "function" ? io.resolveReleaseTarget : resolveReleaseTarget;
+  const readTag =
+    typeof io.readInstalledReleaseTag === "function"
+      ? io.readInstalledReleaseTag
+      : (u, h, id) => {
+          const r = exec(u, h, id, "cat /opt/uptime-kuma/.hdc-release-tag 2>/dev/null || true", {
+            capture: true,
+          });
+          if (r.status !== 0) return null;
+          const tag = String(r.stdout ?? "").trim();
+          return tag || null;
+        };
+
   errout.write(`[hdc] uptime-kuma maintain: CT ${vmid} …\n`);
 
-  const ready = await waitForCt(user, pveHost, vmid);
+  const ready = await wait(user, pveHost, vmid);
   if (!ready) {
     return { ok: false, message: `CT ${vmid} not reachable via pct exec` };
   }
 
   if (opts.skipUpgrade) {
     errout.write(`[hdc] uptime-kuma maintain: --skip-upgrade — health verify only (no restart) …\n`);
-    const r = pctExec(user, pveHost, vmid, buildHealthVerifyScript());
+    const r = exec(user, pveHost, vmid, buildHealthVerifyScript());
     if (r.status !== 0) {
       return { ok: false, message: `health check failed (exit ${r.status})`, upgraded: false };
     }
     return { ok: true, message: "healthy", upgraded: false };
   }
 
-  const installed = readInstalledReleaseTag(user, pveHost, vmid);
+  const installed = readTag(user, pveHost, vmid);
   const releaseSpec =
     typeof uptimeKuma.release === "string" && uptimeKuma.release.trim()
       ? uptimeKuma.release.trim()
@@ -94,7 +135,7 @@ export async function maintainUptimeKumaInCt(user, pveHost, vmid, uptimeKuma, op
   let targetTag;
   let tarballUrl;
   try {
-    const resolved = await resolveReleaseTarget(releaseSpec);
+    const resolved = await resolveRelease(releaseSpec);
     targetTag = normalizeReleaseTag(resolved.tag);
     tarballUrl = resolved.tarballUrl;
   } catch (e) {
@@ -102,11 +143,15 @@ export async function maintainUptimeKumaInCt(user, pveHost, vmid, uptimeKuma, op
   }
 
   const current = installed ? normalizeReleaseTag(installed) : null;
+  if (dryRunRequested(opts)) {
+    return dryRunUpgradePreview(current, targetTag);
+  }
+
   if (current && compareVersions(current, targetTag) >= 0) {
     errout.write(
       `[hdc] uptime-kuma maintain: already at ${current} (target ${targetTag}) — restart only …\n`,
     );
-    const r = pctExec(user, pveHost, vmid, buildHealthCheckScript());
+    const r = exec(user, pveHost, vmid, buildHealthCheckScript());
     if (r.status !== 0) {
       return {
         ok: false,
@@ -129,7 +174,7 @@ export async function maintainUptimeKumaInCt(user, pveHost, vmid, uptimeKuma, op
     `[hdc] uptime-kuma maintain: upgrading ${current ?? "unknown"} → ${targetTag} …\n`,
   );
   const inner = buildUpgradeScript(targetTag, tarballUrl);
-  const r = pctExec(user, pveHost, vmid, inner);
+  const r = exec(user, pveHost, vmid, inner);
   if (r.status !== 0) {
     return {
       ok: false,
@@ -152,21 +197,37 @@ export async function maintainUptimeKumaInCt(user, pveHost, vmid, uptimeKuma, op
  * @param {string} host
  * @param {string} user
  * @param {Record<string, unknown>} uptimeKuma
- * @param {{ skipUpgrade?: boolean }} [opts]
+ * @param {{ skipUpgrade?: boolean; dryRun?: boolean; io?: Record<string, unknown> }} [opts]
  */
 export async function maintainUptimeKumaOverSsh(host, user, uptimeKuma, opts = {}) {
+  const io = opts.io && typeof opts.io === "object" ? opts.io : {};
+  const sshRun = typeof io.sshRunAsUser === "function" ? io.sshRunAsUser : sshRunAsUser;
+  const resolveRelease =
+    typeof io.resolveReleaseTarget === "function" ? io.resolveReleaseTarget : resolveReleaseTarget;
+  const readTag =
+    typeof io.readInstalledReleaseTagOverSsh === "function"
+      ? io.readInstalledReleaseTagOverSsh
+      : (h, u) => {
+          const r = sshRun(h, u, "cat /opt/uptime-kuma/.hdc-release-tag 2>/dev/null || true", {
+            capture: true,
+          });
+          if (r.status !== 0) return null;
+          const tag = String(r.stdout ?? "").trim();
+          return tag || null;
+        };
+
   errout.write(`[hdc] uptime-kuma maintain: ${user}@${host} …\n`);
 
   if (opts.skipUpgrade) {
     errout.write(`[hdc] uptime-kuma maintain: --skip-upgrade — health verify only (no restart) …\n`);
-    const r = sshRunAsUser(host, user, buildHealthVerifyScript());
+    const r = sshRun(host, user, buildHealthVerifyScript());
     if (r.status !== 0) {
       return { ok: false, message: `health check failed (exit ${r.status})`, upgraded: false };
     }
     return { ok: true, message: "healthy", upgraded: false };
   }
 
-  const installed = readInstalledReleaseTagOverSsh(host, user);
+  const installed = readTag(host, user);
   const releaseSpec =
     typeof uptimeKuma.release === "string" && uptimeKuma.release.trim()
       ? uptimeKuma.release.trim()
@@ -175,7 +236,7 @@ export async function maintainUptimeKumaOverSsh(host, user, uptimeKuma, opts = {
   let targetTag;
   let tarballUrl;
   try {
-    const resolved = await resolveReleaseTarget(releaseSpec);
+    const resolved = await resolveRelease(releaseSpec);
     targetTag = normalizeReleaseTag(resolved.tag);
     tarballUrl = resolved.tarballUrl;
   } catch (e) {
@@ -183,8 +244,12 @@ export async function maintainUptimeKumaOverSsh(host, user, uptimeKuma, opts = {
   }
 
   const current = installed ? normalizeReleaseTag(installed) : null;
+  if (dryRunRequested(opts)) {
+    return dryRunUpgradePreview(current, targetTag);
+  }
+
   if (current && compareVersions(current, targetTag) >= 0) {
-    const r = sshRunAsUser(host, user, buildHealthCheckScript());
+    const r = sshRun(host, user, buildHealthCheckScript());
     if (r.status !== 0) {
       return {
         ok: false,
@@ -204,7 +269,7 @@ export async function maintainUptimeKumaOverSsh(host, user, uptimeKuma, opts = {
   }
 
   const inner = buildUpgradeScript(targetTag, tarballUrl);
-  const r = sshRunAsUser(host, user, inner);
+  const r = sshRun(host, user, inner);
   if (r.status !== 0) {
     return {
       ok: false,

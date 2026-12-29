@@ -205,6 +205,9 @@ export async function createUptimeKumaClientFromConfig(opts) {
  * @param {Record<string, string>} flags
  * @param {(line: string) => void} opts.log
  * @param {ReturnType<typeof createUptimeKumaVaultAccess>} opts.vaultAccess
+ * @param {typeof resolveUptimeKumaCredentials} [opts.resolveCredentials]
+ * @param {typeof withUptimeKumaSshTunnelIfNeeded} [opts.withTunnel]
+ * @param {typeof createUptimeKumaClient} [opts.createClient]
  */
 async function runUptimeKumaSyncForDeployment(opts) {
   const monitorFilter = flagGet(opts.flags, "monitor");
@@ -241,20 +244,29 @@ async function runUptimeKumaSyncForDeployment(opts) {
   }
 
   const apiUrl = resolveSliceApiUrl(opts.slice, opts.defaults, opts.deployment);
-  const creds = await resolveUptimeKumaCredentials(opts.vaultAccess, {
+  const resolveCreds =
+    typeof opts.resolveCredentials === "function"
+      ? opts.resolveCredentials
+      : resolveUptimeKumaCredentials;
+  const creds = await resolveCreds(opts.vaultAccess, {
     usernameEnv: monitorCfg.usernameEnv,
     passwordVaultKey: monitorCfg.passwordVaultKey,
   });
   opts.log(`API URL ${apiUrl}; username from ${creds.usernameEnv}`);
 
-  return withUptimeKumaSshTunnelIfNeeded(
+  const withTunnel =
+    typeof opts.withTunnel === "function" ? opts.withTunnel : withUptimeKumaSshTunnelIfNeeded;
+  const createClient =
+    typeof opts.createClient === "function" ? opts.createClient : createUptimeKumaClient;
+
+  return withTunnel(
     {
       apiUrl,
       configure: opts.slice.configure,
       log: opts.log,
     },
     async ({ apiUrl: effectiveApiUrl }) => {
-      const client = createUptimeKumaClient(effectiveApiUrl, {
+      const client = createClient(effectiveApiUrl, {
         username: creds.username,
         password: creds.password,
         preferPolling: isLocalApiUrl(effectiveApiUrl),
@@ -370,6 +382,9 @@ export async function runUptimeKumaMonitorSync(opts) {
  * @param {Record<string, string>} flags
  * @param {(line: string) => void} opts.log
  * @param {ReturnType<typeof createUptimeKumaVaultAccess>} [opts.vaultAccess]
+ * @param {typeof resolveUptimeKumaCredentials} [opts.resolveCredentials]
+ * @param {typeof withUptimeKumaSshTunnelIfNeeded} [opts.withTunnel]
+ * @param {typeof createUptimeKumaClient} [opts.createClient]
  */
 export async function runUptimeKumaSync(opts) {
   const vault = opts.vaultAccess ?? createUptimeKumaVaultAccess();
@@ -400,6 +415,9 @@ export async function runUptimeKumaSync(opts) {
         flags: opts.flags,
         log: opts.log,
         vaultAccess: vault,
+        resolveCredentials: opts.resolveCredentials,
+        withTunnel: opts.withTunnel,
+        createClient: opts.createClient,
       });
       deploymentResults.push(result);
     } catch (e) {

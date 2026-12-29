@@ -48,6 +48,8 @@ hdc run service uptime-kuma query -- --live
    ```bash
    hdc run service uptime-kuma maintain -- --dry-run
    hdc run service uptime-kuma maintain -- --instance ext-a
+
+`--dry-run` reads the guest release tag and the live Kuma API, then prints the upgrade/restart and monitor plan. It does not upgrade, restart, install packages, write files, run the guest baseline, change Proxmox resources, or write monitors, notifications, tags, groups, or status pages. `ensureGuestLinuxBaseline` in hdc does not honour `--dry-run` for ClamAV, unattended-upgrades, CrowdSec, Wazuh, users, mail relay, or root SSH, so maintain skips that call entirely on a dry run.
    ```
 
 ## Notifications (Discord + SMTP)
