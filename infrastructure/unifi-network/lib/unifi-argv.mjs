@@ -23,6 +23,9 @@ export const UNIFI_MAINTAIN_USAGE = [
   "  --only ssids            Apply declared ssids[] only (skip port forwards, aliases, IP blocks)",
   "  --only networks         Apply declared networks[] only",
   "  --only ssids,networks   Apply networks first, then SSIDs",
+  "  --only firewall         Apply declared firewall zones and policies only",
+  "  --only networks,firewall,ssids  Apply networks, then firewall, then SSIDs",
+  "  --allow-lockout-risk    Allow firewall changes that may block controller, DNS, or DHCP access",
   "  --ssid <id-or-name>     Limit SSID maintain to one id or exact name; repeatable",
   "  --network <id-or-name>  Limit network maintain to one id or exact name; repeatable",
   "  --allow-readdress       Allow subnet, gateway, or VLAN changes (not on the controller network)",
@@ -66,6 +69,7 @@ const MAINTAIN_BOOL_FLAGS = new Set([
   "no-report",
   "no-discord-notify",
   "allow-readdress",
+  "allow-lockout-risk",
   "help",
 ]);
 
@@ -148,11 +152,11 @@ export function parseUnifiMaintainArgv(argv) {
       .map((s) => s.trim())
       .filter(Boolean);
     if (!parts.length) {
-      parsed.errors.push("--only needs a section list (ssids, networks)");
+      parsed.errors.push("--only needs a section list (ssids, networks, firewall)");
     } else {
       for (const part of parts) {
-        if (part !== "ssids" && part !== "networks") {
-          parsed.errors.push(`unknown section ${JSON.stringify(part)} (expected ssids, networks)`);
+        if (part !== "ssids" && part !== "networks" && part !== "firewall") {
+          parsed.errors.push(`unknown section ${JSON.stringify(part)} (expected ssids, networks, firewall)`);
         }
       }
       only = new Set(parts);

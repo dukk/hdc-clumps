@@ -31,6 +31,31 @@
       "mdns": true
     }
   ],
+  "firewall": {
+    "zones": [
+      {
+        "name": "Lab",
+        "networks": ["lan-example"],
+        "create": true
+      }
+    ],
+    "policies": [
+      {
+        "name": "lab-to-gateway-dns",
+        "enabled": true,
+        "action": "allow",
+        "allow_return_traffic": true,
+        "source": { "zone": "Lab", "network": "lan-example" },
+        "destination": { "zone": "Gateway", "port": 53 },
+        "protocol": "tcp_udp",
+        "ip_version": "ipv4",
+        "connection_states": ["NEW"],
+        "logging": false,
+        "create": true
+      }
+    ],
+    "policy_order": ["lab-to-gateway-dns"]
+  },
   "ssids": [
     {
       "id": "11111111-2222-4333-8444-555555555555",

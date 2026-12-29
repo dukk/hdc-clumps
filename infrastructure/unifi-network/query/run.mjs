@@ -15,6 +15,8 @@ import { fetchLiveSsidDetails, createLiveSsidApi } from "hdc/package/unifi-ssid-
 import { formatSsidQueryBlock, ssidQueryRecord } from "hdc/package/unifi-ssid.mjs";
 import { createLiveNetworkApi, fetchLiveNetworkDetails } from "hdc/package/unifi-networks-live.mjs";
 import { formatNetworkQueryBlock, networkQueryRecord } from "hdc/package/unifi-networks.mjs";
+import { createLiveFirewallApi, fetchFirewallOrdering } from "hdc/package/unifi-firewall-live.mjs";
+import { formatPolicyQueryBlock, formatZoneQueryBlock, policyView, zoneView } from "hdc/package/unifi-firewall.mjs";
 import {
   classicActiveStations,
   classicRestListWithFallback,
@@ -561,7 +563,7 @@ function firewallZoneNameMap(zones) {
 function formatFirewallEndpoint(endpoint, zoneMap) {
   if (!endpoint || typeof endpoint !== "object" || Array.isArray(endpoint)) return "?";
   const ep = /** @type {Record<string, unknown>} */ (endpoint);
-  const zid = typeof ep.firewallZoneId === "string" ? ep.firewallZoneId : "";
+  const zid = typeof ep.zoneId === "string" ? ep.zoneId : typeof ep.firewallZoneId === "string" ? ep.firewallZoneId : "";
   if (zid && zoneMap.has(zid)) return zoneMap.get(zid) ?? zid;
   return zid || "?";
 }
@@ -1011,6 +1013,41 @@ async function main() {
   errout.write(`\n[unifi-network] — Networks (${network_details.length}) —\n\n`);
   for (const row of networkDetails) errout.write(formatNetworkQueryBlock(row));
 
+  const firewallApi = createLiveFirewallApi({
+    base,
+    apiKey,
+    siteId: integrationSiteId,
+    rejectUnauthorized,
+  });
+  logUser(`Listing firewall zones and policies for membership and effective order …`);
+  const firewallZones = await firewallApi.listZones();
+  const firewallPoliciesLive = await firewallApi.listPolicies();
+  const firewallOrdering = await fetchFirewallOrdering(firewallApi, firewallPoliciesLive);
+  const networkNameRows = networkDetails.map((row) => ({ id: String(row.id ?? ""), name: String(row.name ?? "") }));
+  errout.write(`\n[unifi-network] — Firewall zones (${firewallZones.length}) —\n\n`);
+  for (const zone of firewallZones) errout.write(formatZoneQueryBlock(zone, networkNameRows));
+  const policyById = new Map(firewallPoliciesLive.map((policy) => [String(policy.id ?? ""), policy]));
+  const orderedPolicies = [];
+  for (const [pair, order] of Object.entries(firewallOrdering)) {
+    const [source, destination] = pair.split("|");
+    errout.write(`[unifi-network] Zone pair ${source} -> ${destination}\n`);
+    const system = firewallPoliciesLive
+      .filter((policy) => {
+        const view = policyView(policy);
+        return view.origin !== "USER_DEFINED" && view.source_zone === source && view.destination_zone === destination;
+      })
+      .sort((a, b) => Number(a.index ?? 0) - Number(b.index ?? 0));
+    for (const id of [...(order.beforeSystemDefined ?? []), ...system.map((policy) => String(policy.id ?? "")), ...(order.afterSystemDefined ?? [])]) {
+      const policy = policyById.get(id);
+      if (!policy) continue;
+      orderedPolicies.push(policy);
+      errout.write(formatPolicyQueryBlock(policy));
+    }
+  }
+  errout.write("[unifi-network] NAT rules: not readable on Integration API v1 11.1.65\n");
+  const firewall_zones_detail = firewallZones.map((zone) => zoneView(zone));
+  const firewall_policies_ordered = orderedPolicies.map((policy) => policyView(policy));
+
   const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
   logUser(`Finished in ${elapsed}s. JSON summary on stdout for hdc.`);
 
@@ -1034,6 +1071,10 @@ async function main() {
     ssids,
     network_detail_count: network_details.length,
     network_details,
+    firewall_zones_detail,
+    firewall_policies_ordered,
+    nat_rules: null,
+    nat_rules_note: "NAT rules are not readable on UniFi Network Integration API 11.1.65",
     port_forward_sync: {
       summary: port_forward_sync.summary,
       error: port_forward_sync.error ?? null,

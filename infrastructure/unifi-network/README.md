@@ -1,6 +1,6 @@
 # UniFi Network (`unifi-network`)
 
-Pull sites, clients, networks, Wi-Fi SSIDs, firewall policies, and port forwards from the UniFi Network API. Maintain applies declared `networks[]`, `ssids[]`, and `port_forwards[]` from config to the controller, optional IP blocks, and optional **client alias** sync for Proxmox guests.
+Pull sites, clients, networks, Wi-Fi SSIDs, firewall zones and policies, and port forwards from the UniFi Network API. Maintain applies declared `networks[]`, `firewall`, `ssids[]`, and `port_forwards[]` from config to the controller, optional IP blocks, and optional **client alias** sync for Proxmox guests.
 
 ## Prerequisites
 
@@ -88,6 +88,53 @@ hdc run infrastructure unifi-network maintain -- --dry-run --only ssids,networks
 
 `--only networks` skips SSID, port-forward, IP-block, and client-alias maintain. `--only ssids,networks` applies networks first, then SSIDs. `--network` is repeatable and fails if it matches nothing. A full maintain with `networks[]` present also syncs networks before SSIDs, then continues with port forwards and aliases.
 
+## Firewall
+
+Query lists firewall zones with member networks, then policies in the effective order for each source and destination zone pair. Each policy shows its id and origin (`SYSTEM_DEFINED`, `DERIVED`, or `USER_DEFINED`). NAT rules are not listed: Integration API v1 11.1.65 has no NAT rule read.
+
+Maintain matches zones and policies by `id`, or by exact unique `name`. A missing zone or policy is created only with `create: true`. Omitted policy fields keep the live values. Writes are Integration API read-merge-write. Built-in zones cannot be renamed or deleted. System-defined policies are never changed or pruned. A network belongs to one zone, so a dry run shows it leaving the old zone. `--prune` deletes undeclared user policies and custom zones. It does not delete system policies or built-in zones.
+
+Declared `firewall.policy_order` is the relative order of those policies inside each source and destination zone pair. Undeclared policies keep their relative order. If that cannot be done, maintain fails and explains why. The dry run prints the full resulting order for each affected pair, including undeclared and system policies. No reorder call is sent when the order already matches.
+
+The apply sequence is: validate everything, create zones with no networks, update existing policies, create allow policies, create block and reject policies disabled, reorder, enable those block and reject policies, then move networks between zones. If a step fails, maintain stops and reports what was applied and what was not.
+
+A block or reject toward the controller zone or a zone named `Gateway`, a block of DNS or DHCP ports 53, 67, or 68, or a zone move of the controller network, is a lockout risk. The dry run warns, and the write requires `--allow-lockout-risk`. If the controller zone cannot be identified, any block, reject, or zone membership change requires the same flag. The check does not prove that a path stays open.
+
+`firewall.nat_dns_redirect` is validated and then refused before any write. The official API has no DNS redirect endpoint, so two DNS servers and same-network return traffic cannot be confirmed. A needed sample is a redacted live DNS redirect rule, plus the official path if a later API adds one.
+
+```json
+"firewall": {
+  "zones": [
+    { "name": "Lab", "networks": ["lan-example"], "create": true }
+  ],
+  "policies": [
+    {
+      "name": "lab-to-gateway-dns",
+      "enabled": true,
+      "action": "allow",
+      "allow_return_traffic": true,
+      "source": { "zone": "Lab", "network": "lan-example" },
+      "destination": { "zone": "Gateway", "port": 53 },
+      "protocol": "tcp_udp",
+      "ip_version": "ipv4",
+      "connection_states": ["NEW"],
+      "logging": false,
+      "create": true
+    }
+  ],
+  "policy_order": ["lab-to-gateway-dns"]
+}
+```
+
+```bash
+hdc run infrastructure unifi-network query --
+hdc run infrastructure unifi-network maintain -- --dry-run --only firewall
+hdc run infrastructure unifi-network maintain -- --only firewall
+hdc run infrastructure unifi-network maintain -- --dry-run --only networks,firewall,ssids
+```
+
+`--only firewall` skips networks, SSIDs, port forwards, IP blocks, and client aliases. Combined `--only` sections run networks, then firewall, then SSIDs. Networks run first so a new network id exists before zone membership and SSID attachment. Firewall runs before SSIDs so zone policies exist before Wi-Fi changes. Zone membership moves happen after the policies for the destination zone exist. A full maintain with `firewall` present uses that same order, then continues with port forwards and aliases. With no `firewall` object, maintain does not touch zones or policies, and the existing IP-block address group and port-forward sync stay separate.
+
 ## Wi-Fi SSIDs
 
 Query lists every live SSID with the controller `id` so config can match by id. Passphrases appear only as `passphrase_set: yes|no`.
@@ -156,7 +203,7 @@ Use `any` only when a single public IP or intentionally binding to all WAN addre
 
 **query:** `--export-inventory`, `--import-port-forwards`, `--prune` (with export-inventory only), `--yes` (skip confirmation), `--ssid <id-or-name>` (repeatable), `--network <id-or-name>` (repeatable), `--help`
 
-**maintain:** `--dry-run`, `--prune` (delete live rules / undeclared SSIDs; network prune is refused until reservations can be read), `--rule <id>`, `--only ssids`, `--only networks`, `--only ssids,networks`, `--ssid <id-or-name>` (repeatable), `--network <id-or-name>` (repeatable), `--allow-readdress`, `--skip-client-aliases`, `--skip-port-forwards`, `--no-report`, `--report <path>`, `--help`
+**maintain:** `--dry-run`, `--prune` (delete live rules / undeclared SSIDs / undeclared user firewall policies and custom zones; network prune is refused until reservations can be read), `--rule <id>`, `--only ssids`, `--only networks`, `--only firewall`, `--only ssids,networks`, `--only networks,firewall,ssids`, `--ssid <id-or-name>` (repeatable), `--network <id-or-name>` (repeatable), `--allow-readdress`, `--allow-lockout-risk`, `--skip-client-aliases`, `--skip-port-forwards`, `--no-report`, `--report <path>`, `--help`
 
 ## Related
 

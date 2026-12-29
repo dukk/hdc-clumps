@@ -4,7 +4,7 @@
  * and optional Proxmox guest client alias sync.
  *
  * Usage: hdc run infrastructure unifi-network maintain --
- *   [--dry-run] [--prune] [--rule <id>] [--only ssids|networks|ssids,networks] [--ssid <id-or-name>] [--network <id-or-name>] [--allow-readdress] [--help]
+ *   [--dry-run] [--prune] [--rule <id>] [--only ssids|networks|firewall|ssids,networks] [--ssid <id-or-name>] [--network <id-or-name>] [--allow-readdress] [--allow-lockout-risk] [--help]
  *   [--block <ip> --days 30 --reason <text>] [--unblock <ip>] [--prune-expired]
  *   [--skip-client-aliases] [--skip-port-forwards] [--with-port-forwards]
  *   [--no-report] [--report <path>]
@@ -29,6 +29,9 @@ import {
 } from "hdc/package/unifi-networks-live.mjs";
 import { applyNetworkSync, planNetworkSync } from "hdc/package/unifi-networks.mjs";
 import { resolveControllerAddress } from "hdc/package/unifi-netaddr.mjs";
+import { createLiveFirewallApi, fetchFirewallOrdering } from "hdc/package/unifi-firewall-live.mjs";
+import { applyFirewallSync, assertNatWritable, planFirewallSync } from "hdc/package/unifi-firewall.mjs";
+import { networksContainingAddress, liveNetworkView } from "hdc/package/unifi-networks.mjs";
 import { createUnifiVaultAccess } from "hdc/package/vault-deps.mjs";
 import {
   createOperationReportContext,
@@ -117,6 +120,7 @@ async function main() {
   const ssidFilters = parsed.ssids;
   const networkFilters = parsed.networks;
   const allowReaddress = parsed.flags["allow-readdress"] === "1";
+  const allowLockoutRisk = parsed.flags["allow-lockout-risk"] === "1";
   const selectiveDeclared =
     Boolean(only) || ssidFilters.length > 0 || networkFilters.length > 0;
 
@@ -154,6 +158,12 @@ async function main() {
   const stdoutPayload = { site_id: ctx.siteId };
   let overallOk = true;
 
+  const declaredFirewall = ctx.config.firewall ?? { zones: [], policies: [], policyOrder: [], natDnsRedirect: null };
+  const firewallDeclared =
+    declaredFirewall.zones.length > 0 ||
+    declaredFirewall.policies.length > 0 ||
+    declaredFirewall.policyOrder.length > 0 ||
+    Boolean(declaredFirewall.natDnsRedirect);
   const declaredNetworks = Array.isArray(ctx.config.networks) ? ctx.config.networks : [];
   const runNetworks =
     Boolean(only && only.has("networks")) ||
@@ -162,6 +172,11 @@ async function main() {
   if ((Boolean(only && only.has("networks")) || networkFilters.length) && !declaredNetworks.length) {
     throw new Error("No networks[] entries in config");
   }
+
+  const runFirewall =
+    Boolean(only && only.has("firewall")) ||
+    (!only && !networkFilters.length && !ssidFilters.length && firewallDeclared);
+  if (runFirewall) assertNatWritable(declaredFirewall);
 
   if (runNetworks && !ipBlockMode && !ruleId) {
     log(
@@ -247,6 +262,77 @@ async function main() {
     }
   } else if (Boolean(only && only.has("networks")) || networkFilters.length) {
     throw new Error("Network maintain cannot combine with --block/--unblock/--rule");
+  }
+
+  if (Boolean(only && only.has("firewall")) && !firewallDeclared) {
+    throw new Error("No firewall zones or policies in config");
+  }
+  if (runFirewall && !ipBlockMode && !ruleId) {
+    log(`Firewall maintain${only && only.has("firewall") ? " (--only firewall)" : ""}`);
+    const firewallApi = createLiveFirewallApi(ctx);
+    const networkApi = createLiveNetworkApi(ctx);
+    const liveNetworks = await fetchLiveNetworkDetails(networkApi, log);
+    log("Listing firewall zones, policies, and zone-pair ordering");
+    const zones = await firewallApi.listZones();
+    const policies = await firewallApi.listPolicies();
+    const ordering = await fetchFirewallOrdering(firewallApi, policies);
+    log(`Firewall live: ${zones.length} zone(s), ${policies.length} policy(ies), ${Object.keys(ordering).length} ordered pair(s)`);
+    const controller = await resolveControllerAddress({
+      override: ctx.config.controllerAddress,
+      baseUrl: ctx.base,
+    });
+    const controllerHits = controller.address
+      ? networksContainingAddress(liveNetworks.map((row) => liveNetworkView(row)), controller.address)
+      : [];
+    const plan = planFirewallSync({
+      firewall: declaredFirewall,
+      zones,
+      policies,
+      networks: liveNetworks.map((row) => ({ id: String(row.id ?? ""), name: String(row.name ?? "") })),
+      ordering,
+      controllerNetworkId: controllerHits.length === 1 ? controllerHits[0].id : "",
+      controllerKnown: controllerHits.length === 1,
+      localAddresses: localIpv4Addresses(),
+      prune: prune && (!only || only.has("firewall")),
+      allowLockoutRisk,
+    });
+    log(
+      `Firewall plan: zones +${plan.summary.zone_create}/~${plan.summary.zone_update}, policies +${plan.summary.policy_create}/~${plan.summary.policy_update}/-${plan.summary.policy_delete}, reorder ${plan.summary.reorder}`,
+    );
+    const firewallResult = await applyFirewallSync(firewallApi, plan, { dryRun: reportCtx.dryRun, log });
+    recordStep(reportCtx, {
+      id: "firewall-sync",
+      title: "Sync firewall zones and policies",
+      ran: true,
+      ok: firewallResult.ok,
+      notes: [
+        `zones +${plan.summary.zone_create}/~${plan.summary.zone_update}, policies +${plan.summary.policy_create}/~${plan.summary.policy_update}/-${plan.summary.policy_delete}, reorder ${plan.summary.reorder}`,
+        ...firewallResult.applied.map((step) => `applied ${step}`),
+        firewallResult.error,
+      ].filter(Boolean),
+    });
+    stdoutPayload.firewall_plan = plan.summary;
+    stdoutPayload.firewall_applied = firewallResult.applied;
+    if (!firewallResult.ok) {
+      log(firewallResult.error);
+      pushWarning(reportCtx, firewallResult.error);
+      setOutcome(reportCtx, { ok: false, dryRun: reportCtx.dryRun, exitCode: 1 });
+      setStdoutPayload(reportCtx, stdoutPayload);
+      await runOperationReportTail({
+        ctx: reportCtx,
+        clumpRoot,
+        repoRoot: repoRoot(),
+        verb,
+        argv,
+        log,
+        ok: false,
+        payload: reportCtx.stdoutPayload,
+      });
+      process.exitCode = 1;
+      return;
+    }
+  } else if (Boolean(only && only.has("firewall"))) {
+    throw new Error("Firewall maintain cannot combine with --block/--unblock/--rule");
   }
 
   const declaredSsids = Array.isArray(ctx.config.ssids) ? ctx.config.ssids : [];

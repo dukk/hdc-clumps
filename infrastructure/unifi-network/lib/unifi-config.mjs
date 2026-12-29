@@ -2,6 +2,7 @@ import { automatedInventoryIdFromName } from "hdc/package/automated-ids.mjs";
 import { baseUrlFromString } from "./unifi-api.mjs";
 import { normalizeSsidConfigList } from "./unifi-ssid.mjs";
 import { normalizeNetworkConfigList, validateDeclaredNetworks } from "./unifi-networks.mjs";
+import { normalizeFirewallConfig } from "./unifi-firewall.mjs";
 
 /** @typedef {import('./unifi-config.mjs').ConfigPortForward} ConfigPortForward */
 /** @typedef {import('./unifi-config.mjs').NormalizedPortForward} NormalizedPortForward */
@@ -428,6 +429,7 @@ export function normalizeUnifiConfig(cfg) {
       validateDeclaredNetworks(networks);
       return networks;
     })(),
+    firewall: normalizeFirewallConfig(cfg.firewall),
   };
 }
 
