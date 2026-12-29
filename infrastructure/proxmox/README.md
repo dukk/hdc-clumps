@@ -72,7 +72,11 @@ Remote scripts are sent as one single-quoted `bash -lc` payload. The password st
 
 `--dry-run` writes nothing. For a stopped guest it does not mount, so the root lock is reported as `unread (guest is stopped)`. The state case is decided only as far as the vault allows. When the guest hash is required, the dry run says what the live run will check.
 
-CT 488 is always refused. If a stopped-guest run is interrupted or unmount fails, recover with `pct unmount <vmid>`. An unmount failure fails the run and says whether the guest password was changed.
+CT 488 is always refused. If a stopped-guest run is interrupted or unmount fails, recover with `pct unmount <vmid>`. An unmount failure fails the run and says whether the guest password was changed. A stop during `pct mount` waits for the mount to settle and then unmounts. If `pct mount` times out or ssh drops, the run polls for the `mounted` lock and rootfs mountpoint. If the mount still has not appeared, the result is uncertain: the run fails and prints `pct unmount <vmid>`. A plain non-zero exit from `pct` itself remains a definite failure. A `verify-failed` result is an unknown password state; re-run with `--resume`. Words printed before the guest write (`empty`, `hash-failed`, `missing`) mean the password was not changed.
+
+Once the guest password apply has started, an interrupt still reports whether the password was changed, and the exit code is non-zero. If the apply SSH call times out or drops, the password state is unknown; re-run with `--resume`.
+
+A live rotate saves the new password and the `_PREVIOUS` copy with `setSecretConfirmed`, and removes `_PREVIOUS` with `deleteSecret(key, { includeLocal: true })`. If hdc does not provide that confirmed save, a live rotate is refused before the vault or guest is touched. A dry run still works and says hdc needs updating.
 
 When a previous vault password was kept as `<vault-key>_PREVIOUS`, a successful verified rotate or resume removes that copy.
 
