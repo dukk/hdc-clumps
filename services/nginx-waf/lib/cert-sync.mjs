@@ -1,6 +1,6 @@
 import { renderCertSyncScript } from "./nginx-waf-render.mjs";
 import { sshTargetFromDeployment } from "./deployments.mjs";
-import { toUnixText } from "./unix-text.mjs";
+import { uploadNginxWafFile } from "./nginx-waf-upload.mjs";
 
 export const CERT_SYNC_SCRIPT_PATH = "/usr/local/bin/hdc-nginx-waf-cert-sync";
 export const CERT_SYNC_HOOK_PATH = "/etc/letsencrypt/renewal-hooks/deploy/hdc-nginx-waf-sync";
@@ -34,8 +34,7 @@ function runChecked(exec, cmd, log) {
  * @param {import("../../../lib/host-provisioner.mjs").ProvisionLog} log
  */
 function uploadFile(exec, remotePath, content, log) {
-  const b64 = Buffer.from(toUnixText(content), "utf8").toString("base64");
-  runChecked(exec, `echo ${shellQuote(b64)} | base64 -d > ${shellQuote(remotePath)}`, log);
+  uploadNginxWafFile(exec, remotePath, content, log, { mode: "755" });
 }
 
 /**

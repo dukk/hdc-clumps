@@ -50,6 +50,7 @@ const { ensureAccessJwtSupport, ensureAuthBearerHashSupport, configureDefaultCat
 const { AUTH_BEARER_HASH_SCRIPT } = await import("./nginx-waf-policies.mjs");
 const { CERT_SYNC_SCRIPT_PATH, installCertSyncOnPrimary } = await import("./cert-sync.mjs");
 const { DEFAULT_SITE_ROOT } = await import("./nginx-waf-render.mjs");
+const { createUploadCapture, noteUploadCommand } = await import("./nginx-waf-upload.mjs");
 
 const here = dirname(fileURLToPath(import.meta.url));
 const log = { info() {} };
@@ -75,28 +76,19 @@ function fakeExec() {
 
 /** Reconstruct files written by nginx-waf uploadFile helpers (plain and chunked). */
 function uploadedFiles(commands) {
+  const state = createUploadCapture();
   /** @type {Map<string, string>} */
   const files = new Map();
-  /** @type {Map<string, string>} */
-  const chunkB64 = new Map();
   for (const cmd of commands) {
-    const start = cmd.match(/: > '([^']+\.hdc-tmp\.b64)'/);
-    if (start) chunkB64.set(start[1], "");
-    const part = cmd.match(/^printf %s '([A-Za-z0-9+/=]*)' >> '([^']+\.hdc-tmp\.b64)'$/);
-    if (part) chunkB64.set(part[2], `${chunkB64.get(part[2]) ?? ""}${part[1]}`);
+    const noted = noteUploadCommand(state, cmd);
+    if (noted.handled) {
+      if (noted.path && noted.content != null) files.set(noted.path, noted.content);
+      continue;
+    }
     const simple = cmd.match(/echo '([A-Za-z0-9+/=]*)' \| base64 -d > '([^']+)'/);
     if (simple) files.set(simple[2], Buffer.from(simple[1], "base64").toString("utf8"));
-    const chunked = cmd.match(/base64 -d '([^']+\.hdc-tmp\.b64)' > '([^']+)'/);
-    if (chunked) {
-      files.set(chunked[2], Buffer.from(chunkB64.get(chunked[1]) ?? "", "base64").toString("utf8"));
-    }
   }
-  /** @type {Map<string, string>} */
-  const published = new Map();
-  for (const [path, content] of files) {
-    published.set(path.endsWith(".hdc-tmp") ? path.slice(0, -".hdc-tmp".length) : path, content);
-  }
-  return published;
+  return files;
 }
 
 function expectUnixScript(content, shebang) {

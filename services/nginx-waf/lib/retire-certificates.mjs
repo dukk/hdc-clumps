@@ -7,7 +7,7 @@
  */
 import { readFileSync } from "node:fs";
 
-import { toUnixText } from "./unix-text.mjs";
+import { uploadNginxWafFile } from "./nginx-waf-upload.mjs";
 import {
   CERT_HA_TOOL_PATH,
   certHaInstalled,
@@ -57,11 +57,15 @@ function runCapture(exec, cmd) {
  * @param {string} remotePath
  * @param {string} content
  */
-function uploadFile(exec, remotePath, content) {
-  const b64 = Buffer.from(toUnixText(content), "utf8").toString("base64");
-  const r = runCapture(exec, `echo ${shellQuote(b64)} | base64 -d > ${shellQuote(remotePath)}`);
-  if (r.offline || r.status !== 0) {
-    throw new Error(r.stderr || r.stdout || `upload failed: ${remotePath}`);
+function uploadFile(exec, remotePath, content, mode = "644") {
+  try {
+    uploadNginxWafFile(exec, remotePath, content, null, { mode });
+  } catch (e) {
+    const message = String(/** @type {Error} */ (e).message || e);
+    if (/timed out|Connection timed out|Could not resolve|No route to host|Connection refused/i.test(message)) {
+      throw new Error(message);
+    }
+    throw new Error(message || `upload failed: ${remotePath}`);
   }
 }
 
@@ -190,27 +194,30 @@ export function planCertificateRetirement(opts) {
  */
 export function deliverRetiredCertificateList(opts) {
   const { exec, names, log } = opts;
-  runCapture(exec, "install -d -m 755 /etc/hdc");
-  uploadFile(exec, RETIRED_CERTS_PATH, renderRetiredCertsFile(names));
-  log?.info?.(`${exec.label ?? "host"}: wrote ${RETIRED_CERTS_PATH}`);
 
+  // Tool first. A failed upload must not write the retired list or delete a lineage.
   const ha = runCapture(exec, `test -x ${shellQuote(CERT_HA_TOOL_PATH)}`);
-  if (!ha.offline && ha.status === 0) {
+  if (ha.offline) throw new Error(ha.stderr || "host unreachable");
+  if (ha.status === 0) {
     const tool = readFileSync(CERT_HA_TOOL_ASSET, "utf8");
-    uploadFile(exec, CERT_HA_TOOL_PATH, tool);
-    runCapture(exec, `chmod 755 ${shellQuote(CERT_HA_TOOL_PATH)}`);
+    uploadFile(exec, CERT_HA_TOOL_PATH, tool, "755");
   }
 
   const sync = runCapture(exec, `test -x ${shellQuote(CERT_SYNC_SCRIPT_PATH)}`);
-  if (!sync.offline && sync.status === 0 && opts.peer) {
+  if (sync.offline) throw new Error(sync.stderr || "host unreachable");
+  if (sync.status === 0 && opts.peer) {
     const peerTarget = sshTargetFromDeployment(opts.peer);
     uploadFile(
       exec,
       CERT_SYNC_SCRIPT_PATH,
       renderCertSyncScript({ peerUser: peerTarget.user, peerHost: peerTarget.host }),
+      "755",
     );
-    runCapture(exec, `chmod 755 ${shellQuote(CERT_SYNC_SCRIPT_PATH)}`);
   }
+
+  runCapture(exec, "install -d -m 755 /etc/hdc");
+  uploadFile(exec, RETIRED_CERTS_PATH, renderRetiredCertsFile(names), "644");
+  log?.info?.(`${exec.label ?? "host"}: wrote ${RETIRED_CERTS_PATH}`);
   return { path: RETIRED_CERTS_PATH, names };
 }
 
@@ -229,17 +236,18 @@ export function retireCertificatesOnHost(opts) {
   let ok = true;
   for (const name of names) {
     const script = renderRetireLineageScript(name);
-    const b64 = Buffer.from(script, "utf8").toString("base64");
     const remote = `/tmp/hdc-retire-${name}.sh`;
-    const uploaded = runCapture(exec, `echo ${shellQuote(b64)} | base64 -d > ${shellQuote(remote)} && chmod 700 ${shellQuote(remote)}`);
-    if (uploaded.offline) {
+    try {
+      uploadFile(exec, remote, script, "700");
+    } catch (e) {
+      const message = String(/** @type {Error} */ (e).message || e);
+      if (/timed out|Connection timed out|Could not resolve|No route to host|Connection refused|host unreachable/i.test(message)) {
+        ok = false;
+        lineages.push({ name, offline: true, changed: false, message: `offline: ${message}` });
+        break;
+      }
       ok = false;
-      lineages.push({ name, offline: true, changed: false, message: `offline: ${uploaded.stderr || "host unreachable"}` });
-      break;
-    }
-    if (uploaded.status !== 0) {
-      ok = false;
-      lineages.push({ name, changed: false, message: uploaded.stderr || uploaded.stdout || "upload failed" });
+      lineages.push({ name, changed: false, message: message || "upload failed" });
       continue;
     }
     const ran = runCapture(exec, `bash ${shellQuote(remote)}; rc=$?; rm -f ${shellQuote(remote)}; exit $rc`);

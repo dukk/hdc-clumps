@@ -23,6 +23,7 @@ import { acmeVhostOptions, certHaNodes, parseCertHaSettings } from "./cert-ha.mj
 import { groupUsesModsecurity } from "./nginx-waf-policies.mjs";
 import { planCertificateRetirement } from "./retire-certificates.mjs";
 import { findRetiredCertificateConflicts } from "./retired-certificates.mjs";
+import { createUploadCapture, noteUploadCommand } from "./nginx-waf-upload.mjs";
 
 /** Flags that take a value (`--site <id>`). */
 export const MAINTAIN_VALUE_FLAGS = Object.freeze([
@@ -222,6 +223,7 @@ export function createDryRunExec(opts) {
   const readExec = opts.readExec ?? null;
   /** @type {Map<string, string>} */
   const files = new Map();
+  const uploads = createUploadCapture();
   const plan = {
     /** @type {{ link: string; target: string }[]} */ symlinks: [],
     /** @type {string[]} */ removals: [],
@@ -243,6 +245,11 @@ export function createDryRunExec(opts) {
       const up = c.match(UPLOAD_RE);
       if (up) {
         files.set(up[2], Buffer.from(up[1], "base64").toString("utf8"));
+        return ok();
+      }
+      const chunked = noteUploadCommand(uploads, c);
+      if (chunked.handled) {
+        if (chunked.path && chunked.content != null) files.set(chunked.path, chunked.content);
         return ok();
       }
       if (isReadOnlyCommand(c)) {

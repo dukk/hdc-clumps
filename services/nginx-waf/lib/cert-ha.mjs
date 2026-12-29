@@ -22,7 +22,7 @@ import { repoRoot } from "hdc/cli/paths.mjs";
 import { sshTargetFromDeployment } from "./deployments.mjs";
 import { ensureAllAcmeDnsCredentials } from "./letsencrypt.mjs";
 import { CERT_SYNC_HOOK_PATH, CERT_SYNC_SCRIPT_PATH } from "./cert-sync.mjs";
-import { toUnixText } from "./unix-text.mjs";
+import { uploadNginxWafFile } from "./nginx-waf-upload.mjs";
 
 const libDir = dirname(fileURLToPath(import.meta.url));
 export const CERT_HA_TOOL_ASSET = join(libDir, "..", "assets", "hdc-nginx-waf-certs.py");
@@ -268,36 +268,9 @@ function runChecked(exec, cmd, log, label) {
   return r;
 }
 
-/** Max base64 chars per remote command (Windows CreateProcess caps a command line at 32767 chars). */
-const UPLOAD_CHUNK = 8000;
-
 /** Upload content atomically (chunked for large files); never echoes content into logs. */
 function uploadFile(exec, remotePath, content, log, mode = "644") {
-  const b64 = Buffer.from(toUnixText(content), "utf8").toString("base64");
-  const tmp = `${remotePath}.hdc-tmp`;
-  const tmpB64 = `${tmp}.b64`;
-  const label = `write ${remotePath} (${mode})`;
-  if (b64.length <= UPLOAD_CHUNK) {
-    runChecked(
-      exec,
-      `umask 077 && echo ${shellQuote(b64)} | base64 -d > ${shellQuote(tmp)} && chmod ${mode} ${shellQuote(tmp)} && mv -f ${shellQuote(tmp)} ${shellQuote(remotePath)}`,
-      log,
-      label,
-    );
-    return;
-  }
-  runChecked(exec, `umask 077 && : > ${shellQuote(tmpB64)}`, log, `${label} [start]`);
-  for (let i = 0; i < b64.length; i += UPLOAD_CHUNK) {
-    const part = b64.slice(i, i + UPLOAD_CHUNK);
-    const r = exec.run(`printf %s ${shellQuote(part)} >> ${shellQuote(tmpB64)}`, { capture: true });
-    if (r.status !== 0) throw new Error(`${label}: chunk ${i / UPLOAD_CHUNK} failed: ${`${r.stderr}${r.stdout}`.trim().slice(0, 300)}`);
-  }
-  runChecked(
-    exec,
-    `umask 077 && base64 -d ${shellQuote(tmpB64)} > ${shellQuote(tmp)} && rm -f ${shellQuote(tmpB64)} && chmod ${mode} ${shellQuote(tmp)} && mv -f ${shellQuote(tmp)} ${shellQuote(remotePath)}`,
-    log,
-    `${label} [${Math.ceil(b64.length / UPLOAD_CHUNK)} chunks]`,
-  );
+  uploadNginxWafFile(exec, remotePath, content, log, { mode });
 }
 
 

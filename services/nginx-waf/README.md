@@ -198,7 +198,7 @@ Order on a full maintain: vhost prune and nginx reload first, then deletion, the
 It applies the same config checks and refuses before deleting anything if a vhost still references
 the cert or a node is offline.
 
-Copy-back: maintain writes `/etc/hdc/nginx-waf-retired-certs.json` and refreshes the cert HA tool.
+Copy-back: maintain uploads and verifies the cert HA tool, then writes `/etc/hdc/nginx-waf-retired-certs.json`, then deletes. A failed tool upload leaves the host unchanged.
 `hdc-nginx-waf-certs` skips retired names when sending and when receiving, and the renew/check jobs
 do not fail on a retired name. The legacy cert-sync script excludes those exact directory names.
 A node that was offline and returns with its old copy cannot push that lineage onto a node that
