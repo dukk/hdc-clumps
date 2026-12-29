@@ -243,6 +243,21 @@ async function main() {
     return;
   }
   try {
+    const { maybeRunLxcRootRotate } = await import("../lib/proxmox-lxc-root-rotate.mjs");
+    const rotated = await maybeRunLxcRootRotate(argv, clumpRoot);
+    if (rotated.handled) {
+      const payload = { target: "proxmox", verb: "maintain", ...(rotated.result ?? {}) };
+      if (rotated.ok === false) process.exitCode = 1;
+      errout.write(`[proxmox] maintain: rotate-lxc-root finished (${rotated.ok ? "ok" : "failed"}).\n`);
+      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+      return;
+    }
+  } catch (e) {
+    errout.write(`[proxmox] maintain rotate-lxc-root failed: ${/** @type {Error} */ (e).message || e}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  try {
     const { maybeRunProxmoxMaintainGuestOps } = await import("../lib/proxmox-maintain-guest-ops.mjs");
     const guestOps = await maybeRunProxmoxMaintainGuestOps(argv, clumpRoot);
     if (guestOps.handled) {

@@ -6,7 +6,7 @@ Deploy Pi-hole on Proxmox LXC (multi-instance), sync allowlist exceptions, updat
 
 - **Config:** [`config.example.json`](config.example.json) → `config.json` (in hdc-private for production)
 - **Inventory:** optional [`inventory/manual/systems/pi-hole-a.json`](../../../inventory/manual/systems/pi-hole-a.json), [`pi-hole-b.json`](../../../inventory/manual/systems/pi-hole-b.json)
-- **Secrets:** set `defaults.pihole.webpassword` and `defaults.proxmox.lxc.password` in config (non-interactive deploy). Optional vault: `webpassword_vault_key` / `HDC_PIHOLE_API_TOKEN` for API query later.
+- **Secrets:** vault key `HDC_PIHOLE_WEBPASSWORD` (override with `webpassword_vault_key`) is read before plain-text `defaults.pihole.webpassword`. LXC root password uses `proxmox.lxc.password_vault_key` or `HDC_LXC_ROOT_PASSWORD_<SYSTEM_ID>`. Plain text still works and prints a warning that names the field, not the value. Adding the vault value does not by itself change a live Pi-hole password; maintain does not rewrite the web password.
 
 ## Commands
 

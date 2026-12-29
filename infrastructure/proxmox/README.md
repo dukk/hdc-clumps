@@ -17,6 +17,9 @@ HDC automation for Proxmox VE hypervisors: API provisioning (LXC/QEMU), host mai
 | `query` | Cluster/guest snapshot (JSON on stdout); `--import-hardware --yes` upserts `operations/inventory/systems/pve-*.json` with `hardware[]` (API + SSH; OEM MSDM/SLIC presence) |
 
 ```bash
+hdc run infrastructure proxmox maintain -- --rotate-lxc-root --system-id pi-hole-a --dry-run
+hdc run infrastructure proxmox maintain -- --rotate-lxc-root --system-id pi-hole-a
+hdc run infrastructure proxmox maintain -- --rotate-lxc-root --system-id pi-hole-a --resume
 hdc run infrastructure proxmox maintain -- verify-templates
 hdc run infrastructure proxmox query --
 hdc run infrastructure proxmox query -- --import-hardware --yes
@@ -26,6 +29,29 @@ hdc run infrastructure proxmox deploy -- create-vm
 hdc run infrastructure proxmox deploy -- list-templates
 hdc help run infrastructure proxmox
 ```
+
+### LXC root password rotate
+
+One guest per run. The live cluster node is used, even when config names a different host.
+
+```bash
+hdc run infrastructure proxmox maintain -- --rotate-lxc-root --system-id <system-id> --dry-run
+hdc run infrastructure proxmox maintain -- --rotate-lxc-root --system-id <system-id>
+hdc run infrastructure proxmox maintain -- --rotate-lxc-root --system-id <system-id> --resume
+```
+
+`--resume` never generates a new password. A normal run resumes automatically when the vault password does not match the guest, so an interrupted run does not mint a second password. When the vault password already matches the guest and is not the exposed config value, a normal run is an explicit rotate and generates a new password.
+
+| Vault | Guest | Action |
+| --- | --- | --- |
+| missing | any | generate, save, then set |
+| equals the plain-text `proxmox.lxc.password` | any | treat as exposed and generate a new one |
+| differs from the guest | guest still has the old password | apply the saved vault password |
+| equals the guest, not exposed | already rotated | generate a new password, unless `--resume` |
+
+Default vault key: `HDC_LXC_ROOT_PASSWORD_<SYSTEM_ID>` with the system id uppercased and non-alphanumerics turned into underscores. `pi-hole-a` becomes `HDC_LXC_ROOT_PASSWORD_PI_HOLE_A`. An explicit `proxmox.lxc.password_vault_key` wins. postfix-relay requires that explicit key.
+
+Node commands: cluster resource lookup, LXC config/status/snapshot reads, `pct status`, `pct exec` with the password on stdin, and for a stopped guest `pct mount` then `pct unmount`. CT 488 is always refused.
 
 ### Deploy / maintain capabilities
 

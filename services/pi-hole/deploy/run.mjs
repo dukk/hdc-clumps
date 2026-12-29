@@ -24,7 +24,8 @@ import { resolveProvisionVmid } from "../../../infrastructure/proxmox/lib/proxmo
 
 import { resolvePiHoleDeployments } from "hdc/package/deployments.mjs";
 import { findClusterGuest } from "hdc/package/guest-exists.mjs";
-import { resolvePiHoleWebPassword } from "hdc/package/inventory.mjs";
+import { resolvePiHoleWebPasswordFromVault } from "hdc/package/inventory.mjs";
+import { createPackageVaultAccess } from "hdc/package/package-vault-access.mjs";
 import {
   installPiHoleInCt,
   readCtPrimaryIp,
@@ -107,7 +108,9 @@ async function deployOne(deployment, flags, log, runOpts) {
 
   let webPassword;
   try {
-    webPassword = resolvePiHoleWebPassword(isObject(pihole) ? pihole : {}, flags);
+    const vault = runOpts.vaultAccess ?? createPackageVaultAccess();
+    if (!runOpts.vaultAccess) await vault.unlock({});
+    webPassword = await resolvePiHoleWebPasswordFromVault(isObject(pihole) ? pihole : {}, flags, vault);
   } catch (e) {
     return {
       ok: false,

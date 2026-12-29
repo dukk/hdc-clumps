@@ -199,6 +199,8 @@ async function deployFromConfig(cfg, systemId, flags, log, vault) {
         setCached: (v) => {
           ctPasswordCache.value = v;
         },
+        vault,
+        requireExplicitVaultKey: true,
       });
       const prov = createProxmoxHostProvisioner({
         apiBase: auth.host.apiBase,

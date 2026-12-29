@@ -177,19 +177,8 @@ async function deployOne(deployment, flags, log, runOpts) {
     const cache = runOpts.ctPasswordCache ?? { value: null };
     let rootPassword;
     try {
-      if (
-        !flagGet(flags, "password") &&
-        !(typeof lxc.password === "string" && lxc.password.length > 0) &&
-        !String(process.env.HDC_PROXMOX_LXC_ROOT_PASSWORD ?? "").trim()
-      ) {
-        const fromVault = String(
-          await runOpts.vault.getSecret("HDC_PROXMOX_LXC_ROOT_PASSWORD", {
-            promptLabel: "vault secret HDC_PROXMOX_LXC_ROOT_PASSWORD",
-          }),
-        ).trim();
-        if (fromVault) process.env.HDC_PROXMOX_LXC_ROOT_PASSWORD = fromVault;
-      }
       rootPassword = await resolveLxcRootPassword(systemId, vmid, lxc, flags, {
+        vault: runOpts.vault,
         cached: cache.value,
         setCached: (v) => {
           cache.value = v;

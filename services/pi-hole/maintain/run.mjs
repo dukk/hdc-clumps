@@ -15,7 +15,7 @@ import { stderr as errout } from "node:process";
 
 import { buildNet0, gatewayFromProxmox, resolveLxcIpConfig } from "hdc/package/lxc-network.mjs";
 import { parseIpv4FromIpConfig } from "hdc/package/lxc-network.mjs";
-import { resolvePiHoleWebPassword } from "hdc/package/inventory.mjs";
+import { resolvePiHoleWebPasswordFromVault } from "hdc/package/inventory.mjs";
 import { parsePiHoleMaintainArgv, PIHOLE_MAINTAIN_USAGE } from "../lib/pi-hole-argv.mjs";
 import {
   fullMaintainDryRunRefusal,
@@ -218,7 +218,7 @@ async function maintainOne(deployment, flags, vaultAccess) {
  * @param {ReturnType<typeof resolvePiHoleDeployments>[number]} deployment
  * @param {Record<string, string>} flags
  */
-function apiTargetForDeployment(deployment, flags) {
+async function apiTargetForDeployment(deployment, flags, vaultAccess) {
   const px = isObject(deployment.proxmox) ? deployment.proxmox : {};
   const lxc = isObject(px.lxc) ? px.lxc : {};
   const ip = parseIpv4FromIpConfig(typeof lxc.ip_config === "string" ? lxc.ip_config : "");
@@ -229,7 +229,7 @@ function apiTargetForDeployment(deployment, flags) {
   return {
     systemId: deployment.systemId,
     baseUrl: `http://${ip}`,
-    password: resolvePiHoleWebPassword(pihole, flags),
+    password: await resolvePiHoleWebPasswordFromVault(pihole, flags, vaultAccess),
   };
 }
 
@@ -296,7 +296,10 @@ async function main() {
   }
   if (syncDeclared || parsedArgv.only) {
     try {
-      const apiInstances = deployments.map((deployment) => apiTargetForDeployment(deployment, flags));
+      const apiInstances = [];
+      for (const deployment of deployments) {
+        apiInstances.push(await apiTargetForDeployment(deployment, flags, vaultAccess));
+      }
       errout.write(
         `[hdc] ${target} ${verb}: group/list/client sync on ${apiInstances.map((i) => i.systemId).join(", ")}${parsedArgv.dryRun ? " (dry-run)" : ""} …\n`,
       );

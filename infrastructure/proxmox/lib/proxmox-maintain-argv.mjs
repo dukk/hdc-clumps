@@ -27,6 +27,7 @@ export const MAINTAIN_VALUE_FLAGS = Object.freeze([
   "task-timeout-min",
   "target-host",
   "ipconfig0",
+  "system-id",
   "ciuser",
   "nameserver",
   "searchdomain",
@@ -71,6 +72,8 @@ export const MAINTAIN_BOOLEAN_FLAGS = Object.freeze([
   "migrate",
   "repair-console",
   "regen-cloudinit",
+  "rotate-lxc-root",
+  "resume",
 ]);
 
 /** Early-exit modes. They do not combine with `--only`. */
@@ -80,6 +83,7 @@ const EARLY_EXIT_FLAGS = Object.freeze([
   "migrate",
   "repair-console",
   "regen-cloudinit",
+  "rotate-lxc-root",
 ]);
 
 const SKIP_FLAG_FOR_SCOPE = Object.freeze({

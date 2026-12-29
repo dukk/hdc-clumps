@@ -10,7 +10,8 @@ import { fileURLToPath } from "node:url";
 import { stderr as errout } from "node:process";
 
 import { parseIpv4FromIpConfig } from "hdc/package/lxc-network.mjs";
-import { resolvePiHoleWebPassword } from "hdc/package/inventory.mjs";
+import { resolvePiHoleWebPasswordFromVault } from "hdc/package/inventory.mjs";
+import { createPackageVaultAccess } from "hdc/package/package-vault-access.mjs";
 import { parsePiHoleQueryArgv, PIHOLE_QUERY_USAGE } from "../lib/pi-hole-argv.mjs";
 import {
   groupSyncConfigFromClump,
@@ -102,7 +103,9 @@ async function queryOne(deployment, flags, cfg) {
   if (apiIp) {
     try {
       const piholeCfg = isObject(deployment.pihole) ? deployment.pihole : {};
-      const password = resolvePiHoleWebPassword(piholeCfg, flags);
+      const vault = createPackageVaultAccess();
+      await vault.unlock({});
+      const password = await resolvePiHoleWebPasswordFromVault(piholeCfg, flags, vault);
       const listed = await queryPiHoleGroups({
         instance: {
           systemId,

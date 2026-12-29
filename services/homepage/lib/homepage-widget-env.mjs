@@ -89,6 +89,7 @@ export async function resolveAllHomepageWidgetEnv(opts) {
     homepage,
     piholePackageRoot,
     dryRun,
+    vaultAccess,
   });
   if (pihole) {
     lines.push(...pihole.lines);

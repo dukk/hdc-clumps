@@ -7,6 +7,10 @@ import {
   normalizePiHoleConfig,
 } from "../../pi-hole/lib/deployments.mjs";
 import { ipFromIpConfig, isObject } from "./homepage-widget-utils.mjs";
+import {
+  resolvePiHoleWebPasswordFromVault,
+  webPasswordVaultKey,
+} from "../../pi-hole/lib/inventory.mjs";
 
 export { ipFromIpConfig };
 
@@ -110,6 +114,7 @@ export function resolvePiholeWidgetInstances(piholeCfg, instanceLetters = []) {
  * @param {Record<string, unknown>} opts.homepage
  * @param {string} opts.piholePackageRoot
  * @param {boolean} [opts.dryRun]
+ * @param {{ getSecret: Function }} [opts.vaultAccess]
  * @returns {Promise<{ lines: string[]; version: number; instances: string[] } | null>}
  */
 export async function resolveHomepagePiholeWidgetEnv(opts) {
@@ -131,6 +136,20 @@ export async function resolveHomepagePiholeWidgetEnv(opts) {
       version: settings.version,
       instances: instances.map((i) => i.systemId),
     };
+  }
+
+  if (opts.vaultAccess) {
+    const { defaults } = normalizePiHoleConfig(piholeLoaded.data);
+    const defaultPihole = isObject(defaults.pihole) ? defaults.pihole : {};
+    for (const inst of instances) {
+      const dep = (normalizePiHoleConfig(piholeLoaded.data).deployments ?? []).find(
+        (d) => d.system_id === inst.systemId,
+      );
+      const per = dep && isObject(dep.pihole) ? dep.pihole : {};
+      const pihole = { ...defaultPihole, ...per };
+      if (!pihole.webpassword_vault_key) pihole.webpassword_vault_key = webPasswordVaultKey(defaultPihole);
+      inst.key = await resolvePiHoleWebPasswordFromVault(pihole, {}, opts.vaultAccess);
+    }
   }
 
   /** @type {string[]} */
