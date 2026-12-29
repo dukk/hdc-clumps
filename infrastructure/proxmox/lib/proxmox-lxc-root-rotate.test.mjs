@@ -256,14 +256,16 @@ function baseDeps(guest, overrides = {}) {
       store[key] = value;
     },
     async setSecretConfirmed(key, value) {
-      if (overrides.noConfirmed) throw new Error("confirmed save missing");
-      if (overrides.saveFails) throw new Error("save failed");
+      if (overrides.saveFails) throw new Error(`setSecretConfirmed: ${key}: save failed`);
       writes.push(`confirm:${key}`);
       store[key] = value;
     },
     async deleteSecret(key, options) {
       writes.push(`delete:${key}:${options?.includeLocal ? "local" : "remote"}`);
+      const had = Object.prototype.hasOwnProperty.call(store, key);
       delete store[key];
+      if (options?.includeLocal) return { vaultwarden: had, local: had };
+      return had;
     },
   };
   if (overrides.noConfirmed) delete vault.setSecretConfirmed;
@@ -722,6 +724,101 @@ describe("unconfigured guest rotate refusals", () => {
   });
 });
 
+
+describe("rotate against the reviewed hdc vault methods", () => {
+  it("confirms the Vaultwarden save and removes the previous copy locally", async (ctx) => {
+    const vaultAccess = await import("hdc/cli/lib/vault-access.mjs");
+    const vaultFileMod = await import("hdc/cli/vault.mjs");
+    const probe = vaultAccess.createVaultAccess(
+      vaultAccess.vaultDepsFromCli({
+        env: { HDC_SECRET_BACKEND: "local" },
+        log: () => {},
+        error: () => {},
+        warn: () => {},
+        defaultVaultPath: () => join(tmpdir(), "hdc-rotate-probe.enc"),
+        existsSync,
+        readLineQuestion: async () => "",
+        spawnSync,
+      }),
+    );
+    if (typeof probe.setSecretConfirmed !== "function") {
+      ctx.skip();
+      return;
+    }
+
+    const root = mkdtempSync(join(tmpdir(), "hdc-rotate-vault-"));
+    const bwVault = join(root, "bw.json");
+    const localVault = join(root, "vault.enc");
+    const argvLog = join(root, "bw-argv.log");
+    const fakeBw = [
+      process.env.HDC_ROOT,
+      process.cwd(),
+      join(process.cwd(), "..", "hdc"),
+    ]
+      .filter(Boolean)
+      .map((root) => join(root, "apps/hdc-cli/test/fake-bw.mjs"))
+      .find((candidate) => existsSync(candidate));
+    if (!fakeBw) throw new Error("fake-bw.mjs from the reviewed hdc vault branch was not found");
+    chmodSync(fakeBw, 0o755);
+    writeFileSync(argvLog, "");
+    writeFileSync(
+      bwVault,
+      JSON.stringify({
+        nextId: 100,
+        organizations: [{ id: "org-rotate", name: "HDC" }],
+        collections: [{ id: "coll-rotate", name: "HDC", organizationId: "org-rotate" }],
+        items: [],
+      }),
+    );
+    vaultFileMod.writeVault(localVault, "pw", { HDC_VAULTWARDEN_MASTER_PASSWORD: "master-pass" });
+    vaultAccess.clearVaultPassphraseProcessCache();
+
+    const access = vaultAccess.createVaultAccess(
+      vaultAccess.vaultDepsFromCli({
+        env: {
+          ...process.env,
+          HDC_VAULT_PASSPHRASE: "pw",
+          HDC_SECRET_BACKEND: "auto",
+          HDC_BW_EXECUTABLE: fakeBw,
+          HDC_VAULTWARDEN_URL: "https://vault.example.test",
+          HDC_VAULTWARDEN_EMAIL: "ops@example.test",
+          HDC_VAULTWARDEN_ORGANIZATION_ID: "org-rotate",
+          HDC_VAULTWARDEN_COLLECTION_ID: "coll-rotate",
+          FAKE_BW_VAULT: bwVault,
+          FAKE_BW_ARGV_LOG: argvLog,
+        },
+        log: () => {},
+        error: () => {},
+        warn: () => {},
+        defaultVaultPath: () => localVault,
+        existsSync,
+        readLineQuestion: async () => "",
+        spawnSync,
+      }),
+    );
+
+    const guest = setupGuest({ vmid: 49070, failChpasswd: true });
+    const deps = baseDeps(guest, { generated: FIXTURE });
+    deps.vault = access;
+    const first = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], deps, guest);
+    expect(first.ok).toBe(false);
+    const stored = JSON.parse(readFileSync(bwVault, "utf8")).items ?? [];
+    expect(stored.some((item) => item.name === VAULT_KEY && item.login?.password === FIXTURE)).toBe(true);
+    expect(vaultFileMod.readVault(localVault, "pw")[VAULT_KEY]).toBe(FIXTURE);
+    expect(readFileSync(argvLog, "utf8")).not.toContain(FIXTURE);
+
+    rmSync(join(guest.state, "49070/fail-chpasswd"));
+    await access.setSecretConfirmed(`${VAULT_KEY}_PREVIOUS`, "old-fixture-not-real");
+    const secondDeps = baseDeps(guest, { generated: "second-fixture-not-real" });
+    secondDeps.vault = access;
+    const second = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], secondDeps, guest);
+    expect(second.ok).toBe(true);
+    expect(vaultFileMod.readVault(localVault, "pw")[`${VAULT_KEY}_PREVIOUS`]).toBeUndefined();
+    const after = JSON.parse(readFileSync(bwVault, "utf8")).items ?? [];
+    expect(after.some((item) => item.name === `${VAULT_KEY}_PREVIOUS` && !item.deletedDate)).toBe(false);
+    rmSync(root, { recursive: true, force: true });
+  });
+});
 
 describe("every LXC deploy caller uses resolveLxcRootPassword", () => {
   it("finds no deploy script that sets an LXC password without the helper", () => {

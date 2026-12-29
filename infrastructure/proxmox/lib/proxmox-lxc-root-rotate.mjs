@@ -1255,7 +1255,11 @@ async function dropPreviousCopy(vault, previousKey, systemId, log) {
   const previous = await readVaultSecret(vault, previousKey);
   if (previous.status !== "found") return;
   try {
-    await vault.deleteSecret(previousKey, { includeLocal: true });
+    const removed = await vault.deleteSecret(previousKey, { includeLocal: true });
+    if (!removed || removed.vaultwarden !== true && removed.local !== true) {
+      log(`${systemId}: guest password verified; previous vault copy ${previousKey} is still stored`);
+      return;
+    }
     log(`${systemId}: removed previous vault copy ${previousKey} after the guest password was verified`);
   } catch {
     log(`${systemId}: guest password verified; previous vault copy ${previousKey} is still stored`);
