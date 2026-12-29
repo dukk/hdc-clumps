@@ -385,9 +385,39 @@ export function ssidFieldDiff(live, merged, passphraseWillChange) {
   const changes = diffDeclaredFields(
     { ...before, passphraseWillChange: false },
     { ...after, passphraseWillChange },
-    ["name", "network", "bands", "client_isolation", "security", "pmf", "hidden", "enabled", "passphrase"],
+    ["name", "network", "client_isolation", "security", "pmf", "hidden", "enabled", "passphrase"],
   );
+  if (!bandsEqual(before.bands, after.bands)) {
+    changes.push({ field: "bands", from: before.bands, to: after.bands });
+  }
   return changes.filter((c) => c.field !== "passphrase" || passphraseWillChange || c.to === "unchanged");
+}
+
+/**
+ * Band membership ignores order. 5 and "5" are the same band.
+ * @param {unknown} left
+ * @param {unknown} right
+ */
+export function bandsEqual(left, right) {
+  const a = bandKeys(left);
+  const b = bandKeys(right);
+  return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
+/**
+ * @param {unknown} bands
+ */
+function bandKeys(bands) {
+  if (!Array.isArray(bands)) return [];
+  return bands
+    .map((band) => {
+      try {
+        return normalizeBand(band);
+      } catch {
+        return String(band ?? "").trim();
+      }
+    })
+    .sort();
 }
 
 /**
@@ -645,11 +675,7 @@ export function readbackDeclaredFields(live, declared, networks) {
   }
   if (declared.security !== undefined && view.security !== declared.security) mismatches.push("security");
   if (declared.pmf !== undefined && view.pmf !== declared.pmf) mismatches.push("pmf");
-  if (declared.bands !== undefined) {
-    const a = [...view.bands].sort().join(",");
-    const b = [...declared.bands].sort().join(",");
-    if (a !== b) mismatches.push("bands");
-  }
+  if (declared.bands !== undefined && !bandsEqual(view.bands, declared.bands)) mismatches.push("bands");
   if (declared.network !== undefined) {
     const net = resolveNetworkRef(declared.network, networks);
     if (view.network !== net.id) mismatches.push("network");

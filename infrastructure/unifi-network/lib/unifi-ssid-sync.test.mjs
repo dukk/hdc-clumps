@@ -165,6 +165,36 @@ describe("SSID sync", () => {
     expect(put.name).toBe("example-wifi-a");
   });
 
+  it("plans nothing when live bands are reordered numbers", async () => {
+    const api = createMockApi([
+      liveBroadcast({ broadcastingFrequenciesGHz: [5, 2.4], bandSteeringEnabled: false }),
+    ]);
+    const { plan, logs } = await planAndApply(api, [{ id: SSID_ID, bands: ["2.4", "5"] }]);
+    expect(plan.summary.update).toBe(0);
+    expect(plan.summary.unchanged).toBe(1);
+    expect(writeCalls(api)).toEqual([]);
+    expect(logs.join("\n")).not.toMatch(/disconnect/);
+  });
+
+  it("plans an update when the band set really changes", async () => {
+    const api = createMockApi([liveBroadcast({ broadcastingFrequenciesGHz: [5, 2.4] })]);
+    const { plan } = await planAndApply(api, [{ id: SSID_ID, bands: ["2.4"] }], { dryRun: true });
+    expect(plan.update).toHaveLength(1);
+    expect(plan.update[0].changes.some((change) => change.field === "bands")).toBe(true);
+    expect(writeCalls(api)).toEqual([]);
+  });
+
+  it("keeps live bandSteeringEnabled on an unrelated update", async () => {
+    const api = createMockApi([
+      liveBroadcast({ broadcastingFrequenciesGHz: [5, 2.4], bandSteeringEnabled: false }),
+    ]);
+    const { plan } = await planAndApply(api, [{ id: SSID_ID, bands: ["2.4", 5], hidden: true }]);
+    expect(plan.summary.update).toBe(1);
+    expect(plan.update[0].changes.some((change) => change.field === "bands")).toBe(false);
+    expect(writeCalls(api)[0].payload.bandSteeringEnabled).toBe(false);
+    expect(api.store.get(SSID_ID)?.bandSteeringEnabled).toBe(false);
+  });
+
   it("makes no write for a no-op SSID", async () => {
     const api = createMockApi([liveBroadcast()]);
     const { plan } = await planAndApply(api, [

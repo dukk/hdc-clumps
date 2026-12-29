@@ -618,7 +618,7 @@ export function planFirewallSync(opts) {
     if (declared?.networks !== undefined) {
       next = declared.networks.map((ref) => resolveExact(networkRefs, ref, "network").id);
     }
-    if (before.join("\0") !== next.join("\0")) {
+    if (!sameMembers(before, next)) {
       if (!zoneMembershipWritable(live)) {
         throw new Error(
           `Zone ${strField(live.name) || zoneId} cannot change network membership (built-in and not configurable)`,
@@ -701,7 +701,22 @@ export function planFirewallSync(opts) {
       const systemFields = ["name", "enabled", "action", "allow_return_traffic", "source_zone", "destination_zone", "ip_version", "logging", "connection_states"].filter(
         (field) => declaredFieldPresent(declared, field),
       );
-      if (diffDeclaredFields(beforeSystem, afterSystem, systemFields).length) {
+      const systemChanges = diffDeclaredFields(
+        beforeSystem,
+        afterSystem,
+        systemFields.filter((field) => field !== "connection_states"),
+      );
+      if (
+        systemFields.includes("connection_states") &&
+        !sameMembers(beforeSystem.connection_states ?? [], afterSystem.connection_states ?? [])
+      ) {
+        systemChanges.push({
+          field: "connection_states",
+          from: beforeSystem.connection_states,
+          to: afterSystem.connection_states,
+        });
+      }
+      if (systemChanges.length) {
         throw new Error(`Policy ${strField(live.id)} is system-defined and cannot be changed`);
       }
       policyUnchanged.push({ declared, live, merged, body: firewallPolicyWriteBody(live), changes: [] });
@@ -712,7 +727,10 @@ export function planFirewallSync(opts) {
     const fields = ["name", "enabled", "action", "allow_return_traffic", "source_zone", "destination_zone", "ip_version", "logging", "connection_states"].filter(
       (field) => declaredFieldPresent(declared, field),
     );
-    const changes = diffDeclaredFields(before, after, fields);
+    const changes = diffDeclaredFields(before, after, fields.filter((field) => field !== "connection_states"));
+    if (fields.includes("connection_states") && !sameMembers(before.connection_states ?? [], after.connection_states ?? [])) {
+      changes.push({ field: "connection_states", from: before.connection_states, to: after.connection_states });
+    }
     const item = { declared, live, merged, body: firewallPolicyWriteBody(merged), changes };
     if (!changes.length) policyUnchanged.push(item);
     else policyUpdates.push(item);
@@ -767,6 +785,21 @@ export function planFirewallSync(opts) {
       reorder: orderPlans.filter((p) => p.changed).length,
     },
   };
+}
+
+/**
+ * @param {Record<string, unknown>} declared
+ * @param {string} field
+ */
+/**
+ * Membership lists have no order. Duplicates still count as a difference.
+ * @param {unknown} left
+ * @param {unknown} right
+ */
+function sameMembers(left, right) {
+  const a = Array.isArray(left) ? left.map((value) => String(value)).sort() : [];
+  const b = Array.isArray(right) ? right.map((value) => String(value)).sort() : [];
+  return a.length === b.length && a.every((value, index) => value === b[index]);
 }
 
 /**

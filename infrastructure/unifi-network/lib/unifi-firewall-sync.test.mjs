@@ -71,7 +71,7 @@ function plan(overrides = {}) {
     firewall: normalizeFirewallConfig(overrides.firewall ?? { zones: [], policies: [] }),
     zones: overrides.zones ?? baseZones(),
     policies: overrides.policies ?? [],
-    networks: networks(),
+    networks: overrides.networks ?? networks(),
     ordering: overrides.ordering ?? {},
     controllerNetworkId: overrides.controllerNetworkId ?? NET_CTRL,
     controllerKnown: overrides.controllerKnown ?? true,
@@ -228,6 +228,59 @@ describe("firewall plan and apply", () => {
     await applyFirewallSync(api, planned, { dryRun: true, log: (line) => lines.push(line) });
     expect(writes(api)).toEqual([]);
     expect(lines.join("\n")).toMatch(/leaves zone Lab/);
+  });
+
+  it("ignores zone network order and connection-state order", () => {
+    const extra = "cccccccc-dddd-4eee-8fff-000000000001";
+    const zones = baseZones().map((row) =>
+      row.id === ZONE_LAB ? { ...row, networkIds: [NET_LAB, extra] } : row,
+    );
+    const planned = plan({
+      firewall: {
+        zones: [{ id: ZONE_LAB, networks: [extra, NET_LAB] }],
+        policies: [{ id: POL_A, connection_states: ["ESTABLISHED", "NEW"] }],
+      },
+      zones,
+      networks: [...networks(), { id: extra, name: "lan-extra" }],
+      policies: [policy({ connectionStateFilter: ["NEW", "ESTABLISHED"] })],
+      ordering: { [`${ZONE_LAB}|${ZONE_GATEWAY}`]: { beforeSystemDefined: [POL_A], afterSystemDefined: [] } },
+      allowLockoutRisk: true,
+    });
+    expect(planned.zoneMoves).toEqual([]);
+    expect(planned.policyUpdates).toHaveLength(0);
+
+    const moved = plan({
+      firewall: { zones: [{ id: ZONE_LAB, networks: [NET_LAB] }, { id: ZONE_INTERNAL, networks: [NET_CTRL, extra] }] },
+      zones,
+      networks: [...networks(), { id: extra, name: "lan-extra" }],
+      allowLockoutRisk: true,
+    });
+    expect(moved.zoneMoves.length).toBeGreaterThan(0);
+
+    const changed = plan({
+      firewall: { policies: [{ id: POL_A, connection_states: ["NEW"] }] },
+      policies: [policy({ connectionStateFilter: ["NEW", "ESTABLISHED"] })],
+      ordering: { [`${ZONE_LAB}|${ZONE_GATEWAY}`]: { beforeSystemDefined: [POL_A], afterSystemDefined: [] } },
+    });
+    expect(changed.policyUpdates).toHaveLength(1);
+    expect(changed.policyUpdates[0].body.connectionStateFilter).toEqual(["NEW"]);
+  });
+
+  it("keeps policy_order strict", () => {
+    const planned = plan({
+      firewall: {
+        policies: [
+          { id: POL_A, name: "allow-lab" },
+          { id: POL_B, name: "allow-other" },
+        ],
+        policy_order: [POL_B, POL_A],
+      },
+      policies: [policy(), policy({ id: POL_B, name: "allow-other", index: 2 })],
+      ordering: { [`${ZONE_LAB}|${ZONE_GATEWAY}`]: { beforeSystemDefined: [POL_A, POL_B], afterSystemDefined: [] } },
+    });
+    const order = planned.orderPlans.find((item) => item.source === ZONE_LAB);
+    expect(order.changed).toBe(true);
+    expect(order.before).toEqual([POL_B, POL_A]);
   });
 
   it("preserves undeclared policy order and refuses an impossible reorder", () => {

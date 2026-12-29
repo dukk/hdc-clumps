@@ -251,6 +251,31 @@ describe("network plan and apply", () => {
     expect(plan.delete).toEqual([]);
   });
 
+  it("treats a DHCP DNS server reorder as a change", () => {
+    const live = liveNetwork({
+      ipv4Configuration: {
+        autoScaleEnabled: false,
+        hostIpAddress: "192.0.2.1",
+        prefixLength: 24,
+        dhcpConfiguration: {
+          mode: "SERVER",
+          ipAddressRange: { start: "192.0.2.100", stop: "192.0.2.200" },
+          leaseTimeSeconds: 86400,
+          pingConflictDetectionEnabled: false,
+          dnsServerIpAddressesOverride: ["192.0.2.53", "198.51.100.53"],
+        },
+      },
+    });
+    const plan = planNetworkSync({
+      declared: [{ id: NET_A, dhcp: { dns: ["198.51.100.53", "192.0.2.53"] } }],
+      liveDetails: [live],
+      prune: false,
+      controllerAddress: "203.0.113.9",
+    });
+    expect(plan.update).toHaveLength(1);
+    expect(plan.update[0].changes.some((change) => change.field === "dhcp_dns")).toBe(true);
+  });
+
   it("dry-run writes nothing and reports field diffs", async () => {
     const api = createMockApi([liveNetwork()]);
     const lines = [];
