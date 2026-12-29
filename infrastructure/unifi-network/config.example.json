@@ -14,6 +14,22 @@
   "client_aliases": {
     "enabled": true
   },
+  "networks": [
+    {
+      "id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      "name": "lan-example",
+      "vlan_id": 20,
+      "subnet": "192.0.2.0/24",
+      "gateway": "192.0.2.1",
+      "dhcp": {
+        "mode": "server",
+        "start": "192.0.2.100",
+        "end": "192.0.2.200",
+        "dns": ["192.0.2.53"]
+      },
+      "mdns": true
+    }
+  ],
   "ssids": [
     {
       "id": "11111111-2222-4333-8444-555555555555",

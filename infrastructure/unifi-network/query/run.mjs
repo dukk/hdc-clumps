@@ -13,6 +13,8 @@ import { parseArgvFlags } from "hdc/package/parse-argv-flags.mjs";
 import { parseUnifiQueryArgv, UNIFI_QUERY_USAGE } from "hdc/package/unifi-argv.mjs";
 import { fetchLiveSsidDetails, createLiveSsidApi } from "hdc/package/unifi-ssid-live.mjs";
 import { formatSsidQueryBlock, ssidQueryRecord } from "hdc/package/unifi-ssid.mjs";
+import { createLiveNetworkApi, fetchLiveNetworkDetails } from "hdc/package/unifi-networks-live.mjs";
+import { formatNetworkQueryBlock, networkQueryRecord } from "hdc/package/unifi-networks.mjs";
 import {
   classicActiveStations,
   classicRestListWithFallback,
@@ -628,6 +630,7 @@ async function main() {
   const prune = flags.prune === "1";
   const yes = flags.yes === "1";
   const ssidFilters = parsed.ssids;
+  const networkFilters = parsed.networks;
 
   logUser(`query starting (cwd: ${process.cwd().replace(/\\/g, "/")})`);
   logUser(`clump root: ${clumpRoot.replace(/\\/g, "/")}`);
@@ -988,6 +991,26 @@ async function main() {
   errout.write(`\n[unifi-network] — Wi-Fi SSIDs (${ssids.length}) —\n\n`);
   for (const row of ssidDetails) errout.write(formatSsidQueryBlock(row, networkNames));
 
+  logUser(`Listing network details: GET …/integration/v1/sites/${integrationSiteId}/networks/{id} …`);
+  const networkApi = createLiveNetworkApi({
+    base,
+    apiKey,
+    siteId: integrationSiteId,
+    classicSiteKey,
+    rejectUnauthorized,
+  });
+  let networkDetails = await fetchLiveNetworkDetails(networkApi, logUser);
+  if (networkFilters.length) {
+    for (const f of networkFilters) {
+      const hit = networkDetails.some((row) => row.id === f || row.name === f);
+      if (!hit) throw new Error(`--network ${JSON.stringify(f)} matched nothing`);
+    }
+    networkDetails = networkDetails.filter((row) => networkFilters.includes(String(row.id ?? "")) || networkFilters.includes(String(row.name ?? "")));
+  }
+  const network_details = networkDetails.map((row) => networkQueryRecord(row));
+  errout.write(`\n[unifi-network] — Networks (${network_details.length}) —\n\n`);
+  for (const row of networkDetails) errout.write(formatNetworkQueryBlock(row));
+
   const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
   logUser(`Finished in ${elapsed}s. JSON summary on stdout for hdc.`);
 
@@ -1009,6 +1032,8 @@ async function main() {
     port_forward_count: port_forwards.length,
     ssid_count: ssids.length,
     ssids,
+    network_detail_count: network_details.length,
+    network_details,
     port_forward_sync: {
       summary: port_forward_sync.summary,
       error: port_forward_sync.error ?? null,

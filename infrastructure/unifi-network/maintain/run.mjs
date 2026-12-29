@@ -4,7 +4,7 @@
  * and optional Proxmox guest client alias sync.
  *
  * Usage: hdc run infrastructure unifi-network maintain --
- *   [--dry-run] [--prune] [--rule <id>] [--only ssids] [--ssid <id-or-name>] [--help]
+ *   [--dry-run] [--prune] [--rule <id>] [--only ssids|networks|ssids,networks] [--ssid <id-or-name>] [--network <id-or-name>] [--allow-readdress] [--help]
  *   [--block <ip> --days 30 --reason <text>] [--unblock <ip>] [--prune-expired]
  *   [--skip-client-aliases] [--skip-port-forwards] [--with-port-forwards]
  *   [--no-report] [--report <path>]
@@ -20,6 +20,15 @@ import { parseArgvFlags, flagGet } from "hdc/package/parse-argv-flags.mjs";
 import { parseUnifiMaintainArgv, UNIFI_MAINTAIN_USAGE } from "hdc/package/unifi-argv.mjs";
 import { createLiveSsidApi, fetchLiveSsidDetails } from "hdc/package/unifi-ssid-live.mjs";
 import { applySsidSync, planSsidSync } from "hdc/package/unifi-ssid.mjs";
+import {
+  createLiveNetworkApi,
+  fetchLiveNetworkDetails,
+  knownClientAddresses,
+  localIpv4Addresses,
+  ssidNetworkRefs,
+} from "hdc/package/unifi-networks-live.mjs";
+import { applyNetworkSync, planNetworkSync } from "hdc/package/unifi-networks.mjs";
+import { controllerIpv4FromUrl } from "hdc/package/unifi-netaddr.mjs";
 import { createUnifiVaultAccess } from "hdc/package/vault-deps.mjs";
 import {
   createOperationReportContext,
@@ -103,8 +112,13 @@ async function main() {
   const skipPortForwards = flags["skip-port-forwards"] === "1";
   const reason = flagGet(flags, "reason") ?? undefined;
   const daysFlag = parseDays(flags);
-  const onlySsids = Boolean(parsed.only && parsed.only.has("ssids"));
+  const only = parsed.only;
+  const onlySsids = Boolean(only && only.has("ssids") && !only.has("networks"));
   const ssidFilters = parsed.ssids;
+  const networkFilters = parsed.networks;
+  const allowReaddress = parsed.flags["allow-readdress"] === "1";
+  const selectiveDeclared =
+    Boolean(only) || ssidFilters.length > 0 || networkFilters.length > 0;
 
   if (blockIp && unblockIp) {
     throw new Error("use only one of --block / --unblock");
@@ -140,9 +154,97 @@ async function main() {
   const stdoutPayload = { site_id: ctx.siteId };
   let overallOk = true;
 
+  const declaredNetworks = Array.isArray(ctx.config.networks) ? ctx.config.networks : [];
+  const runNetworks =
+    Boolean(only && only.has("networks")) ||
+    networkFilters.length > 0 ||
+    (!only && !ssidFilters.length && declaredNetworks.length > 0);
+  if ((Boolean(only && only.has("networks")) || networkFilters.length) && !declaredNetworks.length) {
+    throw new Error("No networks[] entries in config");
+  }
+
+  if (runNetworks && !ipBlockMode && !ruleId) {
+    log(
+      `Network maintain${only && only.has("networks") ? " (--only networks)" : ""}${networkFilters.length ? ` filter=${networkFilters.join(",")}` : ""}`,
+    );
+    const networkApi = createLiveNetworkApi(ctx);
+    const liveNetworks = await fetchLiveNetworkDetails(networkApi, log);
+    const classicNetworks = await networkApi.listClassicNetworks();
+    const integrationClients = await networkApi.listClients();
+    const classicUsers = await networkApi.listClassicUsers();
+    const broadcasts = await networkApi.listBroadcasts();
+    /** @type {Record<string, Record<string, unknown>>} */
+    const references = {};
+    if (prune && !networkFilters.length) {
+      for (const row of liveNetworks) {
+        const id = typeof row.id === "string" ? row.id : "";
+        if (!id) continue;
+        references[id] = await networkApi.getReferences(id);
+      }
+    }
+    const plan = planNetworkSync({
+      declared: declaredNetworks,
+      liveDetails: liveNetworks,
+      classicNetworks,
+      clients: knownClientAddresses(integrationClients, classicUsers),
+      ssids: ssidNetworkRefs(broadcasts),
+      references,
+      controllerAddress: controllerIpv4FromUrl(ctx.base),
+      localAddresses: localIpv4Addresses(),
+      prune: prune && !networkFilters.length,
+      allowReaddress,
+      networkFilters,
+    });
+    log(
+      `Network plan: create=${plan.summary.create} update=${plan.summary.update} delete=${plan.summary.delete} unchanged=${plan.summary.unchanged}`,
+    );
+    const networkResult = await applyNetworkSync(networkApi, plan, {
+      dryRun: reportCtx.dryRun,
+      log,
+    });
+    recordStep(reportCtx, {
+      id: "network-sync",
+      title: "Sync networks",
+      ran: true,
+      ok: networkResult.ok,
+      notes: [
+        `create ${plan.summary.create}, update ${plan.summary.update}, delete ${plan.summary.delete}, unchanged ${plan.summary.unchanged}`,
+        ...networkResult.applied.map((s) => `applied ${s}`),
+        ...networkResult.results.filter((r) => !r.ok).map((r) => `${r.action} ${r.id || r.name}: ${r.error}`),
+      ],
+    });
+    stdoutPayload.network_plan = plan.summary;
+    stdoutPayload.network_results = networkResult.results;
+    stdoutPayload.network_applied = networkResult.applied;
+    if (!networkResult.ok) {
+      overallOk = false;
+      pushWarning(reportCtx, "Network maintain stopped at the first failure");
+      setOutcome(reportCtx, { ok: false, dryRun: reportCtx.dryRun, exitCode: 1 });
+      setStdoutPayload(reportCtx, stdoutPayload);
+      await runOperationReportTail({
+        ctx: reportCtx,
+        clumpRoot,
+        repoRoot: repoRoot(),
+        verb,
+        argv,
+        log,
+        ok: false,
+        payload: reportCtx.stdoutPayload,
+      });
+      log(`${verb}: completed with errors`);
+      process.exitCode = 1;
+      return;
+    }
+  } else if (Boolean(only && only.has("networks")) || networkFilters.length) {
+    throw new Error("Network maintain cannot combine with --block/--unblock/--rule");
+  }
+
   const declaredSsids = Array.isArray(ctx.config.ssids) ? ctx.config.ssids : [];
-  const runSsids = onlySsids || ssidFilters.length > 0 || declaredSsids.length > 0;
-  if ((onlySsids || ssidFilters.length) && !declaredSsids.length) {
+  const runSsids =
+    Boolean(only && only.has("ssids")) ||
+    ssidFilters.length > 0 ||
+    (!only && !networkFilters.length && declaredSsids.length > 0);
+  if ((Boolean(only && only.has("ssids")) || ssidFilters.length) && !declaredSsids.length) {
     throw new Error("No ssids[] entries in config");
   }
 
@@ -158,7 +260,7 @@ async function main() {
       declared: declaredSsids,
       liveDetails,
       networks,
-      prune: prune && (onlySsids || !ruleId),
+      prune: prune && ((only && only.has("ssids") && !only.has("networks")) || !ruleId) && !ssidFilters.length,
       ssidFilters,
       readVaultKey: async (key) => {
         const value = await vault.getSecret(key, { optional: true });
@@ -206,11 +308,11 @@ async function main() {
       process.exitCode = 1;
       return;
     }
-  } else if (onlySsids || ssidFilters.length) {
+  } else if ((only && only.has("ssids")) || ssidFilters.length) {
     throw new Error("SSID maintain cannot combine with --block/--unblock/--rule");
   }
 
-  if (onlySsids || ssidFilters.length) {
+  if (selectiveDeclared) {
     setOutcome(reportCtx, {
       ok: overallOk,
       dryRun: reportCtx.dryRun,

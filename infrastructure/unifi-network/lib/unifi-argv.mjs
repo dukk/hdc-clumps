@@ -8,6 +8,7 @@ export const UNIFI_QUERY_USAGE = [
   "",
   "Flags:",
   "  --ssid <id-or-name>     Limit SSID output to one id or exact name; repeatable",
+  "  --network <id-or-name>  Limit network output to one id or exact name; repeatable",
   "  --export-inventory      Write automated inventory sidecars",
   "  --import-port-forwards  Replace port_forwards[] from the live controller",
   "  --prune                 With --export-inventory, prune stale automated sidecars",
@@ -20,9 +21,13 @@ export const UNIFI_MAINTAIN_USAGE = [
   "",
   "Flags:",
   "  --only ssids            Apply declared ssids[] only (skip port forwards, aliases, IP blocks)",
+  "  --only networks         Apply declared networks[] only",
+  "  --only ssids,networks   Apply networks first, then SSIDs",
   "  --ssid <id-or-name>     Limit SSID maintain to one id or exact name; repeatable",
+  "  --network <id-or-name>  Limit network maintain to one id or exact name; repeatable",
+  "  --allow-readdress       Allow subnet, gateway, or VLAN changes (not on the controller network)",
   "  --dry-run               Plan only; no controller writes",
-  "  --prune                 Delete undeclared live SSIDs / port forwards (never system-managed)",
+  "  --prune                 Delete undeclared live SSIDs / networks / port forwards (never protected)",
   "  --rule <id>             Limit port-forward maintain to one managed rule id",
   "  --skip-port-forwards    Skip port-forward sync",
   "  --skip-client-aliases   Skip client alias sync",
@@ -37,12 +42,13 @@ export const UNIFI_MAINTAIN_USAGE = [
   "  --help, -h              Print this usage and exit",
 ].join("\n");
 
-const QUERY_VALUE_FLAGS = new Set(["ssid"]);
+const QUERY_VALUE_FLAGS = new Set(["ssid", "network"]);
 const QUERY_BOOL_FLAGS = new Set(["export-inventory", "import-port-forwards", "prune", "yes", "help"]);
 
 const MAINTAIN_VALUE_FLAGS = new Set([
   "only",
   "ssid",
+  "network",
   "rule",
   "block",
   "unblock",
@@ -59,6 +65,7 @@ const MAINTAIN_BOOL_FLAGS = new Set([
   "prune-expired",
   "no-report",
   "no-discord-notify",
+  "allow-readdress",
   "help",
 ]);
 
@@ -74,6 +81,8 @@ function parseStrictArgv(argv, valueFlags, boolFlags) {
   const flags = {};
   /** @type {string[]} */
   const ssids = [];
+  /** @type {string[]} */
+  const networks = [];
   let help = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -99,6 +108,7 @@ function parseStrictArgv(argv, valueFlags, boolFlags) {
       } else {
         flags[key] = String(next);
         if (key === "ssid") ssids.push(String(next));
+        if (key === "network") networks.push(String(next));
         i += 1;
       }
       continue;
@@ -114,7 +124,7 @@ function parseStrictArgv(argv, valueFlags, boolFlags) {
     errors.push(`unknown flag --${key}`);
   }
 
-  return { ok: errors.length === 0, help, errors, flags, ssids };
+  return { ok: errors.length === 0, help, errors, flags, ssids, networks };
 }
 
 /**
@@ -138,11 +148,11 @@ export function parseUnifiMaintainArgv(argv) {
       .map((s) => s.trim())
       .filter(Boolean);
     if (!parts.length) {
-      parsed.errors.push("--only needs a section list (ssids)");
+      parsed.errors.push("--only needs a section list (ssids, networks)");
     } else {
       for (const part of parts) {
-        if (part !== "ssids") {
-          parsed.errors.push(`unknown section ${JSON.stringify(part)} (expected ssids)`);
+        if (part !== "ssids" && part !== "networks") {
+          parsed.errors.push(`unknown section ${JSON.stringify(part)} (expected ssids, networks)`);
         }
       }
       only = new Set(parts);

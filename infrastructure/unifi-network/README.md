@@ -1,6 +1,6 @@
 # UniFi Network (`unifi-network`)
 
-Pull sites, clients, networks, Wi-Fi SSIDs, firewall policies, and port forwards from the UniFi Network API. Maintain applies `port_forwards[]` and declared `ssids[]` from config to the controller, optional IP blocks, and optional **client alias** sync for Proxmox guests.
+Pull sites, clients, networks, Wi-Fi SSIDs, firewall policies, and port forwards from the UniFi Network API. Maintain applies declared `networks[]`, `ssids[]`, and `port_forwards[]` from config to the controller, optional IP blocks, and optional **client alias** sync for Proxmox guests.
 
 ## Prerequisites
 
@@ -45,6 +45,48 @@ hdc run infrastructure unifi-network query -- --import-port-forwards --yes
 ```
 
 Replaces `port_forwards[]` in hdc-private `config.json` with the current controller rules (all marked `managed: true`). Imported rules include `destination_ip` (WAN bind address) when the controller provides it.
+
+## Networks
+
+Query lists every live network with the Integration API `id`, VLAN, subnet, gateway, DHCP mode, range, DNS servers, and mDNS membership. Fixed-IP reservations are not shown: Integration API v1 has no reservation read, and classic `rest/user` fixed-IP field names are not confirmed by this clump, fixtures, or official docs.
+
+Maintain matches `networks[]` by `id` (rename is in-place). Without `id`, the exact unique live name is used. A missing network is created only with `create: true`. Omitted fields keep live values. Writes are Integration API read-merge-write and keep unknown fields, including `dhcpGuarding` and IPv6. Undeclared networks are deleted only with `--prune`. The default network, the network that contains the controller address, system-managed networks, and any network still used by an SSID, device, or connected client are never pruned.
+
+Subnet, gateway, and VLAN changes require `--allow-readdress`. A VLAN or subnet change on the network that contains the controller address is refused even with that flag. `controller_base_url` must use a literal IPv4 host for that check. DHCP DNS, range, and mDNS changes do not need the flag. Dry-run lists known clients, the hdc host, and the controller when their current address is on the old subnet and outside the new one. Clients must renew the DHCP lease after subnet, gateway, VLAN, or DHCP changes.
+
+Declared `reservations[]` are validated (MAC, IP inside the subnet, no duplicate MAC or IP) and then refused before any write. A MAC the controller has never seen is not created. Client alias sync still PUTs only `_id` and `name` on `rest/user`, so alias updates cannot clear reservation fields.
+
+mDNS on this API version is the per-network boolean `mdnsForwardingEnabled`. Changing one declared network does not rewrite the others. The site-wide mDNS default is mentioned by the official schema and is not writable through a confirmed endpoint.
+
+```json
+"networks": [
+  {
+    "id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "name": "lan-example",
+    "vlan_id": 20,
+    "subnet": "192.0.2.0/24",
+    "gateway": "192.0.2.1",
+    "dhcp": {
+      "mode": "server",
+      "start": "192.0.2.100",
+      "end": "192.0.2.200",
+      "dns": ["192.0.2.53"]
+    },
+    "mdns": true
+  }
+]
+```
+
+`dhcp.dns` may be an ordered IPv4 list or `"automatic"`.
+
+```bash
+hdc run infrastructure unifi-network query -- --network aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee
+hdc run infrastructure unifi-network maintain -- --dry-run --only networks --network aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee
+hdc run infrastructure unifi-network maintain -- --only networks --network aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee
+hdc run infrastructure unifi-network maintain -- --dry-run --only ssids,networks
+```
+
+`--only networks` skips SSID, port-forward, IP-block, and client-alias maintain. `--only ssids,networks` applies networks first, then SSIDs. `--network` is repeatable and fails if it matches nothing. A full maintain with `networks[]` present also syncs networks before SSIDs, then continues with port forwards and aliases.
 
 ## Wi-Fi SSIDs
 
@@ -112,9 +154,9 @@ Use `any` only when a single public IP or intentionally binding to all WAN addre
 
 ## Common flags
 
-**query:** `--export-inventory`, `--import-port-forwards`, `--prune` (with export-inventory only), `--yes` (skip confirmation), `--ssid <id-or-name>` (repeatable), `--help`
+**query:** `--export-inventory`, `--import-port-forwards`, `--prune` (with export-inventory only), `--yes` (skip confirmation), `--ssid <id-or-name>` (repeatable), `--network <id-or-name>` (repeatable), `--help`
 
-**maintain:** `--dry-run`, `--prune` (delete live rules / undeclared SSIDs not in config), `--rule <id>`, `--only ssids`, `--ssid <id-or-name>` (repeatable), `--skip-client-aliases`, `--skip-port-forwards`, `--no-report`, `--report <path>`, `--help`
+**maintain:** `--dry-run`, `--prune` (delete live rules / undeclared SSIDs / undeclared networks not in config), `--rule <id>`, `--only ssids`, `--only networks`, `--only ssids,networks`, `--ssid <id-or-name>` (repeatable), `--network <id-or-name>` (repeatable), `--allow-readdress`, `--skip-client-aliases`, `--skip-port-forwards`, `--no-report`, `--report <path>`, `--help`
 
 ## Related
 
