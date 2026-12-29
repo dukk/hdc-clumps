@@ -3,6 +3,7 @@
  * Re-sync BIND zone files on primary, named options on all nodes, verify SOA on secondary.
  *
  * Usage: hdc run service bind maintain -- [--skip-admin-user] [--skip-clamav] [--skip-guest-agent] [--skip-apt] [--skip-disk-resize] [--skip-log-purge]
+ *        hdc run service bind maintain -- --only record --zone <zone> --name <owner> [--dry-run]
  */
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,6 +11,11 @@ import { stderr as errout } from "node:process";
 
 import { repoRoot } from "hdc/cli/paths.mjs";
 import { parseArgvFlags, flagGet } from "hdc/package/parse-argv-flags.mjs";
+import {
+  BIND_MAINTAIN_USAGE,
+  parseBindMaintainArgv,
+} from "hdc/package/bind-maintain-argv.mjs";
+import { runBindRecordMaintain } from "hdc/package/bind-record-maintain.mjs";
 import {
   bindGlobalSettings,
   normalizeBindConfig,
@@ -67,6 +73,28 @@ function sshTarget(deployment, defaultHost) {
 }
 
 async function main() {
+  const parsedArgv = parseBindMaintainArgv(process.argv.slice(2));
+  if (parsedArgv.help) {
+    errout.write(`${BIND_MAINTAIN_USAGE}\n`);
+    process.exitCode = 0;
+    return;
+  }
+  if (!parsedArgv.ok) {
+    for (const err of parsedArgv.errors) {
+      errout.write(`[hdc] ${target} ${verb}: ${err}\n`);
+    }
+    process.stdout.write(
+      `${JSON.stringify({ ok: false, target, verb, message: parsedArgv.errors.join("; ") }, null, 2)}\n`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+
+  if (parsedArgv.onlyRecord) {
+    await runRecordOnlyMaintain(parsedArgv);
+    return;
+  }
+
   errout.write(`[hdc] ${target} ${verb}: BIND zone sync and SOA check (stderr log; JSON on stdout).\n`);
 
   const cfg = ensurePackageConfig().data;
@@ -343,6 +371,84 @@ async function main() {
   });
   process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
   process.exitCode = ok ? 0 : 1;
+}
+
+/**
+ * @param {ReturnType<typeof parseBindMaintainArgv>} parsedArgv
+ */
+async function runRecordOnlyMaintain(parsedArgv) {
+  errout.write(
+    `[hdc] ${target} ${verb}: update one DNS owner` +
+      `${parsedArgv.dryRun ? " (dry-run, no writes)" : ""} (stderr log; JSON on stdout).\n`,
+  );
+  const cfg = ensurePackageConfig().data;
+  errout.write(`[hdc] ${target} ${verb}: config source ${ensurePackageConfig().source}\n`);
+  const normalized = normalizeBindConfig(cfg);
+  const global = bindGlobalSettings(normalized);
+  const deployments = resolveBindDeployments(cfg, parsedArgv.flags);
+  const primary = deployments.find((d) => d.role === "primary");
+  const secondary = deployments.find((d) => d.role === "secondary");
+  if (!primary) throw new Error("bind config has no primary deployment");
+
+  const apex =
+    typeof global.hostmaster === "string" && global.hostmaster.includes(".")
+      ? global.hostmaster.replace(/^[^.]+\./, "").replace(/\.$/, "")
+      : "hdc.example.invalid";
+  const ns = {
+    primaryNs: `bind-a.${apex}.`,
+    secondaryNs: `bind-b.${apex}.`,
+    primaryIp: global.primaryIp,
+    secondaryIp: global.secondaryIp,
+    hostmaster: global.hostmaster,
+  };
+
+  const { user: pUser, host: pHost } = sshTarget(primary, global.primaryIp);
+  errout.write(`[hdc] ${target} ${verb}: primary SSH ${pUser}@${pHost} (from config)\n`);
+  const primaryExec = createConfigureExec("ssh", { user: pUser, host: pHost });
+  let secondaryExec = null;
+  if (secondary) {
+    const { user: sUser, host: sHost } = sshTarget(secondary, global.secondaryIp);
+    errout.write(`[hdc] ${target} ${verb}: secondary SSH ${sUser}@${sHost} (from config)\n`);
+    secondaryExec = createConfigureExec("ssh", { user: sUser, host: sHost });
+  }
+
+  try {
+    const result = await runBindRecordMaintain({
+      primaryExec,
+      secondaryExec: secondaryExec ?? undefined,
+      zone: parsedArgv.zone,
+      name: parsedArgv.name,
+      zoneIds: global.zoneIds,
+      zoneDefinitions: global.zoneDefinitions,
+      ns,
+      repoRoot: root,
+      dryRun: parsedArgv.dryRun,
+      log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+    });
+    const payload = { ok: true, target, verb, ...result };
+    if (!parsedArgv.dryRun) {
+      runOperationReportTail({
+        clumpRoot,
+        repoRoot: root,
+        verb,
+        argv: process.argv.slice(2),
+        payload,
+        ok: true,
+        log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+        extraSections: bindReportExtraSections,
+      });
+    }
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    process.exitCode = 0;
+  } catch (e) {
+    const err = /** @type {Error & { primaryUpdated?: boolean }} */ (e);
+    const msg = String(err.message || e);
+    errout.write(`[hdc] ${target} ${verb}: ${msg}\n`);
+    process.stdout.write(
+      `${JSON.stringify({ ok: false, target, verb, message: msg, primary_updated: err.primaryUpdated === true }, null, 2)}\n`,
+    );
+    process.exitCode = 1;
+  }
 }
 
 main().catch((e) => {

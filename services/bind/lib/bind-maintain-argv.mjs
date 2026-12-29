@@ -1,0 +1,172 @@
+/**
+ * Strict argv for bind maintain.
+ * Unknown flags fail before any host call. Full maintain --dry-run is refused.
+ */
+
+export const BIND_MAINTAIN_ONLY_VALUES = Object.freeze(["record"]);
+
+const VALUE_FLAGS = new Set([
+  "instance",
+  "system-id",
+  "system_id",
+  "report",
+  "only",
+  "zone",
+  "name",
+  "clamav-profile",
+  "clamav_profile",
+]);
+
+const BOOLEAN_FLAGS = new Set([
+  "dry-run",
+  "dry_run",
+  "skip-guest-agent",
+  "skip_guest_agent",
+  "skip-apt",
+  "skip_apt",
+  "skip-disk-resize",
+  "skip_disk_resize",
+  "skip-log-purge",
+  "skip_log_purge",
+  "skip-admin-user",
+  "skip_admin_user",
+  "skip-admin-ssh-keys",
+  "skip_admin_ssh_keys",
+  "skip-hdc-user",
+  "skip_hdc_user",
+  "skip-hdc-ssh-keys",
+  "skip_hdc_ssh_keys",
+  "skip-clamav",
+  "skip_clamav",
+  "skip-clamav-scan",
+  "skip_clamav_scan",
+  "skip-unattended-upgrades",
+  "skip_unattended_upgrades",
+  "skip-mail-relay",
+  "skip_mail_relay",
+  "skip-crowdsec-agent",
+  "skip_crowdsec_agent",
+  "skip-wazuh-agent",
+  "skip_wazuh_agent",
+  "skip-disable-root",
+  "skip_disable_root",
+  "skip-startup",
+  "skip_startup",
+  "skip-guest-tags",
+  "skip_guest_tags",
+  "skip-resources",
+  "skip_resources",
+  "no-reboot",
+  "no_reboot",
+  "reboot",
+  "no-report",
+  "no_report",
+  "help",
+]);
+
+export const BIND_MAINTAIN_USAGE = [
+  "Usage: hdc run service bind maintain -- [flags]",
+  "",
+  "Flags:",
+  "  --only record --zone <zone> --name <owner>",
+  "                               Update one DNS owner on the live primary.",
+  "                               Skips options, dnscrypt, other zones, log purge,",
+  "                               guest agent, disk resize, guest setup, and passwords.",
+  "  --dry-run                    With --only record, print the owner diff and write nothing.",
+  "                               Without --only, maintain exits before any host call.",
+  "  --instance <letter>          Limit full maintain to one instance",
+  "  --skip-guest-agent           Skip QEMU guest agent ensure",
+  "  --skip-disk-resize           Skip root disk grow",
+  "  --skip-log-purge             Skip log-purge cron",
+  "  --skip-admin-user            Skip local admin user baseline",
+  "  --skip-clamav                Skip ClamAV baseline",
+  "  --no-report                  Do not write an operation report",
+  "  --report <path>              Override the operation report path",
+  "  --help, -h                   Print this usage and exit",
+].join("\n");
+
+export const FULL_MAINTAIN_DRY_RUN_REFUSAL =
+  "--dry-run writes nothing only with --only record --zone <zone> --name <owner>. A full maintain rewrites every zone, named options, and dnscrypt-proxy, then runs guest setup that resets passwords.";
+
+/**
+ * @param {string[]} argv
+ */
+export function parseBindMaintainArgv(argv) {
+  /** @type {string[]} */
+  const errors = [];
+  /** @type {Record<string, string>} */
+  const flags = {};
+  let help = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = String(argv[i]);
+    if (a === "--") continue;
+    if (a === "-h" || a === "--help") {
+      help = true;
+      flags.help = "1";
+      continue;
+    }
+    if (!a.startsWith("--")) {
+      errors.push(`unexpected argument ${JSON.stringify(a)}`);
+      continue;
+    }
+    const key = a.slice(2);
+    if (key.includes("=")) {
+      errors.push(`use --${key.split("=")[0]} <value> instead of ${JSON.stringify(a)}`);
+      continue;
+    }
+    const next = argv[i + 1];
+    const hasValue = next !== undefined && !String(next).startsWith("-");
+    if (VALUE_FLAGS.has(key)) {
+      if (!hasValue || String(next).trim() === "") errors.push(`--${key} needs a value`);
+      else {
+        flags[key] = String(next);
+        i += 1;
+      }
+      continue;
+    }
+    if (BOOLEAN_FLAGS.has(key)) {
+      if (hasValue) {
+        errors.push(`--${key} takes no value`);
+        i += 1;
+      }
+      flags[key] = "1";
+      continue;
+    }
+    errors.push(`unknown flag --${key}`);
+  }
+
+  const dryRun = flags["dry-run"] !== undefined || flags.dry_run !== undefined;
+  const onlyRaw = flags.only;
+  let onlyRecord = false;
+  if (onlyRaw !== undefined) {
+    const only = String(onlyRaw).trim().toLowerCase();
+    if (!BIND_MAINTAIN_ONLY_VALUES.includes(only)) {
+      errors.push(`unsupported --only value ${JSON.stringify(onlyRaw)} (supported: record)`);
+    } else {
+      onlyRecord = true;
+    }
+  }
+
+  if (onlyRecord) {
+    if (!flags.zone || !String(flags.zone).trim()) errors.push("--only record requires --zone");
+    if (!flags.name || !String(flags.name).trim()) errors.push("--only record requires --name");
+  } else if (flags.zone !== undefined || flags.name !== undefined) {
+    errors.push("--zone and --name require --only record");
+  }
+
+  if (dryRun && !onlyRecord && errors.length === 0) {
+    errors.push(FULL_MAINTAIN_DRY_RUN_REFUSAL);
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    flags,
+    help,
+    dryRun,
+    onlyRecord,
+    zone: flags.zone ? String(flags.zone).trim() : "",
+    name: flags.name ? String(flags.name).trim() : "",
+  };
+}

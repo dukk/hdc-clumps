@@ -1,0 +1,292 @@
+import { spawnSync } from "node:child_process";
+import { describe, expect, it } from "vitest";
+import { runBindRecordMaintain } from "./bind-record-maintain.mjs";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ZONE = "example.invalid";
+const LIVE = `$TTL 3600
+@ IN SOA ns.example.invalid. hostmaster.example.invalid. (
+  2026010101 ; serial
+  3600
+  1800
+  604800
+  86400 )
+@ IN NS ns.example.invalid.
+ns IN A 192.0.2.2
+intranet 3600 IN A 192.0.2.50
+projects 3600 IN CNAME waf.example.invalid.
+other 3600 IN A 192.0.2.9
+`;
+
+const ns = {
+  primaryNs: "bind-a.hdc.example.invalid.",
+  secondaryNs: "bind-b.hdc.example.invalid.",
+  primaryIp: "192.0.2.2",
+  secondaryIp: "192.0.2.3",
+  hostmaster: "hostmaster.hdc.example.invalid",
+};
+
+const zoneDefinitions = {
+  [ZONE]: {
+    zone_type: "forward",
+    records: [
+      { type: "NS", name: "projects", data: "elly.ns.cloudflare.com.", ttl: 3600 },
+      { type: "NS", name: "projects", data: "rodrigo.ns.cloudflare.com.", ttl: 3600 },
+    ],
+  },
+};
+
+/**
+ * In-memory SSH stand-in. Records every command so tests can prove skipped steps.
+ * @param {object} [opts]
+ */
+function fakeHost(opts = {}) {
+  /** @type {Record<string, string>} */
+  const files = {
+    "/var/lib/bind/zones/example_invalid.zone": opts.zoneText ?? LIVE,
+  };
+  if (opts.journal) files["/var/lib/bind/zones/example_invalid.zone.jnl"] = "journal";
+  /** @type {string[]} */
+  const commands = [];
+  let serial = opts.serial ?? "2026010101";
+  let frozen = false;
+  let reloadAttempts = 0;
+  const records = opts.records ?? ["waf.example.invalid."];
+  const host = {
+    label: opts.label ?? "fake",
+    commands,
+    files,
+    get serial() {
+      return serial;
+    },
+    setSerial(v) {
+      serial = v;
+    },
+    run(cmd) {
+      commands.push(cmd);
+      if (opts.failReload && /rndc (reload|thaw)/.test(cmd) && !cmd.includes("freeze")) {
+        reloadAttempts += 1;
+        if (reloadAttempts === 1) {
+          return { status: 1, stdout: "", stderr: "reload failed" };
+        }
+      }
+      if (cmd.includes("FILE_OK") || cmd.includes("JNL_")) {
+        const path = "/var/lib/bind/zones/example_invalid.zone";
+        const jnl = `${path}.jnl`;
+        const out = [
+          files[path] != null ? "FILE_OK" : "FILE_MISSING",
+          files[jnl] != null ? "JNL_YES" : "JNL_NO",
+          "bind:bind 644",
+        ].join("\n");
+        return { status: 0, stdout: out, stderr: "" };
+      }
+      if (cmd.startsWith("rndc zonestatus")) {
+        return {
+          status: 0,
+          stdout: opts.dynamic ? "type: master\ndynamic: yes\n" : "type: master\n",
+          stderr: "",
+        };
+      }
+      if (cmd.startsWith("cat ")) {
+        const path = cmd.match(/cat '([^']+)'/)?.[1];
+        return { status: 0, stdout: files[path] ?? "", stderr: "" };
+      }
+      if (cmd.startsWith("named-journalprint")) {
+        return { status: 0, stdout: opts.journalPending ? "pending update\n" : "", stderr: "" };
+      }
+      if (cmd.startsWith("rndc freeze")) {
+        frozen = true;
+        delete files["/var/lib/bind/zones/example_invalid.zone.jnl"];
+        return { status: 0, stdout: "frozen\n", stderr: "" };
+      }
+      if (cmd.startsWith("rndc thaw") || cmd.startsWith("rndc reload")) {
+        frozen = false;
+        const text = files["/var/lib/bind/zones/example_invalid.zone"] ?? "";
+        const m =
+          text.match(/SOA[\s\S]*?\(\s*(\d+)/i) ||
+          text.match(/SOA\s+\S+\s+\S+\s+(\d+)/i);
+        if (m) serial = m[1];
+        return { status: 0, stdout: "ok\n", stderr: "" };
+      }
+      if (cmd.includes("base64 -d >")) {
+        const b64 = cmd.match(/echo '([^']+)'/)?.[1] ?? "";
+        const path = cmd.match(/> '([^']+)'/)?.[1];
+        files[path] = Buffer.from(b64, "base64").toString("utf8");
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.startsWith("named-checkzone")) {
+        const dump = cmd.includes(" -D ");
+        const path = cmd.match(/'([^']+)'\s*$/)?.[1];
+        const text = path ? files[path] ?? "" : "";
+        const r = spawnSync("named-checkzone", dump ? ["-D", ZONE, "-"] : [ZONE, "-"], {
+          input: text,
+          encoding: "utf8",
+        });
+        return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+      }
+      if (cmd.startsWith("cp -a ")) {
+        const m = cmd.match(/cp -a '([^']+)' '([^']+)'/);
+        if (m) files[m[2]] = files[m[1]];
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("mv -f ")) {
+        const m = cmd.match(/mv -f '([^']+)' '([^']+)'/);
+        if (m) {
+          files[m[2]] = files[m[1]];
+          delete files[m[1]];
+        }
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.startsWith("rm -f ")) {
+        const path = cmd.match(/rm -f '([^']+)'/)?.[1];
+        if (path) delete files[path];
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("dig +short SOA")) {
+        return {
+          status: 0,
+          stdout: `ns.example.invalid. hostmaster.example.invalid. ${serial} 3600 1800 604800 86400\n`,
+          stderr: "",
+        };
+      }
+      if (cmd.includes("dig +short") && cmd.includes(" NS ")) {
+        const current = files["/var/lib/bind/zones/example_invalid.zone"] ?? "";
+        const nsLines = [...current.matchAll(/projects\s+\d+\s+IN\s+NS\s+(\S+)/g)].map((m) => m[1]);
+        return { status: 0, stdout: `${(nsLines.length ? nsLines : records).join("\n")}\n`, stderr: "" };
+      }
+      if (cmd.includes("if [ -f ")) {
+        const m = cmd.match(/if \[ -f '([^']+)' \]/);
+        if (m && files[m[1]] != null) {
+          const dest = cmd.match(/cp -a '([^']+)' '([^']+)'/);
+          if (dest) files[dest[2]] = files[dest[1]];
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        return { status: 1, stdout: "missing-backup", stderr: "" };
+      }
+      return { status: 0, stdout: "", stderr: "" };
+    },
+  };
+  return host;
+}
+
+function baseOpts(primary, secondary) {
+  return {
+    primaryExec: primary,
+    secondaryExec: secondary,
+    zone: ZONE,
+    name: "projects",
+    zoneIds: [ZONE],
+    zoneDefinitions,
+    ns,
+    dateSerial: "2026122901",
+    secondaryWaitMs: 20,
+    secondaryIntervalMs: 5,
+    nowStamp: () => "TESTSTAMP",
+    log: () => {},
+  };
+}
+
+describe("bind-record-maintain", () => {
+  it("dry-run writes nothing and prints before/after", async () => {
+    const primary = fakeHost({ dynamic: true });
+    const logs = [];
+    const result = await runBindRecordMaintain({
+      ...baseOpts(primary, fakeHost({ label: "sec" })),
+      dryRun: true,
+      log: (line) => logs.push(line),
+    });
+    expect(result.ok).toBe(true);
+    expect(result.dry_run).toBe(true);
+    expect(result.changed).toBe(true);
+    expect(logs.join("\n")).toMatch(/before:/);
+    expect(logs.join("\n")).toMatch(/after:/);
+    expect(logs.join("\n")).toMatch(/wrote nothing/);
+    const writes = primary.commands.filter((c) =>
+      /rndc freeze|rndc thaw|rndc reload|base64 -d|mv -f|cp -a|rm -f|> /.test(c),
+    );
+    expect(writes).toEqual([]);
+    expect(primary.files["/var/lib/bind/zones/example_invalid.zone"]).toBe(LIVE);
+  });
+
+  it("updates only the owner, bumps serial, and waits for the secondary", async () => {
+    const primary = fakeHost({ dynamic: true, journal: true });
+    const secondary = fakeHost({ label: "secondary", serial: "2026010101" });
+    const origRun = secondary.run.bind(secondary);
+    secondary.run = (cmd) => {
+      if (cmd.includes("dig +short")) {
+        secondary.setSerial(primary.serial);
+        secondary.files["/var/lib/bind/zones/example_invalid.zone"] =
+          primary.files["/var/lib/bind/zones/example_invalid.zone"];
+      }
+      return origRun(cmd);
+    };
+    const result = await runBindRecordMaintain(baseOpts(primary, secondary));
+    expect(result.ok).toBe(true);
+    expect(result.changed).toBe(true);
+    expect(result.new_serial).toBe("2026122901");
+    const text = primary.files["/var/lib/bind/zones/example_invalid.zone"];
+    expect(text).toContain("elly.ns.cloudflare.com.");
+    expect(text).toContain("intranet 3600 IN A 192.0.2.50");
+    expect(text).toContain("other 3600 IN A 192.0.2.9");
+    expect(text).not.toContain("CNAME waf.example.invalid.");
+    expect(primary.commands.some((c) => c.startsWith("rndc freeze"))).toBe(true);
+    expect(primary.commands.some((c) => c.startsWith("rndc thaw"))).toBe(true);
+    expect(primary.commands.some((c) => /guest|dnscrypt|apt-get|clamav|passwd|resize/.test(c))).toBe(false);
+  });
+
+  it("leaves the serial unchanged when live records already match", async () => {
+    const matching = LIVE.replace(
+      "projects 3600 IN CNAME waf.example.invalid.",
+      "projects 3600 IN NS elly.ns.cloudflare.com.\nprojects 3600 IN NS rodrigo.ns.cloudflare.com.",
+    );
+    const primary = fakeHost({ zoneText: matching, dynamic: true });
+    const result = await runBindRecordMaintain(baseOpts(primary, null));
+    expect(result.ok).toBe(true);
+    expect(result.changed).toBe(false);
+    expect(result.new_serial).toBe("2026010101");
+    expect(primary.files["/var/lib/bind/zones/example_invalid.zone"]).toBe(matching);
+    expect(primary.commands.some((c) => /base64 -d|mv -f/.test(c))).toBe(false);
+  });
+
+  it("refuses dry-run when the journal has pending updates", async () => {
+    const primary = fakeHost({ journal: true, journalPending: true, dynamic: true });
+    await expect(
+      runBindRecordMaintain({ ...baseOpts(primary, null), dryRun: true }),
+    ).rejects.toThrow(/journal with pending updates/);
+    expect(primary.commands.some((c) => /rndc freeze|base64 -d|mv -f/.test(c))).toBe(false);
+  });
+
+  it("rolls back when reload fails and reports whether rollback worked", async () => {
+    const primary = fakeHost({ failReload: true });
+    await expect(runBindRecordMaintain(baseOpts(primary, null))).rejects.toThrow(/rollback succeeded/);
+    expect(primary.files["/var/lib/bind/zones/example_invalid.zone"]).toContain("2026010101");
+    expect(primary.files["/var/lib/bind/zones/example_invalid.zone"]).toContain("CNAME waf.example.invalid.");
+  });
+
+  it("fails when the secondary lags and does not roll back the primary", async () => {
+    const primary = fakeHost();
+    const secondary = fakeHost({ label: "secondary", serial: "2026010101" });
+    await expect(runBindRecordMaintain(baseOpts(primary, secondary))).rejects.toThrow(
+      /primary is already updated/,
+    );
+    expect(primary.files["/var/lib/bind/zones/example_invalid.zone"]).toContain("2026122901");
+    expect(primary.files["/var/lib/bind/zones/example_invalid.zone"]).toContain("elly.ns.cloudflare.com.");
+  });
+
+  it("record mode source skips full-maintain steps", () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const src = readFileSync(join(here, "../maintain/run.mjs"), "utf8");
+    const recordFn = src.slice(src.indexOf("async function runRecordOnlyMaintain"));
+    expect(recordFn).toContain("runBindRecordMaintain");
+    expect(recordFn).not.toContain("ensureGuestLinuxBaseline");
+    expect(recordFn).not.toContain("syncNamedOptions");
+    expect(recordFn).not.toContain("syncPrimaryZoneFiles");
+    expect(recordFn).not.toContain("syncDnscryptProxyOdoh");
+    expect(recordFn).not.toContain("ensureBindLogPurgeSchedule");
+    expect(recordFn).not.toContain("syncQemuRootfsOnMaintain");
+    expect(recordFn).not.toContain("ensureQemuGuestAgentForDeploymentMaintain");
+    expect(recordFn).not.toContain("vaultAccess.unlock");
+  });
+});
