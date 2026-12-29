@@ -15,7 +15,11 @@ function makeVault(secrets = {}) {
     store,
     unlock: vi.fn(async () => "pass"),
     readSecrets: vi.fn(async () => ({ ...store })),
+    getSecret: vi.fn(async (key) => store[key] ?? ""),
     setSecret: vi.fn(async (key, value) => {
+      store[key] = value;
+    }),
+    setSecretConfirmed: vi.fn(async (key, value) => {
       store[key] = value;
     }),
   };
@@ -46,7 +50,7 @@ describe("resolveBindTsigSecret", () => {
     const log = vi.fn();
     const secret = await resolveBindTsigSecret({ cfg, global, vault, log });
     expect(secret).toBe("from-config==");
-    expect(vault.setSecret).toHaveBeenCalledWith("HDC_BIND_TSIG_KEY", "from-config==");
+    expect(vault.setSecretConfirmed).toHaveBeenCalledWith("HDC_BIND_TSIG_KEY", "from-config==");
     expect(log.mock.calls.map((c) => String(c[0])).join("\n")).not.toContain("from-config==");
   });
 
@@ -59,7 +63,7 @@ describe("resolveBindTsigSecret", () => {
       log: () => {},
     });
     expect(Buffer.from(secret, "base64").length).toBe(32);
-    expect(vault.setSecret).toHaveBeenCalledWith("HDC_BIND_TSIG_KEY", secret);
+    expect(vault.setSecretConfirmed).toHaveBeenCalledWith("HDC_BIND_TSIG_KEY", secret);
   });
 
   it("refuses --regenerate-tsig", async () => {

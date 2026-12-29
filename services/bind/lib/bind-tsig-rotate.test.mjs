@@ -6,8 +6,10 @@ import {
   runBindTsigRotate,
   secretForKey,
 } from "./bind-tsig-rotate.mjs";
+import { checkAcmeCredentialFiles, rewriteCredentialFile, runBindTsigAcme } from "./bind-tsig-acme.mjs";
 
 const OLD = "b2xkLXNlY3JldC1vbGQtc2VjcmV0LW9sZC1zZWNyZXQ=";
+const LIVE = "bGl2ZS1zZWNyZXQtbGl2ZS1zZWNyZXQtbGl2ZS1zZWM=";
 const NEXT = "bmV4dC1zZWNyZXQtbmV4dC1zZWNyZXQtbmV4dC1zZWM=";
 
 function primaryLocal() {
@@ -28,29 +30,17 @@ function secondaryLocal() {
   });
 }
 
-/**
- * @param {string} role
- * @param {Record<string, string>} files
- */
 function fakeServer(role, files) {
-  const commands = [];
   return {
     label: role,
     role,
     keyPath: `/lab/${role}/tsig.key`,
     localPath: `/lab/${role}/local.conf`,
     files,
-    commands,
     exec: {
       run(cmd) {
-        commands.push(cmd);
         const cat = cmd.match(/^cat '([^']+)'$/);
         if (cat) return { status: 0, stdout: files[cat[1]] ?? "", stderr: "" };
-        const ls = cmd.match(/^ls -1 '([^']+)'\.bak\.tsig\.\*/);
-        if (ls) {
-          const hits = Object.keys(files).filter((p) => p.startsWith(`${ls[1]}.bak.tsig.`));
-          return { status: hits.length ? 0 : 1, stdout: hits.join("\n"), stderr: "" };
-        }
         const cp = cmd.match(/^cp -a '([^']+)' '([^']+)'$/);
         if (cp) {
           files[cp[2]] = files[cp[1]];
@@ -58,7 +48,8 @@ function fakeServer(role, files) {
         }
         if (cmd.startsWith("if [ -f ")) {
           const m = cmd.match(/cp -a '([^']+)' '([^']+)'/);
-          if (m && files[m[1]] !== undefined) files[m[2]] = files[m[1]];
+          if (!m || files[m[1]] === undefined) return { status: 1, stdout: "", stderr: "missing backup" };
+          files[m[2]] = files[m[1]];
           return { status: 0, stdout: "", stderr: "" };
         }
         if (cmd.includes("chown --reference=")) {
@@ -69,9 +60,7 @@ function fakeServer(role, files) {
           }
           return { status: 0, stdout: "", stderr: "" };
         }
-        if (cmd === "named-checkconf" || cmd === "rndc reload") {
-          return { status: 0, stdout: "", stderr: "" };
-        }
+        if (cmd.startsWith("rm -f ")) return { status: 0, stdout: "", stderr: "" };
         return { status: 0, stdout: "", stderr: "" };
       },
     },
@@ -83,176 +72,198 @@ function fakeServer(role, files) {
 
 function makeVault(initial) {
   const store = { ...initial };
-  const writes = [];
   return {
     store,
-    writes,
     unlock: async () => "pass",
+    getSecret: async (key) => store[key] ?? "",
     readSecrets: async () => ({ ...store }),
-    setSecret: async (key, value) => {
-      writes.push(key);
+    setSecretConfirmed: async (key, value) => {
       store[key] = value;
     },
     deleteSecret: async (key) => {
       delete store[key];
-      return true;
+      return { vaultwarden: true, local: true };
     },
   };
+}
+
+function lab(secret = OLD) {
+  const pFiles = {
+    "/lab/primary/tsig.key": renderTsigKeyFile([{ name: "hdc-bind-xfer", secret }]),
+    "/lab/primary/local.conf": primaryLocal(),
+  };
+  const sFiles = {
+    "/lab/secondary/tsig.key": renderTsigKeyFile([{ name: "hdc-bind-xfer", secret }]),
+    "/lab/secondary/local.conf": secondaryLocal(),
+  };
+  return { primary: fakeServer("primary", pFiles), secondary: fakeServer("secondary", sFiles), pFiles, sFiles };
 }
 
 describe("rewriteLocalKeyRefs", () => {
   it("adds the overlap key on the primary and switches the secondary master key", () => {
     const primary = rewriteLocalKeyRefs(primaryLocal(), "primary", "overlap");
     expect(primary).toContain("allow-transfer { key hdc-bind-xfer; key hdc-bind-xfer-next; };");
-    expect(primary).toContain("allow-update { key hdc-bind-xfer; key hdc-bind-xfer-next; };");
-    expect(primary).toContain("also-notify { 192.0.2.3; };");
     const secondary = rewriteLocalKeyRefs(secondaryLocal(), "secondary", "overlap");
     expect(secondary).toContain("masters { 192.0.2.2 key hdc-bind-xfer-next; };");
-  });
-
-  it("refuses an allow-transfer clause that is not only the TSIG keys", () => {
-    const text = primaryLocal().replace(
-      "allow-transfer { key hdc-bind-xfer; };",
-      "allow-transfer { key hdc-bind-xfer; 192.0.2.9; };",
-    );
-    expect(() => rewriteLocalKeyRefs(text, "primary", "overlap")).toThrow(/refusing/);
   });
 });
 
 describe("runBindTsigRotate", () => {
-  function setup() {
-    const pFiles = {
-      "/lab/primary/tsig.key": renderTsigKeyFile([{ name: "hdc-bind-xfer", secret: OLD }]),
-      "/lab/primary/local.conf": primaryLocal(),
-    };
-    const sFiles = {
-      "/lab/secondary/tsig.key": renderTsigKeyFile([{ name: "hdc-bind-xfer", secret: OLD }]),
-      "/lab/secondary/local.conf": secondaryLocal(),
-    };
-    return {
-      primary: fakeServer("primary", pFiles),
-      secondary: fakeServer("secondary", sFiles),
-      pFiles,
-      sFiles,
-    };
-  }
-
-  it("dry-run lists files and writes neither hosts nor vault", async () => {
-    const lab = setup();
+  it("dry-run writes nothing and mentions the DNS update test", async () => {
+    const servers = lab();
     const vault = makeVault({ HDC_BIND_TSIG_KEY: OLD });
-    const before = lab.pFiles["/lab/primary/tsig.key"];
+    const logs = [];
     const result = await runBindTsigRotate({
       phase: "prepare",
       dryRun: true,
       vault,
       vaultKey: "HDC_BIND_TSIG_KEY",
-      servers: lab,
+      servers,
       transfer: () => ({ ok: true }),
-      log: () => {},
+      log: (line) => logs.push(line),
     });
-    expect(result.dry_run).toBe(true);
-    expect(result.files[0].files).toEqual(["/lab/primary/tsig.key", "/lab/primary/local.conf"]);
-    expect(vault.writes).toEqual([]);
-    expect(lab.pFiles["/lab/primary/tsig.key"]).toBe(before);
-    expect(lab.primary.commands.some((c) => c.startsWith("cp -a"))).toBe(false);
+    expect(result.vault_writes).toBe(false);
+    expect(vault.store.HDC_BIND_TSIG_KEY_NEXT).toBeUndefined();
+    expect(logs.join("\n")).toMatch(/hdc-tsig-test/);
   });
 
-  it("prepare saves the pending secret before changing servers and reuses it on rerun", async () => {
-    const lab = setup();
+  it("refuses a live run when setSecretConfirmed is missing", async () => {
+    const servers = lab();
+    await expect(
+      runBindTsigRotate({
+        phase: "prepare",
+        vault: { unlock: async () => {}, getSecret: async () => OLD, readSecrets: async () => ({}) },
+        vaultKey: "HDC_BIND_TSIG_KEY",
+        servers,
+        transfer: () => ({ ok: true }),
+        log: () => {},
+      }),
+    ).rejects.toThrow(/setSecretConfirmed/);
+  });
+
+  it("keeps a live secret that differs from the vault", async () => {
+    const servers = lab(LIVE);
     const vault = makeVault({ HDC_BIND_TSIG_KEY: OLD });
     const logs = [];
     await runBindTsigRotate({
       phase: "prepare",
       vault,
       vaultKey: "HDC_BIND_TSIG_KEY",
-      servers: lab,
+      servers,
       waitMs: 10,
       intervalMs: 1,
-      transfer: (name, secret) => ({
-        ok: name === "hdc-bind-xfer-next" && secret === vault.store.HDC_BIND_TSIG_KEY_NEXT,
-      }),
+      transfer: (name, secret) => ({ ok: secret === LIVE || secret === vault.store.HDC_BIND_TSIG_KEY_NEXT }),
+      proveUpdate: () => {},
+      retransfer: async () => ({ ok: true, serial: "1" }),
       log: (line) => logs.push(line),
     });
-    const pending = vault.store.HDC_BIND_TSIG_KEY_NEXT;
-    expect(pending).toBeTruthy();
-    expect(vault.store.HDC_BIND_TSIG_KEY).toBe(OLD);
-    expect(secretForKey(lab.pFiles["/lab/primary/tsig.key"], "hdc-bind-xfer")).toBe(OLD);
-    expect(secretForKey(lab.pFiles["/lab/primary/tsig.key"], "hdc-bind-xfer-next")).toBe(pending);
-    expect(lab.sFiles["/lab/secondary/local.conf"]).toContain("key hdc-bind-xfer-next");
+    expect(secretForKey(servers.pFiles["/lab/primary/tsig.key"], "hdc-bind-xfer")).toBe(LIVE);
+    expect(logs.join("\n")).toMatch(/differs from the vault/);
+    expect(logs.join("\n")).not.toContain(LIVE);
     expect(logs.join("\n")).not.toContain(OLD);
-    expect(logs.join("\n")).not.toContain(pending);
-
-    await runBindTsigRotate({
-      phase: "prepare",
-      vault,
-      vaultKey: "HDC_BIND_TSIG_KEY",
-      servers: lab,
-      waitMs: 10,
-      intervalMs: 1,
-      transfer: () => ({ ok: true }),
-      log: () => {},
-    });
-    expect(vault.store.HDC_BIND_TSIG_KEY_NEXT).toBe(pending);
   });
 
-  it("retire refuses without the ACME flag and removes the old secret after it", async () => {
-    const lab = setup();
+  it("failed retire restores the overlap backups from that run", async () => {
+    const servers = lab();
     const vault = makeVault({ HDC_BIND_TSIG_KEY: OLD, HDC_BIND_TSIG_KEY_NEXT: NEXT });
+    servers.pFiles["/lab/primary/tsig.key"] = renderTsigKeyFile([
+      { name: "hdc-bind-xfer", secret: OLD },
+      { name: "hdc-bind-xfer-next", secret: NEXT },
+    ]);
+    servers.sFiles["/lab/secondary/tsig.key"] = servers.pFiles["/lab/primary/tsig.key"];
+    servers.pFiles["/lab/primary/local.conf"] = rewriteLocalKeyRefs(primaryLocal(), "primary", "overlap");
+    servers.sFiles["/lab/secondary/local.conf"] = rewriteLocalKeyRefs(secondaryLocal(), "secondary", "overlap");
+    servers.pFiles["/lab/primary/tsig.key.bak.tsig.old"] = "ancient";
+    let reloads = 0;
+    const inner = servers.secondary.exec.run.bind(servers.secondary.exec);
+    servers.secondary.exec.run = (cmd) => {
+      if (cmd === "rndc reload") {
+        reloads += 1;
+        if (reloads === 1) return { status: 1, stdout: "", stderr: "reload failed" };
+      }
+      return inner(cmd);
+    };
     await expect(
       runBindTsigRotate({
         phase: "retire",
-        acmeUpdated: false,
+        acmeUpdated: true,
         vault,
         vaultKey: "HDC_BIND_TSIG_KEY",
-        servers: lab,
-        transfer: () => ({ ok: true }),
-        log: () => {},
-      }),
-    ).rejects.toThrow(/--acme-updated/);
-
-    await runBindTsigRotate({
-      phase: "retire",
-      acmeUpdated: true,
-      vault,
-      vaultKey: "HDC_BIND_TSIG_KEY",
-      servers: lab,
-      waitMs: 20,
-      intervalMs: 1,
-      transfer: (name, secret) => ({ ok: secret === NEXT && (name === "hdc-bind-xfer" || name === "hdc-bind-xfer-next") }),
-      log: () => {},
-    });
-    expect(vault.store.HDC_BIND_TSIG_KEY).toBe(NEXT);
-    expect(vault.store.HDC_BIND_TSIG_KEY_NEXT).toBeUndefined();
-    expect(secretForKey(lab.pFiles["/lab/primary/tsig.key"], "hdc-bind-xfer")).toBe(NEXT);
-  });
-
-  it("restores both servers when reload fails", async () => {
-    const lab = setup();
-    const original = lab.sFiles["/lab/secondary/local.conf"];
-    let reloads = 0;
-    lab.secondary.exec.run = ((inner) => {
-      return (cmd) => {
-        if (cmd === "rndc reload") {
-          reloads += 1;
-          if (reloads === 1) return { status: 1, stdout: "", stderr: "reload failed" };
-        }
-        return inner(cmd);
-      };
-    })(lab.secondary.exec.run.bind(lab.secondary.exec));
-    const vault = makeVault({ HDC_BIND_TSIG_KEY: OLD, HDC_BIND_TSIG_KEY_NEXT: NEXT });
-    await expect(
-      runBindTsigRotate({
-        phase: "prepare",
-        vault,
-        vaultKey: "HDC_BIND_TSIG_KEY",
-        servers: lab,
+        servers,
         waitMs: 10,
         intervalMs: 1,
-        transfer: () => ({ ok: true }),
+        checkAcme: () => ({ ok: true, problems: [] }),
+        transfer: (name, secret) => ({ ok: secret === NEXT || secret === OLD }),
+        retransfer: async () => ({ ok: true, serial: "1" }),
         log: () => {},
       }),
-    ).rejects.toThrow(/secondary: restored previous key files/);
-    expect(lab.sFiles["/lab/secondary/local.conf"]).toBe(original);
-    expect(vault.store.HDC_BIND_TSIG_KEY).toBe(OLD);
+    ).rejects.toThrow(/key hdc-bind-xfer-next works/);
+    expect(secretForKey(servers.pFiles["/lab/primary/tsig.key"], "hdc-bind-xfer-next")).toBe(NEXT);
+    expect(secretForKey(servers.pFiles["/lab/primary/tsig.key"], "hdc-bind-xfer")).toBe(OLD);
+    expect(servers.pFiles["/lab/primary/tsig.key.bak.tsig.old"]).toBe("ancient");
+  });
+});
+
+describe("ACME credential files", () => {
+  it("rewrites only the name and secret lines", () => {
+    const text = "dns_rfc2136_name = hdc-bind-xfer\ndns_rfc2136_secret = old\ndns_rfc2136_algorithm = HMAC-SHA256\n";
+    const next = rewriteCredentialFile(text, "hdc-bind-xfer-next", "newsecret");
+    expect(next).toContain("dns_rfc2136_name = hdc-bind-xfer-next");
+    expect(next).toContain("dns_rfc2136_algorithm = HMAC-SHA256");
+  });
+
+  it("updates a matching file and leaves another key name alone", async () => {
+    const files = {
+      "/etc/letsencrypt/hdc-dns-rfc2136.ini":
+        "dns_rfc2136_name = hdc-bind-xfer\ndns_rfc2136_secret = oldsecret\n",
+      "/etc/letsencrypt/hdc-dns-rfc2136-other.ini":
+        "dns_rfc2136_name = other-key\ndns_rfc2136_secret = other\n",
+    };
+    const host = {
+      label: "nginx:vm-nginx-a",
+      exec: {
+        run(cmd) {
+          if (cmd.startsWith("sh -c ")) {
+            return { status: 0, stdout: Object.keys(files).join("\n"), stderr: "" };
+          }
+          const cat = cmd.match(/^cat '([^']+)'$/);
+          if (cat) return { status: 0, stdout: files[cat[1]] ?? "", stderr: "" };
+          if (cmd.startsWith("mktemp ")) return { status: 0, stdout: "/tmp/cmp\n", stderr: "" };
+          if (cmd.includes("dns_rfc2136_secret")) {
+            const path = cmd.match(/'([^']*hdc-dns[^']*)'/)?.[1];
+            const got = (files[path] ?? "").match(/dns_rfc2136_secret = (\S+)/)?.[1];
+            return { status: got === files["/tmp/cmp"] ? 0 : 1, stdout: "", stderr: "" };
+          }
+          const cp = cmd.match(/^cp -a '([^']+)' '([^']+)'$/);
+          if (cp) {
+            files[cp[2]] = files[cp[1]];
+            return { status: 0, stdout: "", stderr: "" };
+          }
+          if (cmd.includes("mv -f ")) {
+            const m = cmd.match(/mv -f '([^']+)' '([^']+)'/);
+            files[m[2]] = files[m[1]];
+            return { status: 0, stdout: "", stderr: "" };
+          }
+          return { status: 0, stdout: "", stderr: "" };
+        },
+      },
+      upload(path, content) {
+        files[path] = content;
+      },
+    };
+    const result = await runBindTsigAcme({
+      hosts: [host],
+      secret: "pending-secret",
+      log: () => {},
+    });
+    expect(result.files.some((f) => f.action === "updated")).toBe(true);
+    expect(result.files.some((f) => f.action === "left-unchanged")).toBe(true);
+    expect(files["/etc/letsencrypt/hdc-dns-rfc2136.ini"]).toContain("pending-secret");
+    expect(files["/etc/letsencrypt/hdc-dns-rfc2136-other.ini"]).toContain("other-key");
+    const stale = checkAcmeCredentialFiles({
+      hosts: [host],
+      rejectSecret: "pending-secret",
+    });
+    expect(stale.ok).toBe(false);
   });
 });

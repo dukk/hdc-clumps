@@ -19,6 +19,7 @@ import { fetchClusterVmResources } from "../../../infrastructure/proxmox/lib/pro
 import { createProxmoxHostProvisioner } from "../../../infrastructure/proxmox/lib/proxmox-host-provisioner.mjs";
 import { createBindVaultAccess } from "hdc/package/vault-deps.mjs";
 import { resolveBindTsigSecret } from "hdc/package/bind-tsig.mjs";
+import { assertDeploySafeForLiveKeys } from "hdc/package/bind-tsig-rotate.mjs";
 import {
   bindGlobalSettings,
   normalizeBindConfig,
@@ -111,6 +112,10 @@ function runConfigure(deployment, global, tsigSecret, log, bindBlock, flags) {
     throw new Error(`${deployment.systemId}: configure.ssh.host required`);
   }
   const exec = createConfigureExec("ssh", { user, host });
+  const keyPresent = exec.run("test -f /etc/bind/hdc/tsig.key", { capture: true });
+  if (keyPresent.status === 0) {
+    assertDeploySafeForLiveKeys({ servers: [{ label: deployment.systemId, exec }] });
+  }
   return configureBind({
     exec,
     log,
@@ -460,6 +465,18 @@ async function main() {
     process.stdout.write(`${JSON.stringify({ ok: false, target, verb, message: msg }, null, 2)}\n`);
     process.exitCode = 1;
     return;
+  }
+
+  for (const deployment of deployments) {
+    const ssh = isObject(deployment.configure) && isObject(deployment.configure.ssh) ? deployment.configure.ssh : {};
+    const host = typeof ssh.host === "string" ? ssh.host.trim() : "";
+    if (!host) continue;
+    const user = resolveGuestSshUser(ssh.user);
+    const exec = createConfigureExec("ssh", { user, host });
+    const present = exec.run("test -f /etc/bind/hdc/tsig.key", { capture: true });
+    if (present.status === 0) {
+      assertDeploySafeForLiveKeys({ servers: [{ label: deployment.systemId, exec }] });
+    }
   }
 
   if (deployments.length > 1) {

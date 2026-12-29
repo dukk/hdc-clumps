@@ -55,4 +55,10 @@ describe("bind-maintain-argv", () => {
     expect(ok.ok).toBe(true);
     expect(ok.tsigPhase).toBe("retire");
   });
+
+  it("accepts --only tsig --phase acme", () => {
+    const parsed = parseBindMaintainArgv(["--only", "tsig", "--phase", "acme", "--dry-run"]);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.tsigPhase).toBe("acme");
+  });
 });

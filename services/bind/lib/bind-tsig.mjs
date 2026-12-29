@@ -81,15 +81,18 @@ export async function resolveBindTsigSecret(opts) {
   await vault.unlock({});
   warnPlainTsigSecret(cfg, log);
 
-  const data = await vault.readSecrets({});
-  const fromVault = data && typeof data[vaultKey] === "string" ? data[vaultKey].trim() : "";
+  if (typeof vault.getSecret !== "function") {
+    throw new Error("TSIG resolution requires vault.getSecret so the vault value is read instead of a local copy");
+  }
+  const fromVault = String((await vault.getSecret(vaultKey, { optional: true })) || "").trim();
   if (fromVault) {
     log(`TSIG secret loaded from vault ${vaultKey}`);
     return fromVault;
   }
 
   if (fromConfig) {
-    await vault.setSecret(vaultKey, fromConfig);
+    if (typeof vault.setSecretConfirmed === "function") await vault.setSecretConfirmed(vaultKey, fromConfig);
+    else await vault.setSecret(vaultKey, fromConfig);
     log(
       `TSIG secret loaded from config.json field bind.tsig_secret because vault ${vaultKey} is empty; copied into the vault only, not written back to config`,
     );
@@ -97,7 +100,8 @@ export async function resolveBindTsigSecret(opts) {
   }
 
   const secret = generateBindTsigSecret();
-  await vault.setSecret(vaultKey, secret);
+  if (typeof vault.setSecretConfirmed === "function") await vault.setSecretConfirmed(vaultKey, secret);
+  else await vault.setSecret(vaultKey, secret);
   log(`generated new TSIG secret for key "${TSIG_KEY_NAME}"; saved to vault ${vaultKey} only`);
   return secret;
 }

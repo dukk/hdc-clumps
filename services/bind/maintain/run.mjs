@@ -17,10 +17,22 @@ import {
 } from "hdc/package/bind-maintain-argv.mjs";
 import { runBindRecordMaintain } from "hdc/package/bind-record-maintain.mjs";
 import {
+  proveDnsUpdate,
+  proveSecondaryRetransfer,
   proveSignedTransfer,
   runBindTsigRotate,
   uploadOverSshStdin,
 } from "hdc/package/bind-tsig-rotate.mjs";
+import { checkAcmeCredentialFiles, runBindTsigAcme } from "hdc/package/bind-tsig-acme.mjs";
+import { tryLoadClumpConfigFromClumpRoot } from "hdc/package/clump-run-config.mjs";
+import {
+  resolveNginxDeployments,
+  sshTargetFromDeployment as nginxSshTarget,
+} from "../../nginx/lib/deployments.mjs";
+import {
+  resolveNginxWafDeployments,
+  sshTargetFromDeployment as nginxWafSshTarget,
+} from "../../nginx-waf/lib/deployments.mjs";
 import { createBindVaultAccess } from "hdc/package/vault-deps.mjs";
 import {
   bindGlobalSettings,
@@ -491,6 +503,37 @@ async function runTsigOnlyMaintain(parsedArgv) {
   const configSecret = typeof bind.tsig_secret === "string" ? bind.tsig_secret : "";
   const zone = global.zoneIds[0];
   const vault = createBindVaultAccess();
+  const acmeHosts = loadAcmeHosts();
+
+  if (parsedArgv.tsigPhase === "acme") {
+    try {
+      if (!parsedArgv.dryRun && typeof vault.setSecretConfirmed !== "function") {
+        throw new Error(
+          "live TSIG rotation requires vault.setSecretConfirmed; update hdc to a build that confirms Vaultwarden saves",
+        );
+      }
+      if (!acmeHosts.length) throw new Error("no nginx or nginx-waf hosts were found for the ACME phase");
+      await vault.unlock({});
+      const pending = typeof vault.getSecret === "function"
+        ? String((await vault.getSecret(`${global.tsigVaultKey}_NEXT`, { optional: true })) || "").trim()
+        : "";
+      if (!pending) throw new Error(`vault ${global.tsigVaultKey}_NEXT has no pending TSIG secret`);
+      const result = await runBindTsigAcme({
+        hosts: acmeHosts,
+        secret: pending,
+        dryRun: parsedArgv.dryRun,
+        log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+      });
+      process.stdout.write(`${JSON.stringify({ ok: true, target, verb, ...result }, null, 2)}\n`);
+      process.exitCode = 0;
+    } catch (e) {
+      const msg = String(/** @type {Error} */ (e).message || e);
+      errout.write(`[hdc] ${target} ${verb}: ${msg}\n`);
+      process.stdout.write(`${JSON.stringify({ ok: false, target, verb, message: msg }, null, 2)}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
 
   const servers = {
     primary: {
@@ -508,21 +551,48 @@ async function runTsigOnlyMaintain(parsedArgv) {
   };
 
   try {
+    let acmeCanonical = false;
+    if (parsedArgv.tsigPhase !== "retire") {
+      const canonical = checkAcmeCredentialFiles({
+        hosts: acmeHosts,
+        expectName: "hdc-bind-xfer",
+      });
+      acmeCanonical = canonical.ok;
+    }
     const result = await runBindTsigRotate({
       phase: parsedArgv.tsigPhase,
       acmeUpdated: parsedArgv.acmeUpdated,
+      acmeCanonical,
       dryRun: parsedArgv.dryRun,
       vault,
       vaultKey: global.tsigVaultKey,
       configSecret,
       servers,
       log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+      checkAcme: (expect) => checkAcmeCredentialFiles({ hosts: acmeHosts, ...expect }),
       transfer: (keyName, secret) =>
         proveSignedTransfer({
           exec: secondaryExec,
           upload: servers.secondary.upload,
-          keyFile: "/tmp/hdc-tsig-proof.key",
           primaryHost: global.primaryIp,
+          zone,
+          keyName,
+          secret,
+        }),
+      retransfer: () =>
+        proveSecondaryRetransfer({
+          primaryExec,
+          secondaryExec,
+          primaryHost: global.primaryIp,
+          zone,
+          waitMs: 15000,
+          intervalMs: 500,
+        }),
+      proveUpdate: (keyName, secret) =>
+        proveDnsUpdate({
+          exec: primaryExec,
+          upload: servers.primary.upload,
+          server: global.primaryIp,
           zone,
           keyName,
           secret,
@@ -549,6 +619,44 @@ async function runTsigOnlyMaintain(parsedArgv) {
     process.stdout.write(`${JSON.stringify({ ok: false, target, verb, message: msg }, null, 2)}\n`);
     process.exitCode = 1;
   }
+}
+
+/**
+ * nginx and nginx-waf nodes, using each package's SSH resolution.
+ */
+function loadAcmeHosts() {
+  /** @type {{ label: string, exec: { run: Function }, upload: (path: string, content: string) => void }[]} */
+  const hosts = [];
+  const packages = [
+    {
+      id: "nginx",
+      root: join(clumpRoot, "..", "nginx"),
+      example: "clumps/services/nginx/config.example.json",
+      resolve: resolveNginxDeployments,
+      ssh: nginxSshTarget,
+    },
+    {
+      id: "nginx-waf",
+      root: join(clumpRoot, "..", "nginx-waf"),
+      example: "clumps/services/nginx-waf/config.example.json",
+      resolve: resolveNginxWafDeployments,
+      ssh: nginxWafSshTarget,
+    },
+  ];
+  for (const pkg of packages) {
+    const loaded = tryLoadClumpConfigFromClumpRoot(pkg.root, { exampleRel: pkg.example });
+    if (!loaded?.ok || !loaded.data) continue;
+    const deployments = pkg.resolve(loaded.data, {});
+    for (const deployment of deployments) {
+      const { user, host } = pkg.ssh(deployment);
+      hosts.push({
+        label: `${pkg.id}:${deployment.systemId}`,
+        exec: createConfigureExec("ssh", { user, host }),
+        upload: (remotePath, content) => uploadOverSshStdin({ user, host }, remotePath, content),
+      });
+    }
+  }
+  return hosts;
 }
 
 main().catch((e) => {

@@ -1,14 +1,12 @@
 /**
- * Two-phase BIND TSIG rotation.
+ * BIND TSIG rotation.
  *
- * BIND cannot hold two secrets under one key name. Phase one adds
- * `hdc-bind-xfer-next` and leaves `hdc-bind-xfer` on the old secret so ACME
- * clients keep working. Phase two, after ACME files use the next key, puts the
- * new secret on both names and drops the old secret. The alias stays so those
- * ACME files keep working until a later nginx maintain rewrites them.
+ * BIND cannot hold two secrets under one key name. Prepare adds
+ * `hdc-bind-xfer-next` and leaves `hdc-bind-xfer` on the live secret.
+ * Retire, after ACME files use the next key, puts the new secret on both names.
  *
- * Key files are uploaded over SSH stdin. Guest `sshRemote` does not pass stdin,
- * and a secret in a remote command line is visible in the process list.
+ * Key files are uploaded over SSH stdin. Guest SSH does not pass stdin, and a
+ * secret in a remote command line is visible in the process list.
  */
 import { spawnSync } from "node:child_process";
 import { TSIG_KEY_NAME } from "./bind-render.mjs";
@@ -17,6 +15,8 @@ import { generateBindTsigSecret } from "./bind-tsig.mjs";
 export const TSIG_NEXT_KEY_NAME = "hdc-bind-xfer-next";
 export const TSIG_KEY_PATH = "/etc/bind/hdc/tsig.key";
 export const TSIG_LOCAL_PATH = "/etc/bind/hdc/local.conf";
+/** BIND check-names rejects a leading underscore, so the reserved test owner has none. */
+export const TSIG_TEST_OWNER = "hdc-tsig-test";
 
 const SSH_OPTS = [
   "-o",
@@ -29,9 +29,7 @@ const SSH_OPTS = [
 
 const KNOWN_KEYS = new Set([TSIG_KEY_NAME, TSIG_NEXT_KEY_NAME]);
 
-/**
- * @param {string} s
- */
+/** @param {string} s */
 export function shellQuote(s) {
   return `'${String(s).replace(/'/g, `'\\''`)}'`;
 }
@@ -45,9 +43,7 @@ export function renderNamedKey(name, secret) {
   return [`key "${name}" {`, "  algorithm hmac-sha256;", `  secret "${s}";`, "};", ""].join("\n");
 }
 
-/**
- * @param {{ name: string, secret: string }[]} keys
- */
+/** @param {{ name: string, secret: string }[]} keys */
 export function renderTsigKeyFile(keys) {
   return keys.map((k) => renderNamedKey(k.name, k.secret)).join("");
 }
@@ -61,9 +57,7 @@ export function parseTsigKeyFile(text) {
   const keys = [];
   const re = /key\s+"([^"]+)"\s*\{[^}]*?secret\s+"([^"]+)"\s*;/g;
   let m;
-  while ((m = re.exec(String(text)))) {
-    keys.push({ name: m[1], secret: m[2] });
-  }
+  while ((m = re.exec(String(text)))) keys.push({ name: m[1], secret: m[2] });
   return keys;
 }
 
@@ -75,9 +69,7 @@ export function secretForKey(text, name) {
   return parseTsigKeyFile(text).find((k) => k.name === name)?.secret ?? "";
 }
 
-/**
- * @param {string} inner
- */
+/** @param {string} inner */
 function aclUsesOnlyKnownKeys(inner) {
   const stripped = String(inner)
     .replace(/key\s+[A-Za-z0-9._-]+\s*;/g, (bit) => {
@@ -89,7 +81,6 @@ function aclUsesOnlyKnownKeys(inner) {
 }
 
 /**
- * Rewrite only TSIG key references in named.conf.local.
  * @param {string} text
  * @param {"primary" | "secondary"} role
  * @param {"overlap" | "promoted"} phase
@@ -112,7 +103,6 @@ export function rewriteLocalKeyRefs(text, role, phase) {
     }
     return out;
   }
-
   const key = phase === "overlap" ? TSIG_NEXT_KEY_NAME : TSIG_KEY_NAME;
   let found = false;
   out = out.replace(/masters\s*\{([^}]*)\};/g, (_full, inner) => {
@@ -132,7 +122,6 @@ export function rewriteLocalKeyRefs(text, role, phase) {
 }
 
 /**
- * Upload file bytes on SSH stdin so the secret is not an argument.
  * @param {{ user: string, host: string }} target
  * @param {string} remotePath
  * @param {string} content
@@ -152,18 +141,12 @@ export function uploadOverSshStdin(target, remotePath, content) {
   }
 }
 
-/**
- * @param {{ run: Function }} exec
- * @param {string} cmd
- */
+/** @param {{ run: Function }} exec @param {string} cmd */
 function capture(exec, cmd) {
   return exec.run(cmd, { capture: true });
 }
 
-/**
- * @param {{ run: Function }} exec
- * @param {string} cmd
- */
+/** @param {{ run: Function }} exec @param {string} cmd */
 function captureOk(exec, cmd) {
   const r = capture(exec, cmd);
   if (!r || r.status !== 0) {
@@ -173,28 +156,18 @@ function captureOk(exec, cmd) {
   return r;
 }
 
-/**
- * Read a remote file. Content may contain a secret; callers must not log it.
- * @param {{ run: Function }} exec
- * @param {string} path
- */
+/** @param {{ run: Function }} exec @param {string} path */
 function readRemote(exec, path) {
   return String(captureOk(exec, `cat ${shellQuote(path)}`).stdout ?? "");
 }
 
 /**
- * Keep the first backup so a rerun after a halfway stop can still restore the original.
+ * Fresh backup of the live file for this run only.
  * @param {object} server
  * @param {string} path
  * @param {string} stamp
  */
 function backupOne(server, path, stamp) {
-  const listed = capture(server.exec, `ls -1 ${shellQuote(path)}.bak.tsig.* 2>/dev/null | head -n 1`);
-  const existing = String(listed.stdout ?? "").trim().split("\n")[0];
-  if (listed.status === 0 && existing) {
-    server.backups.push({ path, bak: existing });
-    return;
-  }
   const bak = `${path}.bak.tsig.${stamp}`;
   captureOk(server.exec, `cp -a ${shellQuote(path)} ${shellQuote(bak)}`);
   server.backups.push({ path, bak });
@@ -202,24 +175,13 @@ function backupOne(server, path, stamp) {
 
 /**
  * @param {object} server
- * @param {string} stamp
- * @param {string} keyPath
- * @param {string} localPath
- */
-function backupServer(server, stamp, keyPath, localPath) {
-  server.backups = [];
-  backupOne(server, keyPath, stamp);
-  backupOne(server, localPath, stamp);
-}
-
-/**
- * Install content while keeping the previous owner and mode.
- * @param {object} server
  * @param {string} path
  * @param {string} content
  */
 function installFile(server, path, content) {
   const tmp = `${path}.hdc-tsig.tmp`;
+  server.temps = server.temps ?? [];
+  server.temps.push(tmp);
   server.upload(tmp, content);
   captureOk(
     server.exec,
@@ -227,39 +189,89 @@ function installFile(server, path, content) {
   );
 }
 
-/**
- * @param {object} server
- */
+/** @param {object} server */
+function cleanupTemps(server) {
+  for (const tmp of server.temps ?? []) {
+    capture(server.exec, `rm -f ${shellQuote(tmp)}`);
+  }
+}
+
+/** @param {object} server */
 function restoreServer(server) {
   if (!server.backups?.length) return false;
   for (const item of server.backups) {
     const copied = capture(
       server.exec,
-      `if [ -f ${shellQuote(item.bak)} ]; then cp -a ${shellQuote(item.bak)} ${shellQuote(item.path)}; fi`,
+      `if [ -f ${shellQuote(item.bak)} ]; then cp -a ${shellQuote(item.bak)} ${shellQuote(item.path)}; else exit 1; fi`,
     );
-    if (copied.status !== 0) return false;
+    if (!copied || copied.status !== 0) return false;
   }
   const reload = capture(server.exec, server.reloadCmd);
-  return reload.status === 0;
+  return Boolean(reload && reload.status === 0);
+}
+
+/**
+ * Read one vault value. getSecret prefers Vaultwarden over a stale local copy.
+ * @param {object} vault
+ * @param {string} key
+ */
+async function vaultRead(vault, key) {
+  if (typeof vault.getSecret === "function") {
+    const value = await vault.getSecret(key, { optional: true });
+    return typeof value === "string" ? value.trim() : "";
+  }
+  const data = await vault.readSecrets({});
+  return data && typeof data[key] === "string" ? data[key].trim() : "";
+}
+
+/** @param {object} vault */
+function assertConfirmedVault(vault) {
+  if (typeof vault.setSecretConfirmed !== "function") {
+    throw new Error(
+      "live TSIG rotation requires vault.setSecretConfirmed; update hdc to a build that confirms Vaultwarden saves",
+    );
+  }
+  if (typeof vault.deleteSecret !== "function") {
+    throw new Error("live TSIG rotation requires vault.deleteSecret");
+  }
+}
+
+/**
+ * @param {object} vault
+ * @param {string} key
+ * @param {string} value
+ */
+async function vaultSave(vault, key, value) {
+  await vault.setSecretConfirmed(key, value);
+  const stored = await vaultRead(vault, key);
+  if (stored !== value) {
+    throw new Error(`vault ${key} readback did not match the saved value`);
+  }
 }
 
 /**
  * @param {object} vault
  * @param {string} key
  */
-async function vaultGet(vault, key) {
-  const data = await vault.readSecrets({});
-  return data && typeof data[key] === "string" ? data[key].trim() : "";
+async function vaultDelete(vault, key) {
+  const result = await vault.deleteSecret(key, { includeLocal: true });
+  if (!result || typeof result !== "object" || result.local !== true || result.vaultwarden !== true) {
+    throw new Error(`vault delete of ${key} was not confirmed on Vaultwarden and the local vault`);
+  }
+  const left = await vaultRead(vault, key);
+  if (left) throw new Error(`vault ${key} was still readable after delete`);
 }
 
 /**
- * Signed AXFR using a key file, so the secret is not a command argument.
+ * Signed AXFR with a key file from mktemp, so the secret is not an argument.
  * @param {object} opts
  */
 export function proveSignedTransfer(opts) {
-  const tmp = opts.keyFile;
-  opts.upload(tmp, renderNamedKey(opts.keyName, opts.secret));
+  const made = captureOk(opts.exec, "mktemp /tmp/hdc-tsig-proof.XXXXXX");
+  const tmp = String(made.stdout ?? "").trim();
+  if (!tmp) throw new Error("mktemp did not return a proof key path");
   try {
+    opts.upload(tmp, renderNamedKey(opts.keyName, opts.secret));
     captureOk(opts.exec, `chmod 600 ${shellQuote(tmp)}`);
     const r = capture(
       opts.exec,
@@ -275,13 +287,114 @@ export function proveSignedTransfer(opts) {
 }
 
 /**
+ * Add and remove one TXT record with the given key. The secret stays in a key file.
  * @param {object} opts
  */
-async function pollTransfer(opts) {
+export function proveDnsUpdate(opts) {
+  const made = captureOk(opts.exec, "mktemp /tmp/hdc-tsig-proof.XXXXXX");
+  const keyFile = String(made.stdout ?? "").trim();
+  const scriptMade = captureOk(opts.exec, "mktemp /tmp/hdc-tsig-update.XXXXXX");
+  const script = String(scriptMade.stdout ?? "").trim();
+  const owner = `${TSIG_TEST_OWNER}.${opts.zone}`;
+  try {
+    opts.upload(keyFile, renderNamedKey(opts.keyName, opts.secret));
+    captureOk(opts.exec, `chmod 600 ${shellQuote(keyFile)}`);
+    const add = [
+      `server ${opts.server} ${opts.port ?? 53}`,
+      `zone ${opts.zone}`,
+      `update add ${owner} 60 TXT "hdc-tsig-test"`,
+      "send",
+      "",
+    ].join("\n");
+    opts.upload(script, add);
+    captureOk(opts.exec, `nsupdate -k ${shellQuote(keyFile)} ${shellQuote(script)}`);
+    const seen = capture(
+      opts.exec,
+      `dig +short @${opts.server} -p ${opts.port ?? 53} TXT ${shellQuote(owner)}`,
+    );
+    if (!String(seen.stdout ?? "").includes("hdc-tsig-test")) {
+      throw new Error("DNS update test record was not visible on the primary");
+    }
+    const del = [
+      `server ${opts.server} ${opts.port ?? 53}`,
+      `zone ${opts.zone}`,
+      `update delete ${owner} TXT`,
+      "send",
+      "",
+    ].join("\n");
+    opts.upload(script, del);
+    captureOk(opts.exec, `nsupdate -k ${shellQuote(keyFile)} ${shellQuote(script)}`);
+    const gone = capture(
+      opts.exec,
+      `dig +short @${opts.server} -p ${opts.port ?? 53} TXT ${shellQuote(owner)}`,
+    );
+    if (String(gone.stdout ?? "").includes("hdc-tsig-test")) {
+      throw new Error("DNS update test record was still present after delete");
+    }
+    return { ok: true };
+  } catch (err) {
+    const del = [
+      `server ${opts.server} ${opts.port ?? 53}`,
+      `zone ${opts.zone}`,
+      `update delete ${owner} TXT`,
+      "send",
+      "",
+    ].join("\n");
+    try {
+      opts.upload(script, del);
+      capture(opts.exec, `nsupdate -k ${shellQuote(keyFile)} ${shellQuote(script)}`);
+    } catch {
+      // The original failure is the one to report.
+    }
+    throw err;
+  } finally {
+    capture(opts.exec, `rm -f ${shellQuote(keyFile)} ${shellQuote(script)}`);
+  }
+}
+
+/**
+ * Force a secondary transfer and confirm the serial matches the primary.
+ * @param {object} opts
+ */
+export async function proveSecondaryRetransfer(opts) {
+  const zone = opts.zone;
+  const started = Math.floor(Date.now() / 1000) - 2;
+  captureOk(opts.secondaryExec, `${opts.retransferCmd ?? "rndc retransfer"} ${shellQuote(zone)}`);
   const deadline = Date.now() + opts.waitMs;
-  let last = "signed transfer failed";
+  let last = "secondary transfer not confirmed";
   while (Date.now() <= deadline) {
-    const r = opts.transfer(opts.keyName, opts.secret);
+    const primary = capture(
+      opts.primaryExec,
+      `dig +short @${opts.primaryHost} -p ${opts.primaryPort ?? 53} SOA ${shellQuote(zone)}`,
+    );
+    const status = capture(
+      opts.secondaryExec,
+      `${opts.zonestatusCmd ?? "rndc zonestatus"} ${shellQuote(zone)}`,
+    );
+    const primarySerial = String(primary.stdout ?? "").trim().split(/\s+/)[2] ?? "";
+    const statusText = `${status.stdout ?? ""}\n${status.stderr ?? ""}`;
+    const secondarySerial = (statusText.match(/serial:\s*(\d+)/) ?? [])[1] ?? "";
+    const transferLine =
+      (statusText.match(/last transfer:\s*(.+)/i) ?? statusText.match(/last loaded:\s*(.+)/i) ?? [])[1] ?? "";
+    const transferredAt = transferLine ? Date.parse(transferLine.trim()) : NaN;
+    const fresh = Number.isFinite(transferredAt) && transferredAt / 1000 >= started;
+    if (primarySerial && secondarySerial && primarySerial === secondarySerial && fresh) {
+      return { ok: true, serial: primarySerial };
+    }
+    last = fresh
+      ? "secondary serial does not match the primary yet"
+      : "secondary has not completed a transfer since the reload";
+    await new Promise((resolve) => setTimeout(resolve, opts.intervalMs));
+  }
+  return { ok: false, detail: last };
+}
+
+/** @param {object} opts */
+async function poll(opts) {
+  const deadline = Date.now() + opts.waitMs;
+  let last = opts.failDetail;
+  while (Date.now() <= deadline) {
+    const r = await opts.once();
     if (r.ok) return r;
     last = r.detail || last;
     await new Promise((resolve) => setTimeout(resolve, opts.intervalMs));
@@ -299,61 +412,108 @@ export async function runBindTsigRotate(opts) {
   const nextVaultKey = `${vaultKey}_NEXT`;
   const waitMs = opts.waitMs ?? 15000;
   const intervalMs = opts.intervalMs ?? 500;
-  const keyPath = opts.keyPath ?? TSIG_KEY_PATH;
-  const localPath = opts.localPath ?? TSIG_LOCAL_PATH;
   const servers = opts.servers;
   for (const server of [servers.primary, servers.secondary]) {
     server.reloadCmd = server.reloadCmd ?? "rndc reload";
     server.checkCmd = server.checkCmd ?? "named-checkconf";
-    server.keyPath = server.keyPath ?? keyPath;
-    server.localPath = server.localPath ?? localPath;
+    server.keyPath = server.keyPath ?? opts.keyPath ?? TSIG_KEY_PATH;
+    server.localPath = server.localPath ?? opts.localPath ?? TSIG_LOCAL_PATH;
+    server.backups = [];
+    server.temps = [];
   }
+
+  if (!opts.dryRun) assertConfirmedVault(opts.vault);
 
   await opts.vault.unlock({});
-  const vaultCurrent = await vaultGet(opts.vault, vaultKey);
+  const vaultCurrent = await vaultRead(opts.vault, vaultKey);
   const configSecret = String(opts.configSecret ?? "").trim();
-  const current = vaultCurrent || configSecret;
-  if (!current) throw new Error(`vault ${vaultKey} has no TSIG secret`);
   if (configSecret) {
-    log(
-      "warning: bind.tsig_secret is set in config.json; rotation uses the vault when it has a value and does not print the secret",
-    );
+    log("warning: bind.tsig_secret is set in config.json; rotation does not print the secret");
   }
 
-  let next = await vaultGet(opts.vault, nextVaultKey);
   const primaryKeyText = readRemote(servers.primary.exec, servers.primary.keyPath);
-  const liveOld = secretForKey(primaryKeyText, TSIG_KEY_NAME) || current;
+  const secondaryKeyText = readRemote(servers.secondary.exec, servers.secondary.keyPath);
+  const primaryMain = secretForKey(primaryKeyText, TSIG_KEY_NAME);
+  const secondaryMain = secretForKey(secondaryKeyText, TSIG_KEY_NAME);
+  const primaryNext = secretForKey(primaryKeyText, TSIG_NEXT_KEY_NAME);
+  const secondaryNext = secretForKey(secondaryKeyText, TSIG_NEXT_KEY_NAME);
+  if (!primaryMain) throw new Error("primary tsig.key has no hdc-bind-xfer secret");
+  if (!secondaryMain) throw new Error("secondary tsig.key has no hdc-bind-xfer secret");
+
+  let next = await vaultRead(opts.vault, nextVaultKey);
+  const mains = [primaryMain, secondaryMain];
+  const oldMains = [...new Set(mains.filter((secret) => !next || secret !== next))];
+  if (oldMains.length > 1) {
+    throw new Error("primary and secondary hdc-bind-xfer secrets differ; refusing to rotate");
+  }
+  const liveOld = oldMains[0] || primaryMain;
+  if (primaryMain !== secondaryMain) {
+    log("live files show a partial rotation; continuing from the server that still has the previous hdc-bind-xfer secret");
+  }
+  if (vaultCurrent && vaultCurrent !== liveOld) {
+    log("warning: live hdc-bind-xfer secret differs from the vault; prepare keeps the live secret working and does not print either value");
+  }
+  const liveNext = primaryNext || secondaryNext;
+  if (primaryNext && secondaryNext && primaryNext !== secondaryNext) {
+    throw new Error("primary and secondary hdc-bind-xfer-next secrets differ; refusing to rotate");
+  }
 
   if (phase === "prepare") {
+    if (liveNext && liveNext !== next) {
+      if (!opts.acmeCanonical) {
+        throw new Error(
+          "live hdc-bind-xfer-next exists and its secret is not the pending vault secret; refusing prepare until ACME files are checked and use hdc-bind-xfer",
+        );
+      }
+      log("ACME files were checked and use hdc-bind-xfer; prepare may replace the leftover hdc-bind-xfer-next alias");
+    }
+    if (next && primaryMain === next && secondaryMain === next) {
+      throw new Error("live servers already hold the pending secret on hdc-bind-xfer; finish retire instead of prepare");
+    }
     if (!next) {
       if (opts.dryRun) {
         log(`dry-run: would generate a new TSIG secret and save it to vault ${nextVaultKey} before any server change`);
       } else {
         next = generateBindTsigSecret();
-        await opts.vault.setSecret(nextVaultKey, next);
+        await vaultSave(opts.vault, nextVaultKey, next);
         log(`saved pending TSIG secret to vault ${nextVaultKey}`);
       }
     } else {
       log(`reusing pending TSIG secret already in vault ${nextVaultKey}`);
     }
+    log(
+      `${opts.dryRun ? "dry-run: would" : "will"} add and remove TXT ${TSIG_TEST_OWNER} on the primary with the new key`,
+    );
   } else {
     if (!opts.acmeUpdated) {
-      throw new Error(
-        "phase retire refuses to remove the old key until --acme-updated says the ACME credential files use hdc-bind-xfer-next and the pending secret",
-      );
+      throw new Error("phase retire requires --acme-updated");
     }
     if (!next) throw new Error(`vault ${nextVaultKey} has no pending TSIG secret; run --only tsig first`);
+    if (typeof opts.checkAcme !== "function") {
+      throw new Error("phase retire requires a read-only ACME credential check");
+    }
+    const alreadyRetired =
+      primaryMain === next && secondaryMain === next && primaryNext === next && secondaryNext === next;
+    const checked = opts.checkAcme({
+      expectName: TSIG_NEXT_KEY_NAME,
+      expectSecret: next,
+      rejectSecret: alreadyRetired ? "" : liveOld,
+    });
+    if (!checked.ok) {
+      throw new Error(`phase retire refused: ${checked.problems.join("; ")}`);
+    }
+    log("ACME credential files use hdc-bind-xfer-next and the pending secret");
   }
 
   const planned = [];
   for (const server of [servers.primary, servers.secondary]) {
     const keyText = readRemote(server.exec, server.keyPath);
     const localText = readRemote(server.exec, server.localPath);
-    const oldSecret = secretForKey(keyText, TSIG_KEY_NAME) || liveOld;
+    const serverOld = secretForKey(keyText, TSIG_KEY_NAME) || liveOld;
     const keyNext =
       phase === "prepare"
         ? renderTsigKeyFile([
-            { name: TSIG_KEY_NAME, secret: oldSecret },
+            { name: TSIG_KEY_NAME, secret: serverOld },
             { name: TSIG_NEXT_KEY_NAME, secret: next || "pending-not-generated" },
           ])
         : renderTsigKeyFile([
@@ -361,7 +521,7 @@ export async function runBindTsigRotate(opts) {
             { name: TSIG_NEXT_KEY_NAME, secret: next },
           ]);
     const localNext = rewriteLocalKeyRefs(localText, server.role, phase === "prepare" ? "overlap" : "promoted");
-    planned.push({ server, keyNext, localNext });
+    planned.push({ server, keyNext, localNext, beforeKey: keyText, beforeLocal: localText });
     log(`${opts.dryRun ? "dry-run: would change" : "will change"} ${server.label}: ${server.keyPath}, ${server.localPath}`);
   }
 
@@ -370,18 +530,20 @@ export async function runBindTsigRotate(opts) {
       ok: true,
       dry_run: true,
       phase,
-      files: planned.map((p) => ({
-        server: p.server.label,
-        files: [p.server.keyPath, p.server.localPath],
-      })),
+      files: planned.map((p) => ({ server: p.server.label, files: [p.server.keyPath, p.server.localPath] })),
       vault_writes: false,
+      dns_update_test: phase === "prepare",
     };
   }
 
-  const stamp = (opts.nowStamp ?? (() => new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z")))();
+  const stamp = (opts.nowStamp ?? (() => `${Date.now()}`))();
+  let vaultConfirmed = false;
   try {
     for (const item of planned) {
-      backupServer(item.server, stamp, item.server.keyPath, item.server.localPath);
+      backupOne(item.server, item.server.keyPath, stamp);
+      backupOne(item.server, item.server.localPath, stamp);
+    }
+    for (const item of planned) {
       installFile(item.server, item.server.keyPath, item.keyNext);
       installFile(item.server, item.server.localPath, item.localNext);
     }
@@ -391,43 +553,67 @@ export async function runBindTsigRotate(opts) {
     }
     for (const item of planned) {
       const reload = capture(item.server.exec, item.server.reloadCmd);
-      if (!reload || reload.status !== 0) {
-        throw new Error(`rndc reload failed on ${item.server.label}`);
-      }
+      if (!reload || reload.status !== 0) throw new Error(`rndc reload failed on ${item.server.label}`);
       log(`rndc reload requested on ${item.server.label}`);
     }
 
     const proofKey = phase === "prepare" ? TSIG_NEXT_KEY_NAME : TSIG_KEY_NAME;
-    const transferred = await pollTransfer({
-      transfer: opts.transfer,
-      keyName: proofKey,
-      secret: next,
+    const transferred = await poll({
       waitMs,
       intervalMs,
+      failDetail: "signed transfer failed",
+      once: async () => opts.transfer(proofKey, next),
     });
-    if (!transferred.ok) {
-      throw new Error(`signed zone transfer with the new key failed: ${transferred.detail}`);
-    }
+    if (!transferred.ok) throw new Error(`signed zone transfer with the new key failed: ${transferred.detail}`);
     log(`signed zone transfer succeeded with key ${proofKey}`);
 
+    if (typeof opts.retransfer !== "function") {
+      throw new Error("TSIG rotation requires a secondary retransfer proof");
+    }
+    const pulled = await opts.retransfer();
+    if (!pulled.ok) throw new Error(`secondary retransfer failed: ${pulled.detail}`);
+    log(`secondary retransfer completed with serial ${pulled.serial}`);
+
+    if (phase === "prepare") {
+      if (typeof opts.proveUpdate !== "function") throw new Error("prepare requires a DNS update proof");
+      opts.proveUpdate(TSIG_NEXT_KEY_NAME, next);
+      log(`DNS update with ${TSIG_NEXT_KEY_NAME} added and removed ${TSIG_TEST_OWNER}`);
+      const oldStill = opts.transfer(TSIG_KEY_NAME, liveOld);
+      if (!oldStill.ok) throw new Error("live hdc-bind-xfer secret stopped working during prepare");
+      log("live hdc-bind-xfer secret still works");
+    }
+
     if (phase === "retire") {
-      const refused = await pollTransfer({
-        transfer: (keyName, secret) => {
-          const r = opts.transfer(keyName, secret);
-          return { ok: !r.ok, detail: r.ok ? "old secret still accepted" : "old secret refused" };
-        },
-        keyName: TSIG_KEY_NAME,
-        secret: current,
-        waitMs,
-        intervalMs,
-      });
-      if (!refused.ok) throw new Error("old TSIG secret was still accepted after retire");
-      log("signed zone transfer with the old secret was refused");
-      await opts.vault.setSecret(vaultKey, next);
-      if (typeof opts.vault.deleteSecret === "function") {
-        await opts.vault.deleteSecret(nextVaultKey);
+      if (liveOld === next) {
+        log("live files already hold the pending secret on hdc-bind-xfer; the previous secret is no longer on the servers");
+      } else {
+        const refused = await poll({
+          waitMs,
+          intervalMs,
+          failDetail: "old secret still accepted",
+          once: async () => {
+            const r = opts.transfer(TSIG_KEY_NAME, liveOld);
+            return { ok: !r.ok, detail: r.ok ? "old secret still accepted" : "old secret refused" };
+          },
+        });
+        if (!refused.ok) throw new Error("live hdc-bind-xfer secret was still accepted after retire");
+        log("signed zone transfer with the previous live secret was refused");
       }
-      log(`vault ${vaultKey} now holds the new TSIG secret; pending copy removed`);
+
+      // Save the main vault key only after the servers have retired the old secret.
+      // A failed save then rolls the servers back to the overlap backups from this run,
+      // and the pending vault copy stays until the main key readback matches.
+      // The pending copy is deleted only after that confirmation. Backups are removed
+      // after the vault save and before the pending delete, so a failed delete can be rerun.
+      await vaultSave(opts.vault, vaultKey, next);
+      vaultConfirmed = true;
+      log(`vault ${vaultKey} confirmed the new TSIG secret`);
+      for (const item of planned) {
+        captureOk(item.server.exec, `rm -f ${shellQuote(item.server.keyPath)}.bak.tsig.* ${shellQuote(item.server.localPath)}.bak.tsig.*`);
+      }
+      log("removed TSIG rotation backups; they held the old secret");
+      await vaultDelete(opts.vault, nextVaultKey);
+      log(`removed pending vault copy ${nextVaultKey}`);
     }
 
     return {
@@ -440,25 +626,52 @@ export async function runBindTsigRotate(opts) {
       })),
     };
   } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    if (vaultConfirmed) {
+      throw new Error(
+        `${detail}; vault ${vaultKey} already holds the new secret and the servers were left retired; rerun --phase retire --acme-updated`,
+      );
+    }
     const states = [];
     for (const server of [servers.primary, servers.secondary]) {
+      cleanupTemps(server);
       const restored = restoreServer(server);
       states.push({
         server: server.label,
-        state: restored ? "restored previous key files and reloaded" : "restore not confirmed",
+        state: restored ? "restored this run's key files and reloaded" : "restore not confirmed",
       });
     }
-    let oldOk = false;
+    const restoredPrimary = readRemote(servers.primary.exec, servers.primary.keyPath);
+    const restoredNext = secretForKey(restoredPrimary, TSIG_NEXT_KEY_NAME);
+    const restoredMain = secretForKey(restoredPrimary, TSIG_KEY_NAME);
+    const rollbackKey = phase === "retire" || restoredNext ? TSIG_NEXT_KEY_NAME : TSIG_KEY_NAME;
+    const rollbackSecret = rollbackKey === TSIG_NEXT_KEY_NAME ? restoredNext || next : restoredMain || liveOld;
+    let rollbackOk = false;
     try {
-      const oldTransfer = opts.transfer(TSIG_KEY_NAME, current);
-      oldOk = oldTransfer.ok === true;
+      rollbackOk = opts.transfer(rollbackKey, rollbackSecret).ok === true;
     } catch {
-      oldOk = false;
+      rollbackOk = false;
     }
-    const detail = err instanceof Error ? err.message : String(err);
     throw new Error(
-      `${detail}; rollback ${oldOk ? "transfer with the previous key works" : "transfer with the previous key FAILED"}; ` +
+      `${detail}; rollback ${rollbackOk ? `key ${rollbackKey} works` : `key ${rollbackKey} FAILED`}; ` +
         states.map((s) => `${s.server}: ${s.state}`).join("; "),
     );
+  }
+}
+
+/**
+ * Refuse deploy when a live next key secret differs from the main key.
+ * @param {object} opts
+ */
+export function assertDeploySafeForLiveKeys(opts) {
+  for (const server of opts.servers) {
+    const text = readRemote(server.exec, server.keyPath ?? TSIG_KEY_PATH);
+    const main = secretForKey(text, TSIG_KEY_NAME);
+    const next = secretForKey(text, TSIG_NEXT_KEY_NAME);
+    if (next && next !== main) {
+      throw new Error(
+        `${server.label} still has hdc-bind-xfer-next with a secret that differs from hdc-bind-xfer; finish TSIG rotation before bind deploy`,
+      );
+    }
   }
 }

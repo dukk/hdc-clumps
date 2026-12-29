@@ -75,8 +75,9 @@ export const BIND_MAINTAIN_USAGE = [
   "                               Update one DNS owner on the live primary.",
   "                               Skips options, dnscrypt, other zones, log purge,",
   "                               guest agent, disk resize, guest setup, and passwords.",
-  "  --only tsig [--phase prepare|retire] [--acme-updated]",
+  "  --only tsig [--phase prepare|acme|retire] [--acme-updated]",
   "                               Rotate the BIND TSIG key. Default phase is prepare.",
+  "                               acme updates RFC2136 credential files.",
   "                               retire requires --acme-updated.",
   "  --dry-run                    With --only record or --only tsig, print the plan and write nothing.",
   "                               Without --only, maintain exits before any host call.",
@@ -167,8 +168,8 @@ export function parseBindMaintainArgv(argv) {
   const phaseRaw = flags.phase ? String(flags.phase).trim().toLowerCase() : "prepare";
   const acmeUpdated = flags["acme-updated"] !== undefined || flags.acme_updated !== undefined;
   if (onlyTsig) {
-    if (phaseRaw !== "prepare" && phaseRaw !== "retire") {
-      errors.push(`unsupported --phase ${JSON.stringify(flags.phase)} (supported: prepare, retire)`);
+    if (phaseRaw !== "prepare" && phaseRaw !== "retire" && phaseRaw !== "acme") {
+      errors.push(`unsupported --phase ${JSON.stringify(flags.phase)} (supported: prepare, acme, retire)`);
     }
     if (phaseRaw === "retire" && !acmeUpdated) {
       errors.push("--only tsig --phase retire requires --acme-updated");

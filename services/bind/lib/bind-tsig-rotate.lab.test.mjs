@@ -3,7 +3,15 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { renderTsigKeyFile, runBindTsigRotate, secretForKey } from "./bind-tsig-rotate.mjs";
+import {
+  proveDnsUpdate,
+  proveSecondaryRetransfer,
+  renderTsigKeyFile,
+  runBindTsigRotate,
+  secretForKey,
+} from "./bind-tsig-rotate.mjs";
+import { checkAcmeCredentialFiles, runBindTsigAcme } from "./bind-tsig-acme.mjs";
+import { mkdirSync as mkdirSyncFs } from "node:fs";
 
 const namedBin = spawnSync("named", ["-v"], { encoding: "utf8" });
 const haveBind = namedBin.status === 0;
@@ -105,12 +113,13 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
     const vault = {
       unlock: async () => "x",
       readSecrets: async () => ({ ...vaultStore }),
-      setSecret: async (k, v) => {
+      getSecret: async (k) => vaultStore[k] ?? "",
+      setSecretConfirmed: async (k, v) => {
         vaultStore[k] = v;
       },
       deleteSecret: async (k) => {
         delete vaultStore[k];
-        return true;
+        return { vaultwarden: true, local: true };
       },
     };
 
@@ -135,6 +144,28 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
       );
       return sh(`nsupdate -k ${keyFile} ${script}`);
     };
+    const proveUpdate = (keyName, secret) =>
+      proveDnsUpdate({
+        exec: primary.exec,
+        upload: primary.upload,
+        server: "127.0.0.1",
+        port: 25453,
+        zone: ZONE,
+        keyName,
+        secret,
+      });
+    const retransfer = () =>
+      proveSecondaryRetransfer({
+        primaryExec: primary.exec,
+        secondaryExec: secondary.exec,
+        primaryHost: "127.0.0.1",
+        primaryPort: 25453,
+        zone: ZONE,
+        retransferCmd: `rndc -c ${join(secondaryDir, "rndc.conf")} retransfer`,
+        zonestatusCmd: `rndc -c ${join(secondaryDir, "rndc.conf")} zonestatus`,
+        waitMs: 8000,
+        intervalMs: 200,
+      });
 
     await runBindTsigRotate({
       phase: "prepare",
@@ -144,6 +175,8 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
       waitMs: 8000,
       intervalMs: 250,
       transfer,
+      proveUpdate,
+      retransfer,
       log: () => {},
     });
     const pending = vaultStore.HDC_BIND_TSIG_KEY_NEXT;
@@ -160,6 +193,8 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
       waitMs: 8000,
       intervalMs: 250,
       transfer,
+      proveUpdate,
+      retransfer,
       log: () => {},
     });
     expect(vaultStore.HDC_BIND_TSIG_KEY_NEXT).toBe(pending);
@@ -173,6 +208,8 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
       waitMs: 8000,
       intervalMs: 250,
       transfer,
+      retransfer,
+      checkAcme: () => ({ ok: true, problems: [] }),
       log: () => {},
     });
     expect(vaultStore.HDC_BIND_TSIG_KEY).toBe(pending);
@@ -202,12 +239,13 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
     const vault = {
       unlock: async () => "x",
       readSecrets: async () => ({ ...vaultStore }),
-      setSecret: async (k, v) => {
+      getSecret: async (k) => vaultStore[k] ?? "",
+      setSecretConfirmed: async (k, v) => {
         vaultStore[k] = v;
       },
       deleteSecret: async (k) => {
         delete vaultStore[k];
-        return true;
+        return { vaultwarden: true, local: true };
       },
     };
     const transfer = (keyName, secret) => {
@@ -220,6 +258,28 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
     };
     const originalPrimary = readFileSync(primary.localPath, "utf8");
     const originalSecondary = readFileSync(secondary.localPath, "utf8");
+    const proveUpdate = (keyName, secret) =>
+      proveDnsUpdate({
+        exec: primary.exec,
+        upload: primary.upload,
+        server: "127.0.0.1",
+        port: 25463,
+        zone: ZONE,
+        keyName,
+        secret,
+      });
+    const retransfer = () =>
+      proveSecondaryRetransfer({
+        primaryExec: primary.exec,
+        secondaryExec: secondary.exec,
+        primaryHost: "127.0.0.1",
+        primaryPort: 25463,
+        zone: ZONE,
+        retransferCmd: `rndc -c ${join(sDir, "rndc.conf")} retransfer`,
+        zonestatusCmd: `rndc -c ${join(sDir, "rndc.conf")} zonestatus`,
+        waitMs: 8000,
+        intervalMs: 200,
+      });
 
     const failReloadOnce = (server) => {
       const flag = join(failRoot, `${server.label}-reload-fail`);
@@ -239,6 +299,8 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
           waitMs: 2000,
           intervalMs: 200,
           transfer,
+          proveUpdate: () => {},
+          retransfer,
           log: () => {},
         }),
       ).rejects.toThrow(/rndc reload failed on primary/);
@@ -256,6 +318,8 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
           waitMs: 2000,
           intervalMs: 200,
           transfer,
+          proveUpdate: () => {},
+          retransfer,
           log: () => {},
         }),
       ).rejects.toThrow(/rndc reload failed on secondary/);
@@ -271,6 +335,8 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
           waitMs: 400,
           intervalMs: 100,
           transfer: () => ({ ok: false, detail: "forced transfer failure" }),
+          proveUpdate: () => {},
+          retransfer,
           log: () => {},
         }),
       ).rejects.toThrow(/signed zone transfer with the new key failed/);
@@ -293,6 +359,8 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
           waitMs: 2000,
           intervalMs: 200,
           transfer,
+          proveUpdate: () => {},
+          retransfer,
           log: () => {},
         }),
       ).rejects.toThrow(/halfway stop/);
@@ -307,6 +375,8 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
         waitMs: 8000,
         intervalMs: 250,
         transfer,
+        proveUpdate,
+        retransfer,
         log: () => {},
       });
       expect(vaultStore.HDC_BIND_TSIG_KEY_NEXT).toBe(pending);
@@ -317,4 +387,278 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
       rmSync(failRoot, { recursive: true, force: true });
     }
   }, 90000);
+
+  it("covers retire rollback, vault failure, live mismatch, ACME files, and a second rotation", async () => {
+    const root2 = mkdtempSync(join(tmpdir(), "bind-tsig-more-"));
+    const pDir = join(root2, "primary");
+    const sDir = join(root2, "secondary");
+    const credRoot = join(root2, "letsencrypt");
+    writeLab(pDir, "primary", 25473, 29573, 25474);
+    writeLab(sDir, "secondary", 25474, 29574, 25473);
+    writeFileSync(
+      join(sDir, "local.conf"),
+      readFileSync(join(sDir, "local.conf"), "utf8").replace("port 25453", "port 25473"),
+    );
+    expect(sh(`named -c ${join(pDir, "named.conf")}`).status).toBe(0);
+    expect(sh(`named -c ${join(sDir, "named.conf")}`).status).toBe(0);
+    const primary = localServer(pDir, "primary", 25473, 29573);
+    const secondary = localServer(sDir, "secondary", 25474, 29574);
+    const vaultStore = { HDC_BIND_TSIG_KEY: OLD };
+    let failSave = "";
+    const vault = {
+      unlock: async () => "x",
+      getSecret: async (k) => vaultStore[k] ?? "",
+      readSecrets: async () => ({ ...vaultStore }),
+      setSecretConfirmed: async (k, v) => {
+        if (failSave && k === failSave) throw new Error(`vault save failed for ${k}`);
+        vaultStore[k] = v;
+      },
+      deleteSecret: async (k) => {
+        delete vaultStore[k];
+        return { vaultwarden: true, local: true };
+      },
+    };
+    const transfer = (keyName, secret) => {
+      const keyFile = join(root2, "proof.key");
+      writeFileSync(keyFile, renderTsigKeyFile([{ name: keyName, secret }]), { mode: 0o600 });
+      const r = sh(`dig +time=2 +tries=1 @127.0.0.1 -p 25473 -k ${keyFile} AXFR ${ZONE}`);
+      const text = `${r.stdout}\n${r.stderr}`;
+      const failed = /Transfer failed|REFUSED|BADKEY|TSIG verify failure/i.test(text);
+      return { ok: r.status === 0 && !failed && /\bSOA\b/.test(text), detail: "axfr" };
+    };
+    const nsupdate = (keyName, secret, label) => {
+      const keyFile = join(root2, "update.key");
+      writeFileSync(keyFile, renderTsigKeyFile([{ name: keyName, secret }]), { mode: 0o600 });
+      const script = join(root2, "update.txt");
+      writeFileSync(script, `server 127.0.0.1 25473\nzone ${ZONE}\nupdate add ${label}.${ZONE} 60 A 127.0.0.8\nsend\n`);
+      return sh(`nsupdate -k ${keyFile} ${script}`);
+    };
+    const retransfer = () =>
+      proveSecondaryRetransfer({
+        primaryExec: primary.exec,
+        secondaryExec: secondary.exec,
+        primaryHost: "127.0.0.1",
+        primaryPort: 25473,
+        zone: ZONE,
+        retransferCmd: `rndc -c ${join(sDir, "rndc.conf")} retransfer`,
+        zonestatusCmd: `rndc -c ${join(sDir, "rndc.conf")} zonestatus`,
+        waitMs: 8000,
+        intervalMs: 200,
+      });
+    const proveUpdate = (keyName, secret) =>
+      proveDnsUpdate({
+        exec: primary.exec,
+        upload: primary.upload,
+        server: "127.0.0.1",
+        port: 25473,
+        zone: ZONE,
+        keyName,
+        secret,
+      });
+    const localHost = (label) => ({
+      label,
+      exec: {
+        run(cmd) {
+          const r = sh(cmd);
+          return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+        },
+      },
+      upload(path, content) {
+        writeFileSync(path, content, { mode: 0o600 });
+      },
+    });
+
+    try {
+      const liveOnly = Buffer.from("live-only-tsig-secret-live-only!!").toString("base64");
+      writeFileSync(primary.keyPath, renderTsigKeyFile([{ name: "hdc-bind-xfer", secret: liveOnly }]), { mode: 0o640 });
+      writeFileSync(secondary.keyPath, renderTsigKeyFile([{ name: "hdc-bind-xfer", secret: liveOnly }]), { mode: 0o640 });
+      expect(sh(`rndc -c ${join(pDir, "rndc.conf")} reload`).status).toBe(0);
+      expect(sh(`rndc -c ${join(sDir, "rndc.conf")} reload`).status).toBe(0);
+      await runBindTsigRotate({
+        phase: "prepare",
+        vault,
+        vaultKey: "HDC_BIND_TSIG_KEY",
+        servers: { primary, secondary },
+        waitMs: 8000,
+        intervalMs: 250,
+        transfer,
+        proveUpdate,
+        retransfer,
+        log: () => {},
+      });
+      expect(secretForKey(readFileSync(primary.keyPath, "utf8"), "hdc-bind-xfer")).toBe(liveOnly);
+      expect(transfer("hdc-bind-xfer", liveOnly).ok).toBe(true);
+      // Return to the original secret so the rest of the rotation starts from a known key.
+      writeFileSync(
+        primary.keyPath,
+        renderTsigKeyFile([{ name: "hdc-bind-xfer", secret: OLD }]),
+        { mode: 0o640 },
+      );
+      writeFileSync(
+        secondary.keyPath,
+        renderTsigKeyFile([{ name: "hdc-bind-xfer", secret: OLD }]),
+        { mode: 0o640 },
+      );
+      writeFileSync(
+        primary.localPath,
+        readFileSync(primary.localPath, "utf8").replaceAll("hdc-bind-xfer-next", "hdc-bind-xfer"),
+      );
+      writeFileSync(
+        secondary.localPath,
+        readFileSync(secondary.localPath, "utf8").replace("key hdc-bind-xfer-next", "key hdc-bind-xfer"),
+      );
+      delete vaultStore.HDC_BIND_TSIG_KEY_NEXT;
+      expect(sh(`rndc -c ${join(pDir, "rndc.conf")} reload`).status).toBe(0);
+      expect(sh(`rndc -c ${join(sDir, "rndc.conf")} reload`).status).toBe(0);
+
+      failSave = "HDC_BIND_TSIG_KEY_NEXT";
+      await expect(
+        runBindTsigRotate({
+          phase: "prepare",
+          vault,
+          vaultKey: "HDC_BIND_TSIG_KEY",
+          servers: { primary, secondary },
+          transfer,
+          proveUpdate: () => {},
+          log: () => {},
+        }),
+      ).rejects.toThrow(/vault save failed/);
+      expect(secretForKey(readFileSync(primary.keyPath, "utf8"), "hdc-bind-xfer-next")).toBe("");
+      failSave = "";
+
+      await runBindTsigRotate({
+        phase: "prepare",
+        vault,
+        vaultKey: "HDC_BIND_TSIG_KEY",
+        servers: { primary, secondary },
+        waitMs: 8000,
+        intervalMs: 250,
+        transfer,
+        proveUpdate,
+        retransfer,
+        log: () => {},
+      });
+      const pending = vaultStore.HDC_BIND_TSIG_KEY_NEXT;
+
+      mkdirSyncFs(join(credRoot, "renewal"), { recursive: true });
+      const credA = join(credRoot, "hdc-dns-rfc2136.ini");
+      const credB = join(credRoot, "hdc-dns-rfc2136-lab.ini");
+      writeFileSync(credA, `dns_rfc2136_name = hdc-bind-xfer\ndns_rfc2136_secret = ${OLD}\n`, { mode: 0o600 });
+      writeFileSync(credB, `dns_rfc2136_name = hdc-bind-xfer\ndns_rfc2136_secret = ${OLD}\n`, { mode: 0o600 });
+      writeFileSync(join(credRoot, "renewal", "lab.conf"), `dns_rfc2136_credentials = ${credB}\n`);
+      const hosts = [localHost("standin-a")];
+      await runBindTsigAcme({ hosts, secret: pending, credRoot, log: () => {} });
+      expect(readFileSync(credA, "utf8")).toContain("hdc-bind-xfer-next");
+      expect(readFileSync(credA, "utf8")).not.toContain(OLD);
+
+      writeFileSync(credB, `dns_rfc2136_name = hdc-bind-xfer\ndns_rfc2136_secret = ${OLD}\n`, { mode: 0o600 });
+      await expect(
+        runBindTsigRotate({
+          phase: "retire",
+          acmeUpdated: true,
+          vault,
+          vaultKey: "HDC_BIND_TSIG_KEY",
+          servers: { primary, secondary },
+          transfer,
+          checkAcme: (expect) => checkAcmeCredentialFiles({ hosts, credRoot, ...expect }),
+          log: () => {},
+        }),
+      ).rejects.toThrow(/old TSIG secret|does not/);
+
+      await runBindTsigAcme({ hosts, secret: pending, credRoot, log: () => {} });
+      const realReload = secondary.reloadCmd;
+      const flag = join(root2, "retire-fail");
+      writeFileSync(flag, "1");
+      secondary.reloadCmd = `if [ -f ${flag} ]; then rm -f ${flag}; exit 1; fi; ${realReload}`;
+      await expect(
+        runBindTsigRotate({
+          phase: "retire",
+          acmeUpdated: true,
+          vault,
+          vaultKey: "HDC_BIND_TSIG_KEY",
+          servers: { primary, secondary },
+          waitMs: 4000,
+          intervalMs: 200,
+          transfer,
+          checkAcme: (expect) => checkAcmeCredentialFiles({ hosts, credRoot, ...expect }),
+          log: () => {},
+        }),
+      ).rejects.toThrow(/rndc reload failed on secondary/);
+      secondary.reloadCmd = realReload;
+      expect(nsupdate("hdc-bind-xfer-next", pending, "afterfail").status).toBe(0);
+      expect(secretForKey(readFileSync(primary.keyPath, "utf8"), "hdc-bind-xfer")).toBe(OLD);
+
+      failSave = "HDC_BIND_TSIG_KEY";
+      await expect(
+        runBindTsigRotate({
+          phase: "retire",
+          acmeUpdated: true,
+          vault,
+          vaultKey: "HDC_BIND_TSIG_KEY",
+          servers: { primary, secondary },
+          waitMs: 8000,
+          intervalMs: 250,
+          transfer,
+          retransfer,
+          checkAcme: (expect) => checkAcmeCredentialFiles({ hosts, credRoot, ...expect }),
+          log: () => {},
+        }),
+      ).rejects.toThrow(/vault save failed/);
+      expect(vaultStore.HDC_BIND_TSIG_KEY).toBe(OLD);
+      expect(vaultStore.HDC_BIND_TSIG_KEY_NEXT).toBe(pending);
+      expect(nsupdate("hdc-bind-xfer-next", pending, "aftervault").status).toBe(0);
+      failSave = "";
+
+      await runBindTsigRotate({
+        phase: "retire",
+        acmeUpdated: true,
+        vault,
+        vaultKey: "HDC_BIND_TSIG_KEY",
+        servers: { primary, secondary },
+        waitMs: 8000,
+        intervalMs: 250,
+        transfer,
+        retransfer,
+        checkAcme: (expect) => checkAcmeCredentialFiles({ hosts, credRoot, ...expect }),
+        log: () => {},
+      });
+      expect(vaultStore.HDC_BIND_TSIG_KEY).toBe(pending);
+
+      await expect(
+        runBindTsigRotate({
+          phase: "prepare",
+          vault,
+          vaultKey: "HDC_BIND_TSIG_KEY",
+          servers: { primary, secondary },
+          transfer,
+          proveUpdate: () => {},
+          log: () => {},
+        }),
+      ).rejects.toThrow(/refusing prepare/);
+
+      writeFileSync(credA, `dns_rfc2136_name = hdc-bind-xfer\ndns_rfc2136_secret = ${pending}\n`, { mode: 0o600 });
+      writeFileSync(credB, `dns_rfc2136_name = hdc-bind-xfer\ndns_rfc2136_secret = ${pending}\n`, { mode: 0o600 });
+      const canonical = checkAcmeCredentialFiles({ hosts, credRoot, expectName: "hdc-bind-xfer" });
+      expect(canonical.ok).toBe(true);
+      await runBindTsigRotate({
+        phase: "prepare",
+        acmeCanonical: canonical.ok,
+        vault,
+        vaultKey: "HDC_BIND_TSIG_KEY",
+        servers: { primary, secondary },
+        waitMs: 8000,
+        intervalMs: 250,
+        transfer,
+        proveUpdate,
+        retransfer,
+        log: () => {},
+      });
+      expect(vaultStore.HDC_BIND_TSIG_KEY_NEXT).toBeTruthy();
+      expect(vaultStore.HDC_BIND_TSIG_KEY_NEXT).not.toBe(pending);
+    } finally {
+      sh(`rndc -c ${join(pDir, "rndc.conf")} stop || true`);
+      sh(`rndc -c ${join(sDir, "rndc.conf")} stop || true`);
+      rmSync(root2, { recursive: true, force: true });
+    }
+  }, 120000);
 });

@@ -34,6 +34,8 @@ hdc run service bind maintain -- --only record --zone example.invalid --name pro
 hdc run service bind maintain -- --only record --zone example.invalid --name projects
 hdc run service bind maintain -- --only tsig --dry-run
 hdc run service bind maintain -- --only tsig
+hdc run service bind maintain -- --only tsig --phase acme --dry-run
+hdc run service bind maintain -- --only tsig --phase acme
 hdc run service bind maintain -- --only tsig --phase retire --acme-updated
 ```
 
@@ -43,13 +45,13 @@ hdc run service bind maintain -- --only tsig --phase retire --acme-updated
 
 BIND cannot keep two secrets under one key name. Phase one (`--only tsig`) saves a new secret to vault `HDC_BIND_TSIG_KEY_NEXT` before either server uses it, adds key `hdc-bind-xfer-next`, leaves `hdc-bind-xfer` on the old secret, and points the secondary transfer at the new key. ACME clients that still use `hdc-bind-xfer` and the old secret keep working.
 
-Between the phases, update every DNS-01 credential file. Do not run nginx-waf maintain for this. On each nginx and nginx-waf node, edit `/etc/letsencrypt/hdc-dns-rfc2136.ini` and any `/etc/letsencrypt/hdc-dns-rfc2136-<zone>.ini` so `dns_rfc2136_name` is `hdc-bind-xfer-next` and `dns_rfc2136_secret` is the value of vault `HDC_BIND_TSIG_KEY_NEXT`. Keep the file mode. nginx and nginx-waf maintain read the current vault key and the configured name `hdc-bind-xfer`, so running them between the phases would write the old secret back.
+Between the phases, run `--only tsig --phase acme`. It finds nginx and nginx-waf nodes from their configs, and in `/etc/letsencrypt/hdc-dns-rfc2136.ini` and `hdc-dns-rfc2136-*.ini` changes only `dns_rfc2136_name` and `dns_rfc2136_secret`. The secret is sent on SSH stdin. It does not run certbot, reload nginx, or call nginx-waf maintain. Files whose key name is neither `hdc-bind-xfer` nor `hdc-bind-xfer-next` are left alone and reported. nginx and nginx-waf maintain read the current vault key and the configured name `hdc-bind-xfer`, so running them between the phases would write the old secret back.
 
-Phase two (`--only tsig --phase retire --acme-updated`) refuses to run without `--acme-updated`. It puts the new secret on both key names, points transfers back at `hdc-bind-xfer`, confirms a transfer signed with the old secret is refused, then stores the new secret in `HDC_BIND_TSIG_KEY`. `hdc-bind-xfer-next` stays as an alias with the new secret so the updated ACME files keep working. A later nginx or nginx-waf maintain, chosen by the operator, can rewrite those files to `hdc-bind-xfer`.
+Phase two (`--only tsig --phase retire --acme-updated`) refuses to run without `--acme-updated`. It also reads the credential files, and any renewal config that names another credentials file, and refuses if a host cannot be checked or a file still holds the old secret. It puts the new secret on both key names, points transfers back at `hdc-bind-xfer`, and confirms a transfer signed with the live secret read before the change is refused. Only after that does it save the new secret to `HDC_BIND_TSIG_KEY` with a confirmed vault write, remove this run's backups, then delete `HDC_BIND_TSIG_KEY_NEXT`. Saving the vault after the servers change means a failed save can roll the servers back to the overlap state, and the pending copy stays until the main key readback matches. If the main key is already confirmed, a later failure leaves the servers retired and asks for a rerun instead of restoring the old secret. `hdc-bind-xfer-next` stays as an alias with the new secret. A later prepare refuses to replace that alias unless the ACME files have been checked and use `hdc-bind-xfer`.
 
-`--dry-run` with `--only tsig` lists the files that would change and writes nothing on any host or in the vault. A rerun reuses a pending vault secret. Key file bytes go over SSH stdin, not the remote command line. On failure both servers are restored from the first backup, reloaded, and the error names each server's state.
+`--dry-run` with `--only tsig` lists the files that would change and writes nothing on any host or in the vault. Prepare dry-run also says that it will add and remove TXT `hdc-tsig-test`. BIND `check-names` rejects a leading underscore, so the reserved owner has none. A rerun reuses a pending vault secret. Each run backs up the live files on both servers before changing either, and a failure restores those backups. After a successful retire the backups are removed because they hold the old secret. Key file bytes go over SSH stdin, not the remote command line.
 
-Do not run `bind deploy` while `hdc-bind-xfer-next` is still on the servers. Deploy rewrites `tsig.key` to the single canonical key.
+`bind deploy` refuses when a live server still has `hdc-bind-xfer-next` whose secret differs from `hdc-bind-xfer`.
 
 ## Single-record maintain
 
@@ -69,7 +71,7 @@ NS below the apex is unreliable on these servers: they recurse with global forwa
 
 ## Common flags
 
-`--instance a|b`, `--destroy-existing`, `--skip-provision`, `--skip-install`, `--skip-disk-resize`, `--skip-log-purge`, `--skip-admin-user`, `--skip-clamav`, `--skip-guest-agent`, `--skip-apt`, `--only record --zone <zone> --name <owner>`, `--only tsig [--phase prepare|retire] [--acme-updated]`, `--dry-run` (only with `--only record` or `--only tsig`), `--no-report`. `--regenerate-tsig` is refused.
+`--instance a|b`, `--destroy-existing`, `--skip-provision`, `--skip-install`, `--skip-disk-resize`, `--skip-log-purge`, `--skip-admin-user`, `--skip-clamav`, `--skip-guest-agent`, `--skip-apt`, `--only record --zone <zone> --name <owner>`, `--only tsig [--phase prepare|acme|retire] [--acme-updated]`, `--dry-run` (only with `--only record` or `--only tsig`), `--no-report`. `--regenerate-tsig` is refused.
 
 ## After deploy
 
