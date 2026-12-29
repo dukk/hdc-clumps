@@ -61,11 +61,14 @@ export async function fetchRdapDomainMeta(apex, opts = {}) {
     `https://rdap.cloudflare.com/rdap/v1/domain/${encodeURIComponent(apex)}`,
   ];
   for (const url of urls) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
     try {
       const res = await fetch(url, {
         redirect: "follow",
         headers: { Accept: "application/rdap+json, application/json" },
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: controller.signal,
       });
       if (!res.ok) continue;
       const body = await res.json();
@@ -75,6 +78,8 @@ export async function fetchRdapDomainMeta(apex, opts = {}) {
       };
     } catch {
       /* try next */
+    } finally {
+      clearTimeout(timer);
     }
   }
   return { expires_at: null, registrar_name: null };

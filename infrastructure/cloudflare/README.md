@@ -26,6 +26,8 @@ hdc run infrastructure cloudflare query --
 hdc run infrastructure cloudflare query -- --export-inventory --yes
 hdc run infrastructure cloudflare query -- --export-inventory --skip-domain-expiry --yes
 hdc run infrastructure cloudflare maintain -- --dry-run
+hdc run infrastructure cloudflare maintain -- --only access --dry-run
+hdc run infrastructure cloudflare maintain -- --help
 hdc help run infrastructure cloudflare
 ```
 
@@ -59,7 +61,7 @@ Limit to one apex: `--zone example.invalid` (with or without import flags).
 
 Omit `page_rules`, `email_routing_rules`, or `email_routing` entirely to leave live Cloudflare rules untouched.
 
-Omit top-level `access` to leave Zero Trust Access untouched. When `access` is present, maintain manages only apps and reusable policies whose names start with `hdc-managed:`. Dashboard-created apps are left alone. `--prune` deletes managed apps and policies that are no longer in config. `--zone` limits Access changes to applications whose hostname is in that zone. `--skip-access` skips the Access step. `--dry-run` prints planned Access creates, updates, and deletes and makes no write calls.
+Omit top-level `access` to leave Zero Trust Access untouched. When `access` is present, maintain manages only apps and reusable policies whose names start with `hdc-managed:`. Dashboard-created apps are left alone. `--prune` deletes managed apps and policies that are no longer in config. `--zone` limits Access changes to applications whose hostname is in that zone. `--skip-access` skips the Access step. `--only access` runs only the Access sync: it does not plan or apply DNS, page rules, or email routing, and it does not take the post-apply DNS snapshot. `--dry-run` prints planned Access creates, updates, and deletes and makes no write calls.
 
 Access uses the account-level API. Account id comes from `cloudflare.account_id`, then `HDC_CLOUDFLARE_ACCOUNT_ID`, then the account id on a listed zone.
 
@@ -71,7 +73,11 @@ After a live maintain, stderr logs each managed app AUD and the Access team doma
 
 **query:** `--zone <name>`, `--import-zones`, `--import-page-rules`, `--import-email-routing`, `--yes` (skip import confirm)
 
-**maintain:** `--zone <name>`, `--dry-run`, `--prune` (delete live resources not in config for managed keys), `--skip-page-rules`, `--skip-email-routing`, `--skip-access`, `--no-report`, `--report <path>`
+**maintain:** `--zone <name>`, `--dry-run`, `--prune` (delete live resources not in config for managed keys), `--skip-dns`, `--skip-page-rules`, `--skip-email-routing`, `--skip-access`, `--only <sections>` (comma list of `dns`, `page-rules`, `email-routing`, `access`), `--no-report`, `--report <path>`, `--help` / `-h`
+
+`--only` selects sections; omitted sections are skipped. `--only access` works with `--dry-run`, `--zone`, and `--prune`. Unknown flags print an error plus usage and exit non-zero before any API call. `--help` prints usage and exits 0.
+
+List helpers stop paginating on an empty page, when the running count reaches `total_count`, when `page >= total_pages` (if present), or when a page returns fewer than `per_page` items. A hard cap of 1000 pages throws instead of looping. Email Routing list responses may omit `total_pages`; maintain still finishes the post-plan DNS snapshot.
 
 ## Notes
 

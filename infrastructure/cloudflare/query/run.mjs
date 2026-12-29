@@ -363,11 +363,13 @@ async function main() {
     `done: ${discoveredZones.length} zone(s) discovered, ${state.account_zones.length} managed, ${state.unmanaged_zones.length} unmanaged, ${domainsSummary.length} domain(s)`
   );
 
-  process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-  if (state.missing_configured_zones.length) process.exitCode = 1;
+  const exitCode = state.missing_configured_zones.length ? 1 : 0;
+  process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`, () => {
+    process.exit(exitCode);
+  });
 }
 
 main().catch((e) => {
   log(`failed: ${e instanceof Error ? e.message : String(e)}`);
-  process.exitCode = 1;
+  process.exit(1);
 });

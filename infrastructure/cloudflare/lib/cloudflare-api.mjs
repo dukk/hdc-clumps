@@ -26,6 +26,24 @@
 
 /** @typedef {{ enabled?: boolean; name?: string; matchers?: unknown[]; actions: unknown[] }} CfEmailRoutingCatchAll */
 
+/** Hard stop so a broken paginated endpoint cannot loop forever. */
+export const LIST_ALL_MAX_PAGES = 1000;
+
+const REQUEST_TIMEOUT_MS = 120_000;
+
+/**
+ * @param {unknown} value
+ * @returns {number | null}
+ */
+function finiteNumber(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const n = Number(value);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
 /**
  * @param {unknown} body
  * @returns {string}
@@ -85,16 +103,24 @@ export function createCloudflareClient(opts) {
         if (v !== undefined && v !== "") url.searchParams.set(k, v);
       }
     }
-    const res = await fetch(url, {
-      method: req.method ?? "GET",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: req.body !== undefined ? JSON.stringify(req.body) : undefined,
-      signal: AbortSignal.timeout(120_000),
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    if (typeof timer.unref === "function") timer.unref();
+    let res;
+    try {
+      res = await fetch(url, {
+        method: req.method ?? "GET",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: req.body !== undefined ? JSON.stringify(req.body) : undefined,
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
     let body = null;
     const text = await res.text();
     if (text) {
@@ -107,7 +133,7 @@ export function createCloudflareClient(opts) {
     if (!res.ok || (body && typeof body === "object" && body.success === false)) {
       throw new Error(cloudflareErrorMessage(body) || `HTTP ${res.status}`);
     }
-    return /** @type {{ success?: boolean; result?: unknown; result_info?: { page: number; per_page: number; total_pages: number } }} */ (
+    return /** @type {{ success?: boolean; result?: unknown; result_info?: { page?: number; per_page?: number; count?: number; total_count?: number; total_pages?: number } }} */ (
       body ?? {}
     );
   }
@@ -120,14 +146,28 @@ export function createCloudflareClient(opts) {
     /** @type {unknown[]} */
     const items = [];
     let page = 1;
+    const requestedPerPage = 100;
     for (;;) {
+      if (page > LIST_ALL_MAX_PAGES) {
+        throw new Error(
+          `Cloudflare API pagination exceeded ${LIST_ALL_MAX_PAGES} pages for ${path}`
+        );
+      }
       const res = await request(path, {
-        query: { ...query, page: String(page), per_page: "100" },
+        query: { ...query, page: String(page), per_page: String(requestedPerPage) },
       });
       const chunk = Array.isArray(res.result) ? res.result : [];
       items.push(...chunk);
-      const info = res.result_info;
-      if (!info || page >= info.total_pages) break;
+      const info =
+        res.result_info && typeof res.result_info === "object" ? res.result_info : null;
+      const perPage = finiteNumber(info?.per_page) ?? requestedPerPage;
+      const totalCount = finiteNumber(info?.total_count);
+      const totalPages = finiteNumber(info?.total_pages);
+
+      if (chunk.length === 0) break;
+      if (totalCount != null && items.length >= totalCount) break;
+      if (totalPages != null && page >= totalPages) break;
+      if (chunk.length < perPage) break;
       page += 1;
     }
     return items;
