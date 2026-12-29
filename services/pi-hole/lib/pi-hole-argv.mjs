@@ -3,7 +3,7 @@
  * Unknown flags fail before any instance call. --help prints usage and exits.
  */
 
-export const MAINTAIN_ONLY_SECTIONS = Object.freeze(["groups", "lists", "clients"]);
+export const MAINTAIN_ONLY_SECTIONS = Object.freeze(["groups", "lists", "clients", "webpassword"]);
 
 const MAINTAIN_VALUE_FLAGS = new Set([
   "instance",
@@ -75,7 +75,9 @@ export const PIHOLE_MAINTAIN_USAGE = [
   "  --system-id <id>             Limit to one system id",
   "  --only groups,lists,clients  Sync only declared group/list/client sections",
   "                               Skips gravity-all, core update, allowlist, baseline, and network",
-  "  --dry-run                    With --only, show the group/list/client diff and write nothing",
+  "  --only webpassword           Rotate the admin password on every Pi-hole and the homepage widget",
+  "                               Skips every other maintain step",
+  "  --dry-run                    With --only, show the planned change and write nothing",
   "                               Without --only, maintain exits before any call",
   "  --prune                      Delete undeclared items in declared sections only",
   "  --skip-allowlist             Skip allowlist sync",
@@ -166,16 +168,19 @@ export function parseOnlySections(raw) {
     .map((s) => s.trim())
     .filter(Boolean);
   if (!parts.length) {
-    return { ok: false, sections: null, errors: ["--only needs a comma-separated list (groups, lists, clients)"] };
+    return { ok: false, sections: null, errors: ["--only needs a comma-separated list (groups, lists, clients, webpassword)"] };
   }
   /** @type {string[]} */
   const errors = [];
   for (const part of parts) {
     if (!MAINTAIN_ONLY_SECTIONS.includes(part)) {
-      errors.push(`unknown section ${JSON.stringify(part)} (expected groups, lists, clients)`);
+      errors.push(`unknown section ${JSON.stringify(part)} (expected groups, lists, clients, webpassword)`);
     }
   }
   if (errors.length) return { ok: false, sections: null, errors };
+  if (parts.includes("webpassword") && parts.length !== 1) {
+    return { ok: false, sections: null, errors: ["--only webpassword cannot be combined with other sections"] };
+  }
   return { ok: true, sections: new Set(parts), errors: [] };
 }
 

@@ -6,7 +6,7 @@ Deploy Pi-hole on Proxmox LXC (multi-instance), sync allowlist exceptions, updat
 
 - **Config:** [`config.example.json`](config.example.json) → `config.json` (in hdc-private for production)
 - **Inventory:** optional [`inventory/manual/systems/pi-hole-a.json`](../../../inventory/manual/systems/pi-hole-a.json), [`pi-hole-b.json`](../../../inventory/manual/systems/pi-hole-b.json)
-- **Secrets:** vault key `HDC_PIHOLE_WEBPASSWORD` (override with `webpassword_vault_key`) is read before plain-text `defaults.pihole.webpassword`. LXC root password uses `proxmox.lxc.password_vault_key` or `HDC_LXC_ROOT_PASSWORD_<SYSTEM_ID>`. Plain text still works and prints a warning that names the field, not the value. Adding the vault value does not by itself change a live Pi-hole password; maintain does not rewrite the web password.
+- **Secrets:** vault key `HDC_PIHOLE_WEBPASSWORD` (override with `webpassword_vault_key`) is read before plain-text `defaults.pihole.webpassword`. LXC root password uses `proxmox.lxc.password_vault_key` or `HDC_LXC_ROOT_PASSWORD_<SYSTEM_ID>`. Plain text still works and prints a warning that names the field, not the value. Adding the vault value does not by itself change a live Pi-hole password. A normal maintain does not rewrite the web password. Use `--only webpassword` for a rotation.
 
 ## Commands
 
@@ -22,9 +22,32 @@ hdc run service pi-hole maintain --
 hdc run service pi-hole query -- --live
 hdc run service pi-hole maintain -- --only groups,lists,clients --dry-run
 hdc run service pi-hole maintain -- --only groups,lists,clients
+hdc run service pi-hole maintain -- --only webpassword --dry-run
+hdc run service pi-hole maintain -- --only webpassword
 hdc run service pi-hole query -- --instance a
 hdc run service pi-hole query -- --api
 ```
+
+## Admin password rotation
+
+`hdc run service pi-hole maintain -- --only webpassword` rotates the admin password on every configured Pi-hole and updates the homepage Pi-hole widget key. It skips gravity, core update, allowlist, group sync, guest baseline, and network apply. `--instance` and `--system-id` are refused because both Pi-holes must change together. `--dry-run` lists the planned writes and changes nothing.
+
+The vault key is `HDC_PIHOLE_WEBPASSWORD`, or `webpassword_vault_key` when that is set. If the instances resolve to different keys, the run stops. A live run also stops unless hdc provides `setSecretConfirmed` and `deleteSecret`.
+
+Order:
+
+1. Read-only preflight: both Pi-holes answer, the password command exists, API login works, and the homepage host has its `.env`.
+2. Save the new password to `<KEY>_NEXT` with a confirmed vault write. The main key still holds the old password.
+3. Set the password on each Pi-hole and confirm the new password logs in and the old password is refused. Each API session is closed.
+4. Save the new password to the main key, update only the homepage `HOMEPAGE_VAR_PIHOLE_*_KEY` lines, keep owner and mode, restart the homepage container, verify, then delete the pending key.
+
+The pending key is written first so a crash still leaves the new password in the vault. The main key stays on the old value until both Pi-holes accept the new password, so query and other vault readers are not pointed at a password one host still rejects. A rerun reuses `<KEY>_NEXT` and checks which password each host currently accepts.
+
+Pi-hole v6 `pihole setpassword` and v5 `pihole -a -p` read the password from stdin when called with no argument. The password is sent twice on SSH stdin, using the same Proxmox SSH user and options as `pct exec`. It is not placed on argv. The existing configure path still passes `pihole setpassword '<password>'` on argv; this rotation does not use that path.
+
+If one host fails, the report says for each host whether the new password works, the old password works, or the state is unknown. Neither password is printed. Rerunning is safe while the pending key remains. If a set command was sent and not confirmed, including Ctrl-C or a timeout, the host state is `unknown` rather than unchanged.
+
+The homepage widget key in this clump is the admin web password, injected as `HOMEPAGE_VAR_PIHOLE_<LETTER>_KEY`. If the live `.env` value is neither the current nor the pending web password, the run stops and treats that key as an app password. Other consumers: Pi-hole query, deploy, configure, and group sync read the vault at run time. Uptime Kuma and Gatus examples check the admin URL or DNS and do not store this password. This repo has no nebula-sync, gravity-sync, or Pi-hole exporter that reads it. A leftover plain-text `defaults.pihole.webpassword` is only a fallback when the vault key is missing; rotation does not rewrite it.
 
 ## Allowlist (exceptions)
 
@@ -98,7 +121,7 @@ hdc run service pi-hole maintain -- --only groups,lists,clients --instance a
 
 ## Common flags
 
-`--instance a|b`, `--system-id pi-hole-b`, `--skip-install`, `--skip-existing`, `--redeploy-existing`, `--skip-core-update` (maintain), `--apply-network` (maintain: stop CT, set Proxmox `net0` from `proxmox.lxc.ip_config` or `ip` + `proxmox.network.gateway`), `--webpassword` (override config), `--dry-run` (maintain: only with `--only groups,lists,clients`), `--api` (query: require the groups/lists/clients listing), `--no-report`.
+`--instance a|b`, `--system-id pi-hole-b`, `--skip-install`, `--skip-existing`, `--redeploy-existing`, `--skip-core-update` (maintain), `--apply-network` (maintain: stop CT, set Proxmox `net0` from `proxmox.lxc.ip_config` or `ip` + `proxmox.network.gateway`), `--webpassword` (override config), `--dry-run` (maintain: only with `--only groups,lists,clients` or `--only webpassword`), `--api` (query: require the groups/lists/clients listing), `--no-report`.
 
 Static IP in config: use `deployments[].proxmox.lxc.ip_config` as `192.0.2.4/24,gw=192.0.2.1` (or `ip: 192.0.2.4/24` with `defaults.proxmox.network.gateway`). Not the QEMU-style `ip` field alone on deploy without gateway.
 

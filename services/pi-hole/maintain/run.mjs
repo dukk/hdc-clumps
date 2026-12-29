@@ -38,6 +38,7 @@ import { configurePiHoleInCt, maintainPiHoleInCt } from "hdc/package/pi-hole-con
 import { piHoleReportExtraSections } from "hdc/package/pi-hole-report.mjs";
 import { runOperationReportTail } from "hdc/package/operation-report.mjs";
 import { loadClumpConfigFromClumpRoot } from "hdc/package/clump-run-config.mjs";
+import { loadRotateConfigs, rotatePiHoleWebPassword } from "../lib/pi-hole-webpassword-rotate.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const target = basename(dirname(here));
@@ -253,6 +254,47 @@ async function main() {
     errout.write(`[hdc] ${target} ${verb}: ${dryRunRefusal}\n`);
     process.stdout.write(`${JSON.stringify({ ok: false, target, verb, message: dryRunRefusal }, null, 2)}\n`);
     process.exitCode = 1;
+    return;
+  }
+
+  if (parsedArgv.only?.has("webpassword")) {
+    errout.write(`[hdc] ${target} ${verb}: Pi-hole admin password rotation (stderr log; JSON on stdout).\n`);
+    let loaded;
+    try {
+      loaded = loadRotateConfigs(clumpRoot, join(clumpRoot, "..", "homepage"));
+    } catch (e) {
+      const message = `config failed to load: ${String(/** @type {Error} */ (e).message || e)}`;
+      errout.write(`[hdc] ${target} ${verb}: ${message}\n`);
+      process.stdout.write(`${JSON.stringify({ ok: false, target, verb, message }, null, 2)}\n`);
+      process.exitCode = 1;
+      return;
+    }
+    const vaultAccess = createPackageVaultAccess();
+    await vaultAccess.unlock({});
+    const result = await rotatePiHoleWebPassword({
+      dryRun: parsedArgv.dryRun,
+      flags: parsedArgv.flags,
+      piholeCfg: loaded.pihole.data,
+      homepageCfg: loaded.homepage.data,
+      proxmoxRoot,
+      vault: vaultAccess,
+      log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+    });
+    const payload = { ok: result.ok, target, verb, only: ["webpassword"], rotation: result };
+    if (result.ok) {
+      runOperationReportTail({
+        clumpRoot,
+        repoRoot: root,
+        verb,
+        argv: process.argv.slice(2),
+        payload,
+        ok: true,
+        extraSections: piHoleReportExtraSections,
+        log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+      });
+    }
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    process.exitCode = result.ok ? 0 : 1;
     return;
   }
 

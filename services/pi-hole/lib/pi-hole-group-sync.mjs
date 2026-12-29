@@ -32,7 +32,7 @@ export function hasGroupSyncConfig(pihole) {
  */
 export function fullMaintainDryRunRefusal(parsed) {
   if (parsed?.dryRun && !parsed?.only) {
-    return "--dry-run writes nothing only with --only groups,lists,clients. A full maintain still runs network apply checks, gravity, core update, allowlist, configure, and the guest baseline, and those paths write.";
+    return "--dry-run writes nothing only with --only groups,lists,clients or --only webpassword. A full maintain still runs network apply checks, gravity, core update, allowlist, configure, and the guest baseline, and those paths write.";
   }
   return null;
 }

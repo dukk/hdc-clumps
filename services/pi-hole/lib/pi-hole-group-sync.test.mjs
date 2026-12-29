@@ -577,7 +577,7 @@ describe("pi-hole group sync", () => {
 
   it("refuses a full maintain dry-run before any instance call", () => {
     const full = parsePiHoleMaintainArgv(["--dry-run"]);
-    expect(fullMaintainDryRunRefusal(full)).toMatch(/--only groups,lists,clients/);
+    expect(fullMaintainDryRunRefusal(full)).toMatch(/--only groups,lists,clients or --only webpassword/);
     const scoped = parsePiHoleMaintainArgv(["--dry-run", "--only", "groups,lists,clients"]);
     expect(fullMaintainDryRunRefusal(scoped)).toBeNull();
     expect(parsePiHoleMaintainArgv(["--apply-network", "--dry-run"]).dryRun).toBe(true);
