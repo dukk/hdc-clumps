@@ -26,6 +26,35 @@ export function hasGroupSyncConfig(pihole) {
 }
 
 /**
+ * Full maintain cannot dry-run gravity, core update, allowlist, configure, or baseline.
+ * Those paths write. A dry run is allowed only with --only, which skips them.
+ * @param {{ dryRun?: boolean, only?: Set<string> | null }} parsed
+ */
+export function fullMaintainDryRunRefusal(parsed) {
+  if (parsed?.dryRun && !parsed?.only) {
+    return "--dry-run writes nothing only with --only groups,lists,clients. A full maintain still runs network apply checks, gravity, core update, allowlist, configure, and the guest baseline, and those paths write.";
+  }
+  return null;
+}
+
+/**
+ * Query keeps the previous status result when the API listing is unavailable,
+ * unless groups/lists/clients are declared or the caller passed --api.
+ * @param {Record<string, unknown>} pihole
+ * @param {Record<string, string>} [flags]
+ */
+export function queryApiSectionRequired(pihole, flags = {}) {
+  return hasGroupSyncConfig(pihole) || flags.api !== undefined;
+}
+
+/**
+ * @param {string} reason
+ */
+export function unavailableApiSection(reason) {
+  return { ok: false, available: false, message: reason };
+}
+
+/**
  * @param {Record<string, unknown>} cfg
  */
 export function groupSyncConfigFromClump(cfg) {
@@ -706,6 +735,45 @@ export function diffInstances(snapshots) {
 }
 
 /**
+ * Writable group fields for PUT. FTL resets omitted comment to NULL and omitted enabled to true.
+ * @param {{ name?: unknown, enabled?: unknown, comment?: unknown }} live
+ * @param {{ name: string, enabled?: boolean, comment?: string | null }} declared
+ */
+export function groupPutBody(live, declared) {
+  return {
+    name: declared.name || String(live?.name ?? ""),
+    enabled: declared.enabled !== undefined ? declared.enabled : live?.enabled !== false,
+    comment: declared.comment !== undefined ? declared.comment : (live?.comment ?? null),
+  };
+}
+
+/**
+ * @param {{ type?: unknown, enabled?: unknown, comment?: unknown }} live
+ * @param {{ type: "allow" | "block", enabled?: boolean, comment?: string | null }} declared
+ * @param {number[]} groupIds
+ */
+export function listPutBody(live, declared, groupIds) {
+  return {
+    type: declared.type || live?.type,
+    enabled: declared.enabled !== undefined ? declared.enabled : live?.enabled !== false,
+    comment: declared.comment !== undefined ? declared.comment : (live?.comment ?? null),
+    groups: groupIds,
+  };
+}
+
+/**
+ * @param {{ comment?: unknown }} live
+ * @param {{ comment?: string | null }} declared
+ * @param {number[]} groupIds
+ */
+export function clientPutBody(live, declared, groupIds) {
+  return {
+    comment: declared.comment !== undefined ? declared.comment : (live?.comment ?? null),
+    groups: groupIds,
+  };
+}
+
+/**
  * @param {any} api
  * @param {ReturnType<typeof parseGroupSyncConfig>} desired
  * @param {ReturnType<typeof planInstanceSync>} plan
@@ -727,11 +795,9 @@ async function applyPlan(api, desired, plan, sections) {
           });
         } else if (change.action === "update") {
           const live = (await api.getGroups()).find((g) => g.name === change.name);
-          await api.replaceGroup(String(change.name), {
-            name: live.name,
-            enabled: declared.enabled ?? live.enabled,
-            comment: declared.comment !== undefined ? declared.comment : live.comment,
-          });
+          // PUT replaces the row. Omitted comment becomes NULL and omitted enabled becomes true.
+          // Always send the merged writable fields. Sending the current name leaves the group unrenamed.
+          await api.replaceGroup(String(change.name), groupPutBody(live, declared));
         }
       } else if (section === "lists") {
         const declared = desired.lists.find((l) => l.address === change.address && l.type === change.type);
@@ -756,12 +822,7 @@ async function applyPlan(api, desired, plan, sections) {
           if (resolved.missing.length) {
             throw new Error(`list ${declared.address} references unknown group ${resolved.missing[0]}`);
           }
-          await api.replaceList(declared.address, declared.type, {
-            type: declared.type,
-            comment: declared.comment !== undefined ? declared.comment : live.comment,
-            groups: resolved.ids,
-            enabled: declared.enabled ?? live.enabled,
-          });
+          await api.replaceList(declared.address, declared.type, listPutBody(live, declared, resolved.ids));
         }
       } else if (section === "clients") {
         const declared = desired.clients.find((c) => c.client.toLowerCase() === String(change.client).toLowerCase());
@@ -780,10 +841,11 @@ async function applyPlan(api, desired, plan, sections) {
           });
           // Pi-hole assigns Default on create. A declared membership without Default must replace it.
           if (declared.groups) {
-            await api.replaceClient(declared.client, {
-              comment: declared.comment ?? null,
-              groups: resolved.ids,
-            });
+            await api.replaceClient(declared.client, clientPutBody(
+              { comment: declared.comment ?? null, groups: resolved.ids },
+              declared,
+              resolved.ids,
+            ));
           }
         } else if (change.action === "update") {
           const live = (await api.getClients()).find(
@@ -794,10 +856,7 @@ async function applyPlan(api, desired, plan, sections) {
           if (resolved.missing.length) {
             throw new Error(`client ${declared.client} references unknown group ${resolved.missing[0]}`);
           }
-          await api.replaceClient(String(live.client), {
-            comment: declared.comment !== undefined ? declared.comment : live.comment,
-            groups: resolved.ids,
-          });
+          await api.replaceClient(String(live.client), clientPutBody(live, declared, resolved.ids));
         }
       }
     }

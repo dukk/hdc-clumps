@@ -1,11 +1,18 @@
 import { describe, expect, it } from "vitest";
 
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
 import { parsePiHoleMaintainArgv, parsePiHoleQueryArgv } from "./pi-hole-argv.mjs";
 import {
+  fullMaintainDryRunRefusal,
   parseClientIdentity,
   parseGroupSyncConfig,
+  queryApiSectionRequired,
   queryPiHoleGroups,
   syncPiHoleGroups,
+  unavailableApiSection,
 } from "./pi-hole-group-sync.mjs";
 
 const PASSWORD = "sentinel-pihole-password-do-not-log";
@@ -90,9 +97,11 @@ function createMockInstance(opts) {
       const name = decodeURIComponent(parsed.pathname.slice("/api/groups/".length));
       const row = state.groups.find((g) => g.name === name);
       if (!row) return json(404, { error: { message: "missing" } });
-      row.name = body.name;
-      row.enabled = body.enabled;
-      row.comment = body.comment ?? null;
+      // FTL: omitted or empty comment becomes NULL; omitted enabled becomes true.
+      // Omitted name leaves the current name. A different name renames the group.
+      if (typeof body?.name === "string" && body.name) row.name = body.name;
+      row.enabled = typeof body?.enabled === "boolean" ? body.enabled : true;
+      row.comment = typeof body?.comment === "string" && body.comment.length > 0 ? body.comment : null;
       return json(200, { groups: [row] });
     }
     if (method === "DELETE" && parsed.pathname.startsWith("/api/groups/")) {
@@ -118,9 +127,11 @@ function createMockInstance(opts) {
       const type = parsed.searchParams.get("type");
       const row = state.lists.find((l) => l.address === address && l.type === type);
       if (!row) return json(404, { error: { message: "missing" } });
-      row.enabled = body.enabled;
-      row.comment = body.comment ?? null;
-      row.groups = body.groups;
+      row.enabled = typeof body?.enabled === "boolean" ? body.enabled : true;
+      row.comment = typeof body?.comment === "string" && body.comment.length > 0 ? body.comment : null;
+      if (typeof body?.type === "string" && body.type) row.type = body.type;
+      // Omitted groups stay as they are.
+      if (Array.isArray(body?.groups)) row.groups = body.groups;
       return json(200, { lists: [row] });
     }
     if (method === "DELETE" && parsed.pathname.startsWith("/api/lists/")) {
@@ -143,8 +154,8 @@ function createMockInstance(opts) {
       const client = decodeURIComponent(parsed.pathname.slice("/api/clients/".length));
       const row = state.clients.find((c) => c.client === client);
       if (!row) return json(404, { error: { message: "missing" } });
-      row.comment = body.comment ?? null;
-      row.groups = body.groups;
+      row.comment = typeof body?.comment === "string" && body.comment.length > 0 ? body.comment : null;
+      if (Array.isArray(body?.groups)) row.groups = body.groups;
       return json(200, { clients: [row] });
     }
     if (method === "DELETE" && parsed.pathname.startsWith("/api/clients/")) {
@@ -562,5 +573,122 @@ describe("pi-hole group sync", () => {
     );
     expect(parsePiHoleQueryArgv(["--wat"]).ok).toBe(false);
     expect(parsePiHoleQueryArgv(["--help"]).help).toBe(true);
+  });
+
+  it("refuses a full maintain dry-run before any instance call", () => {
+    const full = parsePiHoleMaintainArgv(["--dry-run"]);
+    expect(fullMaintainDryRunRefusal(full)).toMatch(/--only groups,lists,clients/);
+    const scoped = parsePiHoleMaintainArgv(["--dry-run", "--only", "groups,lists,clients"]);
+    expect(fullMaintainDryRunRefusal(scoped)).toBeNull();
+    expect(parsePiHoleMaintainArgv(["--apply-network", "--dry-run"]).dryRun).toBe(true);
+    expect(fullMaintainDryRunRefusal(parsePiHoleMaintainArgv(["--apply-network", "--dry-run"]))).toMatch(
+      /guest baseline/,
+    );
+  });
+
+  it("keeps an undeclared comment and enabled false when membership changes", async () => {
+    const live = baseLive({ kids: 3, lab: 8 });
+    live.lists[0].enabled = false;
+    live.lists[0].comment = "kept list comment";
+    live.clients[1].comment = "kept client comment";
+    live.groups[1].enabled = false;
+    live.groups[1].comment = "kept group comment";
+    const a = createMockInstance({ baseUrl: "http://192.0.2.4", sid: SID_A, ...live });
+    const result = await syncPiHoleGroups({
+      pihole: {
+        groups: [{ name: "Kids" }],
+        lists: [
+          {
+            address: "https://lists.example.invalid/default.txt",
+            type: "block",
+            groups: ["Kids"],
+          },
+        ],
+        clients: [{ client: "192.0.2.20", groups: ["Kids"] }],
+      },
+      instances: [{ systemId: "pi-hole-a", baseUrl: "http://192.0.2.4", password: PASSWORD }],
+      fetchImpl: a.fetchImpl,
+    });
+    expect(result.ok).toBe(true);
+    const list = a.state.lists.find((row) => row.address === "https://lists.example.invalid/default.txt");
+    expect(list.comment).toBe("kept list comment");
+    expect(list.enabled).toBe(false);
+    expect(list.groups).toEqual([3]);
+    const client = a.state.clients.find((row) => row.client === "192.0.2.20");
+    expect(client.comment).toBe("kept client comment");
+    expect(client.groups).toEqual([3]);
+    const listPut = a.calls.find((call) => call.method === "PUT" && call.path.startsWith("/api/lists/"));
+    expect(listPut.body).toEqual({
+      type: "block",
+      enabled: false,
+      comment: "kept list comment",
+      groups: [3],
+    });
+    const clientPut = a.calls.find((call) => call.method === "PUT" && call.path.startsWith("/api/clients/"));
+    expect(clientPut.body).toEqual({ comment: "kept client comment", groups: [3] });
+
+    const renamed = createMockInstance({
+      baseUrl: "http://192.0.2.4",
+      sid: SID_A,
+      ...baseLive({ kids: 3, lab: 8 }),
+    });
+    renamed.state.groups[1].enabled = false;
+    renamed.state.groups[1].comment = "kept group comment";
+    const groupResult = await syncPiHoleGroups({
+      pihole: { groups: [{ name: "Kids", comment: "updated group comment" }] },
+      instances: [{ systemId: "pi-hole-a", baseUrl: "http://192.0.2.4", password: PASSWORD }],
+      fetchImpl: renamed.fetchImpl,
+    });
+    expect(groupResult.ok).toBe(true);
+    const groupPut = renamed.calls.find((call) => call.method === "PUT" && call.path.startsWith("/api/groups/"));
+    expect(groupPut.body).toEqual({ name: "Kids", enabled: false, comment: "updated group comment" });
+    expect(renamed.state.groups.find((row) => row.name === "Kids").enabled).toBe(false);
+  });
+
+  it("does not fail query status when the API section is unavailable unless required", async () => {
+    expect(queryApiSectionRequired({}, {})).toBe(false);
+    expect(queryApiSectionRequired({ groups: [] }, {})).toBe(true);
+    expect(queryApiSectionRequired({}, { api: "1" })).toBe(true);
+    expect(unavailableApiSection("connect ECONNREFUSED")).toEqual({
+      ok: false,
+      available: false,
+      message: "connect ECONNREFUSED",
+    });
+    const a = createMockInstance({
+      baseUrl: "http://192.0.2.4",
+      sid: SID_A,
+      unreachable: true,
+      ...baseLive({ kids: 3, lab: 8 }),
+    });
+    const listed = await queryPiHoleGroups({
+      instance: { systemId: "pi-hole-a", baseUrl: "http://192.0.2.4", password: PASSWORD },
+      fetchImpl: a.fetchImpl,
+    });
+    expect(listed.ok).toBe(false);
+    expect(queryApiSectionRequired({}, {})).toBe(false);
+  });
+
+  it("does not enable sync from the example config and does not prune an empty list", async () => {
+    const example = JSON.parse(
+      readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "config.example.json"), "utf8"),
+    );
+    expect(example.defaults.pihole.groups).toBeUndefined();
+    expect(example.defaults.pihole.lists).toBeUndefined();
+    expect(example.defaults.pihole.clients).toBeUndefined();
+
+    const a = createMockInstance({
+      baseUrl: "http://192.0.2.4",
+      sid: SID_A,
+      ...baseLive({ kids: 3, lab: 8 }),
+    });
+    const empty = await syncPiHoleGroups({
+      pihole: { lists: [] },
+      instances: [{ systemId: "pi-hole-a", baseUrl: "http://192.0.2.4", password: PASSWORD }],
+      fetchImpl: a.fetchImpl,
+    });
+    expect(empty.ok).toBe(true);
+    expect(writes(a.calls)).toEqual([]);
+    expect(a.state.lists).toHaveLength(2);
+    expect(a.calls.some((call) => call.method === "DELETE" && call.path !== "/api/auth")).toBe(false);
   });
 });

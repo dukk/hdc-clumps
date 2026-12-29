@@ -18,6 +18,7 @@ import { parseIpv4FromIpConfig } from "hdc/package/lxc-network.mjs";
 import { resolvePiHoleWebPassword } from "hdc/package/inventory.mjs";
 import { parsePiHoleMaintainArgv, PIHOLE_MAINTAIN_USAGE } from "../lib/pi-hole-argv.mjs";
 import {
+  fullMaintainDryRunRefusal,
   groupSyncConfigFromClump,
   hasGroupSyncConfig,
   syncPiHoleGroups,
@@ -243,6 +244,14 @@ async function main() {
     process.stdout.write(
       `${JSON.stringify({ ok: false, target, verb, message: parsedArgv.errors.join("; ") }, null, 2)}\n`,
     );
+    process.exitCode = 1;
+    return;
+  }
+
+  const dryRunRefusal = fullMaintainDryRunRefusal(parsedArgv);
+  if (dryRunRefusal) {
+    errout.write(`[hdc] ${target} ${verb}: ${dryRunRefusal}\n`);
+    process.stdout.write(`${JSON.stringify({ ok: false, target, verb, message: dryRunRefusal }, null, 2)}\n`);
     process.exitCode = 1;
     return;
   }

@@ -65,7 +65,7 @@ const MAINTAIN_BOOLEAN_FLAGS = new Set([
 ]);
 
 const QUERY_VALUE_FLAGS = new Set(["instance", "system-id", "system_id", "webpassword"]);
-const QUERY_BOOLEAN_FLAGS = new Set(["live", "help"]);
+const QUERY_BOOLEAN_FLAGS = new Set(["live", "api", "help"]);
 
 export const PIHOLE_MAINTAIN_USAGE = [
   "Usage: hdc run service pi-hole maintain -- [flags]",
@@ -75,7 +75,8 @@ export const PIHOLE_MAINTAIN_USAGE = [
   "  --system-id <id>             Limit to one system id",
   "  --only groups,lists,clients  Sync only declared group/list/client sections",
   "                               Skips gravity-all, core update, allowlist, baseline, and network",
-  "  --dry-run                    Show the group/list/client diff; write nothing for that sync",
+  "  --dry-run                    With --only, show the group/list/client diff and write nothing",
+  "                               Without --only, maintain exits before any call",
   "  --prune                      Delete undeclared items in declared sections only",
   "  --skip-allowlist             Skip allowlist sync",
   "  --skip-core-update           Skip pihole -up",
@@ -97,11 +98,13 @@ export const PIHOLE_QUERY_USAGE = [
   "  --instance <letter>   Limit to one instance",
   "  --system-id <id>      Limit to one system id",
   "  --live                Compare configured allowlist with the live allowlist",
+  "  --api                 Require the groups/lists/clients listing; fail if it is unavailable",
   "  --webpassword <password>  Override the configured Pi-hole password",
   "  --help, -h            Print this usage and exit",
   "",
-  "Query also lists groups, lists, and clients with membership by group name.",
-  "That listing is read-only.",
+  "Query also tries a read-only listing of groups, lists, and clients.",
+  "If that listing is unavailable, status still succeeds unless groups, lists, or clients",
+  "are declared, or --api was passed.",
 ].join("\n");
 
 /**

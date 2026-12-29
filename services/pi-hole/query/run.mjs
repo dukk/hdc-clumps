@@ -12,7 +12,12 @@ import { stderr as errout } from "node:process";
 import { parseIpv4FromIpConfig } from "hdc/package/lxc-network.mjs";
 import { resolvePiHoleWebPassword } from "hdc/package/inventory.mjs";
 import { parsePiHoleQueryArgv, PIHOLE_QUERY_USAGE } from "../lib/pi-hole-argv.mjs";
-import { queryPiHoleGroups } from "../lib/pi-hole-group-sync.mjs";
+import {
+  groupSyncConfigFromClump,
+  queryApiSectionRequired,
+  queryPiHoleGroups,
+  unavailableApiSection,
+} from "../lib/pi-hole-group-sync.mjs";
 import { repoRoot } from "hdc/cli/paths.mjs";
 import { loadManualSystemSidecar, primaryIpFromSystem } from "hdc/package/inventory.mjs";
 import { resolvePiHoleDeployments } from "hdc/package/deployments.mjs";
@@ -51,7 +56,7 @@ function readCfg() {
  * @param {ReturnType<typeof resolvePiHoleDeployments>[number]} deployment
  * @param {Record<string, string>} flags
  */
-async function queryOne(deployment, flags) {
+async function queryOne(deployment, flags, cfg) {
   const { systemId, proxmox: px } = deployment;
   if (!isObject(px)) {
     return { ok: false, system_id: systemId, message: "bad proxmox config" };
@@ -87,11 +92,18 @@ async function queryOne(deployment, flags) {
   const apiIp =
     ip ||
     parseIpv4FromIpConfig(typeof pxLxc.ip_config === "string" ? pxLxc.ip_config : "");
+  const declared = groupSyncConfigFromClump(cfg);
+  const apiRequired = queryApiSectionRequired(declared, flags);
+  const markUnavailable = (reason) => {
+    row.groups = unavailableApiSection(reason);
+    errout.write(`[hdc] ${target} ${verb}: ${systemId}: groups/lists/clients unavailable: ${reason}\n`);
+    if (apiRequired) row.ok = false;
+  };
   if (apiIp) {
     try {
       const piholeCfg = isObject(deployment.pihole) ? deployment.pihole : {};
       const password = resolvePiHoleWebPassword(piholeCfg, flags);
-      row.groups = await queryPiHoleGroups({
+      const listed = await queryPiHoleGroups({
         instance: {
           systemId,
           baseUrl: `http://${apiIp}`,
@@ -99,14 +111,13 @@ async function queryOne(deployment, flags) {
         },
         log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
       });
-      if (!row.groups.ok) row.ok = false;
+      if (listed.ok) row.groups = { ...listed, available: true };
+      else markUnavailable(listed.message || "API listing failed");
     } catch (e) {
-      row.groups = { ok: false, message: String(/** @type {Error} */ (e).message || e) };
-      row.ok = false;
+      markUnavailable(String(/** @type {Error} */ (e).message || e));
     }
   } else {
-    row.groups = { ok: false, message: "no instance address for group listing" };
-    row.ok = false;
+    markUnavailable("no instance address for group listing");
   }
 
   if (flags.live !== undefined) {
@@ -181,7 +192,7 @@ async function main() {
   const instances = [];
   for (const deployment of deployments) {
     try {
-      instances.push(await queryOne(deployment, flags));
+      instances.push(await queryOne(deployment, flags, cfg));
     } catch (e) {
       const msg = String(/** @type {Error} */ (e).message || e);
       errout.write(`[hdc] ${target} ${verb}: ${deployment.systemId} failed: ${msg}\n`);
