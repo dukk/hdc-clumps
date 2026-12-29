@@ -1,5 +1,6 @@
 import { renderCertbotDnsCredentials, hostNames } from "./nginx-waf-render.mjs";
 import { resolveSiteAcmeSettings } from "./deployments.mjs";
+import { toUnixText } from "./unix-text.mjs";
 
 const CERTBOT_DNS_CREDENTIALS = "/etc/letsencrypt/hdc-dns-rfc2136.ini";
 
@@ -161,7 +162,7 @@ export function firstMeaningfulErrorLine(msg) {
  * @param {import("../../../lib/host-provisioner.mjs").ProvisionLog} log
  */
 function uploadFile(exec, remotePath, content, log) {
-  const b64 = Buffer.from(content, "utf8").toString("base64");
+  const b64 = Buffer.from(toUnixText(content), "utf8").toString("base64");
   runChecked(exec, `echo ${shellQuote(b64)} | base64 -d > ${shellQuote(remotePath)}`, log);
 }
 

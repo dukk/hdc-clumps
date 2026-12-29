@@ -22,6 +22,7 @@ import { repoRoot } from "hdc/cli/paths.mjs";
 import { sshTargetFromDeployment } from "./deployments.mjs";
 import { ensureAllAcmeDnsCredentials } from "./letsencrypt.mjs";
 import { CERT_SYNC_HOOK_PATH, CERT_SYNC_SCRIPT_PATH } from "./cert-sync.mjs";
+import { toUnixText } from "./unix-text.mjs";
 
 const libDir = dirname(fileURLToPath(import.meta.url));
 export const CERT_HA_TOOL_ASSET = join(libDir, "..", "assets", "hdc-nginx-waf-certs.py");
@@ -271,7 +272,7 @@ const UPLOAD_CHUNK = 8000;
 
 /** Upload content atomically (chunked for large files); never echoes content into logs. */
 function uploadFile(exec, remotePath, content, log, mode = "644") {
-  const b64 = Buffer.from(content, "utf8").toString("base64");
+  const b64 = Buffer.from(toUnixText(content), "utf8").toString("base64");
   const tmp = `${remotePath}.hdc-tmp`;
   const tmpB64 = `${tmp}.b64`;
   const label = `write ${remotePath} (${mode})`;
