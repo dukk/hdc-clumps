@@ -1,7 +1,12 @@
 import { resolveAccessAccount } from "./cloudflare-access-account.mjs";
 import { applyAccessSync, planAccessSync } from "./cloudflare-access-sync.mjs";
 import { collectCloudflareDnsState } from "./cloudflare-collect.mjs";
-import { normalizeZoneName, zonePassesFilter } from "./cloudflare-config.mjs";
+import {
+  normalizeRecordFqdn,
+  normalizeZoneName,
+  recordFqdn,
+  zonePassesFilter,
+} from "./cloudflare-config.mjs";
 import {
   applyCatchAllSync,
   applyEmailRoutingRuleSync,
@@ -32,6 +37,7 @@ import { applyZoneSync, planZoneSync } from "./cloudflare-sync.mjs";
  * @param {boolean} [opts.skipEmailRouting]
  * @param {boolean} [opts.skipAccess]
  * @param {Set<string> | null} [opts.only]
+ * @param {string[]} [opts.records]
  * @param {(line: string) => void} [opts.log]
  * @param {MaintainReportHooks} [opts.report]
  */
@@ -72,6 +78,44 @@ export async function runCloudflareMaintain(opts) {
   }
   if (!runZoneSections && onlyZone && !config.zonesByName.has(onlyZone) && runAccess) {
     throw new Error(`Zone not in config zones[]: ${onlyZone}`);
+  }
+
+  /** @type {Set<string> | null} */
+  let recordFqdns = null;
+  const rawRecords = Array.isArray(opts.records) ? opts.records : [];
+  if (rawRecords.length) {
+    if (!runDns) {
+      throw new Error("--record requires DNS maintain; DNS is skipped");
+    }
+    if (runPageRules || runEmailRouting || runAccess) {
+      throw new Error(
+        "--record can change DNS only; add --only dns (or --skip-page-rules --skip-email-routing --skip-access)"
+      );
+    }
+    recordFqdns = new Set();
+    /** @type {string[]} */
+    const unmatched = [];
+    for (const raw of rawRecords) {
+      const fqdn = normalizeRecordFqdn(raw);
+      if (!fqdn) {
+        throw new Error("--record needs a non-empty FQDN");
+      }
+      recordFqdns.add(fqdn === "@" && onlyZone ? onlyZone : fqdn);
+    }
+    for (const fqdn of recordFqdns) {
+      const matched = zonesToApply.some((zoneName) => {
+        const zone = config.zonesByName.get(zoneName);
+        if (!zone) return false;
+        return zone.records.some((rec) => recordFqdn(rec.name, zoneName) === fqdn);
+      });
+      if (!matched) unmatched.push(fqdn);
+    }
+    if (unmatched.length) {
+      throw new Error(
+        `--record ${unmatched.map((n) => JSON.stringify(n)).join(", ")} matches no configured record in the selected zones`
+      );
+    }
+    log(`DNS record filter: ${[...recordFqdns].join(", ")}`);
   }
 
   log("listing Cloudflare zones");
@@ -122,6 +166,7 @@ export async function runCloudflareMaintain(opts) {
             live: liveDns,
             zoneName: name,
             prune,
+            recordFqdns,
           });
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);

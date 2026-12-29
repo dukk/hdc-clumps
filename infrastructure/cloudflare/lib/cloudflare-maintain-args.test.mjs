@@ -73,6 +73,27 @@ describe("parseCloudflareMaintainArgv", () => {
     expect(parsed.errors.join(" ")).toMatch(/unknown flag --not-a-flag/);
   });
 
+  it("collects repeated --record values and requires DNS-only maintain", () => {
+    const parsed = parseCloudflareMaintainArgv([
+      "--only",
+      "dns",
+      "--record",
+      "projects.dukk.org",
+      "--record",
+      "Dukk.Org.",
+    ]);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.records).toEqual(["projects.dukk.org", "Dukk.Org."]);
+
+    const missing = parseCloudflareMaintainArgv(["--only", "dns", "--record"]);
+    expect(missing.ok).toBe(false);
+    expect(missing.errors.join(" ")).toMatch(/--record needs a value/);
+
+    const noOnly = parseCloudflareMaintainArgv(["--record", "projects.dukk.org"]);
+    expect(noOnly.ok).toBe(false);
+    expect(noOnly.errors.join(" ")).toMatch(/--only dns/);
+  });
+
   it("rejects unknown --only sections", () => {
     const parsed = parseOnlySections("dns,widgets");
     expect(parsed.ok).toBe(false);
@@ -89,6 +110,7 @@ describe("parseCloudflareMaintainArgv", () => {
       "--skip-email-routing",
       "--skip-access",
       "--only",
+      "--record",
       "--no-report",
       "--report",
       "--help",
@@ -107,6 +129,7 @@ describe("cloudflare maintain CLI argv", () => {
       expect(result.stderr).toContain("Usage: hdc run infrastructure cloudflare maintain");
       expect(result.stderr).toContain("--skip-dns");
       expect(result.stderr).toContain("--only");
+      expect(result.stderr).toContain("--record");
       expect(result.stderr).not.toMatch(/API token/i);
     }
   });
@@ -116,6 +139,13 @@ describe("cloudflare maintain CLI argv", () => {
     expect(result.status).not.toBe(0);
     expect(result.stderr).toMatch(/unknown flag --bogus-flag/);
     expect(result.stderr).toContain("Usage: hdc run infrastructure cloudflare maintain");
+    expect(result.stderr).not.toMatch(/listing Cloudflare zones/);
+  });
+
+  it("rejects --record without --only dns before any API call", () => {
+    const result = runMaintain(["--record", "projects.dukk.org", "--dry-run"]);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/--only dns/);
     expect(result.stderr).not.toMatch(/listing Cloudflare zones/);
   });
 });

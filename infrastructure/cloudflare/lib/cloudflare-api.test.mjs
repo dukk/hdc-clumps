@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { createCloudflareClient, LIST_ALL_MAX_PAGES } from "./cloudflare-api.mjs";
+import {
+  cloudflareErrorMessage,
+  createCloudflareClient,
+  LIST_ALL_MAX_PAGES,
+} from "./cloudflare-api.mjs";
 import { collectCloudflareDnsState } from "./cloudflare-collect.mjs";
 import { normalizeCloudflareConfig } from "./cloudflare-config.mjs";
 
@@ -27,6 +31,77 @@ function stubFetch(handler) {
   vi.stubGlobal("fetch", fetchMock);
   return fetchMock;
 }
+
+describe("cloudflare-api errors", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("includes HTTP status and errors[].message", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: false,
+        status: 400,
+        text: async () => JSON.stringify({ success: false, errors: [{ message: "bad request", code: 1001 }] }),
+      }))
+    );
+    const api = createCloudflareClient({ token: "secret-token", baseUrl: "https://cf.example.invalid" });
+    await expect(api.listZones()).rejects.toThrow("HTTP 400: bad request (code 1001)");
+  });
+
+  it("reads errors[].error and top-level error shapes", () => {
+    expect(cloudflareErrorMessage({ errors: [{ error: "zone denied" }] }, 403)).toBe(
+      "HTTP 403: zone denied"
+    );
+    expect(cloudflareErrorMessage({ error: "Authentication error" }, 403)).toBe(
+      "HTTP 403: Authentication error"
+    );
+    expect(cloudflareErrorMessage({ error: { message: "forbidden object" } }, 403)).toBe(
+      "HTTP 403: forbidden object"
+    );
+    expect(cloudflareErrorMessage({ message: "top-level message" }, 502)).toBe(
+      "HTTP 502: top-level message"
+    );
+  });
+
+  it("surfaces a 403 body that uses error rather than message", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: false,
+        status: 403,
+        text: async () => JSON.stringify({ success: false, error: "Authentication error" }),
+      }))
+    );
+    const api = createCloudflareClient({ token: "secret-token", baseUrl: "https://cf.example.invalid" });
+    await expect(api.listZones()).rejects.toThrow("HTTP 403: Authentication error");
+    await expect(api.listZones()).rejects.not.toThrow(/secret-token/);
+  });
+
+  it("handles non-JSON and empty bodies", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: false,
+        status: 502,
+        text: async () => "upstream unavailable",
+      }))
+    );
+    const api = createCloudflareClient({ token: "secret-token", baseUrl: "https://cf.example.invalid" });
+    await expect(api.listZones()).rejects.toThrow("HTTP 502: upstream unavailable");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: false,
+        status: 403,
+        text: async () => "",
+      }))
+    );
+    await expect(api.listZones()).rejects.toThrow("HTTP 403: Cloudflare API request failed");
+  });
+});
 
 describe("cloudflare-api pagination", () => {
   afterEach(() => {

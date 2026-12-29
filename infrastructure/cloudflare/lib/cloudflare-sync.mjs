@@ -1,6 +1,7 @@
 import {
   liveRecordToNormalized,
   normalizedToApiBody,
+  recordFqdn,
   recordMatchKey,
   recordsNeedUpdate,
 } from "./cloudflare-config.mjs";
@@ -16,13 +17,29 @@ import {
  * @param {CfDnsRecord[]} opts.live
  * @param {string} opts.zoneName
  * @param {boolean} [opts.prune]
+ * @param {Set<string> | string[] | null} [opts.recordFqdns]
  */
 export function planZoneSync(opts) {
   const { desired, live, zoneName, prune = false } = opts;
+  const recordFqdns =
+    opts.recordFqdns == null
+      ? null
+      : opts.recordFqdns instanceof Set
+        ? opts.recordFqdns
+        : new Set(opts.recordFqdns);
+
+  /**
+   * @param {string} name
+   */
+  function inRecordFilter(name) {
+    if (!recordFqdns) return true;
+    return recordFqdns.has(recordFqdn(name, zoneName));
+  }
 
   /** @type {Map<string, { desired: NormalizedRecord; key: string }>} */
   const desiredMap = new Map();
   for (const d of desired) {
+    if (!inRecordFilter(d.name)) continue;
     const key = recordMatchKey(d, zoneName);
     if (desiredMap.has(key)) {
       throw new Error(`Duplicate desired record key in config: ${key.replace(/\|/g, " ")}`);
@@ -34,6 +51,7 @@ export function planZoneSync(opts) {
   const liveMap = new Map();
   for (const l of live) {
     const normalized = liveRecordToNormalized(l, zoneName);
+    if (!inRecordFilter(normalized.name)) continue;
     const key = recordMatchKey(normalized, zoneName);
     if (liveMap.has(key)) {
       throw new Error(`Duplicate live record key in Cloudflare: ${key.replace(/\|/g, " ")}`);

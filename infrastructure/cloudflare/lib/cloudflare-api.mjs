@@ -45,26 +45,59 @@ function finiteNumber(value) {
 }
 
 /**
- * @param {unknown} body
+ * @param {unknown} value
  * @returns {string}
  */
-function cloudflareErrorMessage(body) {
-  if (!body || typeof body !== "object") return "Cloudflare API request failed";
-  const b = /** @type {{ errors?: { message?: string; code?: number }[]; messages?: string[] }} */ (body);
+function errorTextFromUnknown(value) {
+  if (typeof value === "string" && value.trim()) return value.trim();
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "";
+  const obj = /** @type {{ message?: unknown; error?: unknown; code?: unknown }} */ (value);
+  const nested =
+    errorTextFromUnknown(obj.message) ||
+    errorTextFromUnknown(obj.error);
+  if (!nested) return "";
+  return obj.code != null && obj.code !== "" ? `${nested} (code ${obj.code})` : nested;
+}
+
+/**
+ * Build a safe API error string. Never includes tokens or request headers.
+ * @param {unknown} body
+ * @param {number} status
+ * @param {string} [rawText]
+ * @returns {string}
+ */
+export function cloudflareErrorMessage(body, status, rawText = "") {
   const parts = [];
-  if (Array.isArray(b.errors)) {
-    for (const e of b.errors) {
-      if (e && typeof e.message === "string" && e.message.trim()) {
-        parts.push(e.code != null ? `${e.message} (code ${e.code})` : e.message);
+  if (body && typeof body === "object") {
+    const b = /** @type {{ errors?: unknown[]; messages?: unknown[]; error?: unknown; message?: unknown }} */ (
+      body
+    );
+    if (Array.isArray(b.errors)) {
+      for (const e of b.errors) {
+        const text = errorTextFromUnknown(e);
+        if (text) parts.push(text);
+      }
+    }
+    if (!parts.length) {
+      const topError = errorTextFromUnknown(b.error);
+      if (topError) parts.push(topError);
+    }
+    if (!parts.length && typeof b.message === "string" && b.message.trim()) {
+      parts.push(b.message.trim());
+    }
+    if (!parts.length && Array.isArray(b.messages)) {
+      for (const m of b.messages) {
+        const text = errorTextFromUnknown(m);
+        if (text) parts.push(text);
       }
     }
   }
-  if (!parts.length && Array.isArray(b.messages)) {
-    for (const m of b.messages) {
-      if (typeof m === "string" && m.trim()) parts.push(m);
-    }
+  if (!parts.length && typeof rawText === "string" && rawText.trim() && body == null) {
+    parts.push(rawText.trim().slice(0, 300));
   }
-  return parts.length ? parts.join("; ") : "Cloudflare API request failed";
+  const detail = parts.length ? parts.join("; ") : "Cloudflare API request failed";
+  return `HTTP ${status}: ${detail}`;
 }
 
 /**
@@ -127,11 +160,11 @@ export function createCloudflareClient(opts) {
       try {
         body = JSON.parse(text);
       } catch {
-        throw new Error(`Cloudflare API returned non-JSON (${res.status})`);
+        throw new Error(cloudflareErrorMessage(null, res.status, text));
       }
     }
     if (!res.ok || (body && typeof body === "object" && body.success === false)) {
-      throw new Error(cloudflareErrorMessage(body) || `HTTP ${res.status}`);
+      throw new Error(cloudflareErrorMessage(body, res.status, text));
     }
     return /** @type {{ success?: boolean; result?: unknown; result_info?: { page?: number; per_page?: number; count?: number; total_count?: number; total_pages?: number } }} */ (
       body ?? {}

@@ -55,6 +55,42 @@ export function normalizeRecordName(name, zoneName) {
 }
 
 /**
+ * Exact FQDN for a record name. Apex (`@` or the zone name) becomes the zone.
+ * @param {string} name
+ * @param {string} zoneName
+ */
+export function recordFqdn(name, zoneName) {
+  const z = normalizeZoneName(zoneName);
+  const n = normalizeRecordName(name, z);
+  return n === "@" ? z : `${n}.${z}`;
+}
+
+/**
+ * Normalize a `--record` FQDN: lowercase, trim, strip a trailing dot.
+ * `@` is not expanded here; callers compare against zone apex separately.
+ * @param {string} fqdn
+ */
+export function normalizeRecordFqdn(fqdn) {
+  return String(fqdn ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.$/, "");
+}
+
+/**
+ * True when `fqdn` is exactly this record's FQDN. No suffix or wildcard match.
+ * @param {string} fqdn
+ * @param {string} recordName
+ * @param {string} zoneName
+ */
+export function recordMatchesFqdn(fqdn, recordName, zoneName) {
+  const want = normalizeRecordFqdn(fqdn);
+  if (!want) return false;
+  if (want === "@") return recordFqdn(recordName, zoneName) === normalizeZoneName(zoneName);
+  return recordFqdn(recordName, zoneName) === want;
+}
+
+/**
  * @param {string} type
  * @param {string} data
  * @param {number | undefined} priority

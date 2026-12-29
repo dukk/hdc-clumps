@@ -11,8 +11,8 @@ export const MAINTAIN_ONLY_SECTIONS = Object.freeze([
   "access",
 ]);
 
-/** Flags that take a value. */
-export const MAINTAIN_VALUE_FLAGS = Object.freeze(["zone", "only", "report"]);
+/** Flags that take a value. `--record` is repeatable. */
+export const MAINTAIN_VALUE_FLAGS = Object.freeze(["zone", "only", "report", "record"]);
 
 /** Boolean flags maintain reads. */
 export const MAINTAIN_BOOLEAN_FLAGS = Object.freeze([
@@ -38,6 +38,7 @@ export const CLOUDFLARE_MAINTAIN_USAGE = [
   "",
   "Flags:",
   "  --zone <name>           Limit DNS, page rules, email routing, and Access to one zone",
+  "  --record <fqdn>         Exact DNS FQDN to sync; repeatable. Requires DNS-only maintain",
   "  --dry-run               Plan only; no Cloudflare writes",
   "  --prune                 Delete live managed resources that are not in config",
   "  --skip-dns              Skip DNS plan and apply",
@@ -100,6 +101,7 @@ export function maintainSectionEnabled(section, flagSkip, only) {
  *   help: boolean;
  *   errors: string[];
  *   zone: string | undefined;
+ *   records: string[];
  *   prune: boolean;
  *   skipDns: boolean;
  *   skipPageRules: boolean;
@@ -120,6 +122,8 @@ export function parseCloudflareMaintainArgv(argv) {
   const flags = {};
   /** @type {string | null} */
   let onlyRaw = null;
+  /** @type {string[]} */
+  const records = [];
   let help = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -152,6 +156,7 @@ export function parseCloudflareMaintainArgv(argv) {
           if (onlyRaw !== null) errors.push("duplicate --only");
           onlyRaw = String(next);
         }
+        if (key === "record") records.push(String(next));
         i += 1;
       }
       continue;
@@ -184,11 +189,28 @@ export function parseCloudflareMaintainArgv(argv) {
     }
   }
 
+  if (records.length) {
+    const skipDns = flags["skip-dns"] === "1";
+    const onlyDns = Boolean(only && only.size === 1 && only.has("dns"));
+    const skipOthers =
+      flags["skip-page-rules"] === "1" &&
+      flags["skip-email-routing"] === "1" &&
+      flags["skip-access"] === "1";
+    if (skipDns || (only && !only.has("dns"))) {
+      errors.push("--record requires DNS maintain; do not combine it with --skip-dns or --only that omits dns");
+    } else if (!onlyDns && !skipOthers) {
+      errors.push(
+        "--record can change DNS only; add --only dns (or --skip-page-rules --skip-email-routing --skip-access)"
+      );
+    }
+  }
+
   return {
     ok: errors.length === 0,
     help,
     errors,
     zone: flags.zone,
+    records,
     prune: flags.prune === "1",
     skipDns: flags["skip-dns"] === "1",
     skipPageRules: flags["skip-page-rules"] === "1",

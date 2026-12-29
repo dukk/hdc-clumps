@@ -3,7 +3,7 @@
  * Cloudflare maintain: apply DNS, page rules, email routing, and Access from config.
  *
  * Usage: hdc run infrastructure cloudflare maintain --
- *   [--zone <name>] [--dry-run] [--prune]
+ *   [--zone <name>] [--record <fqdn>] [--dry-run] [--prune]
  *   [--skip-dns] [--skip-page-rules] [--skip-email-routing] [--skip-access]
  *   [--only dns,page-rules,email-routing,access]
  *   [--no-report] [--report <path>] [--help]
@@ -75,6 +75,7 @@ async function main() {
   }
 
   const zoneName = parsed.zone;
+  const records = parsed.records;
   const prune = parsed.prune;
   const skipDns = parsed.skipDns;
   const skipPageRules = parsed.skipPageRules;
@@ -88,11 +89,19 @@ async function main() {
     verb,
     argv,
     manifestNextSteps: MANIFEST_NEXT_STEPS,
-    extraFlags: { prune, skipDns, skipPageRules, skipEmailRouting, skipAccess, only: only ? [...only] : null },
+    extraFlags: {
+      prune,
+      skipDns,
+      skipPageRules,
+      skipEmailRouting,
+      skipAccess,
+      only: only ? [...only] : null,
+      records,
+    },
   });
 
   log(
-    `${verb}: starting${reportCtx.dryRun ? " (dry-run)" : ""}${prune ? " (prune)" : ""}${skipDns ? " (skip dns)" : ""}${skipPageRules ? " (skip page rules)" : ""}${skipEmailRouting ? " (skip email routing)" : ""}${skipAccess ? " (skip access)" : ""}${only ? ` (only ${[...only].join(",")})` : ""}`
+    `${verb}: starting${reportCtx.dryRun ? " (dry-run)" : ""}${prune ? " (prune)" : ""}${skipDns ? " (skip dns)" : ""}${skipPageRules ? " (skip page rules)" : ""}${skipEmailRouting ? " (skip email routing)" : ""}${skipAccess ? " (skip access)" : ""}${only ? ` (only ${[...only].join(",")})` : ""}${records.length ? ` (record ${records.join(",")})` : ""}`
   );
 
   const { data: cfgRaw, source } = loadClumpConfigFromClumpRoot(clumpRoot, {
@@ -116,6 +125,7 @@ async function main() {
     api,
     config,
     zoneName,
+    records,
     prune,
     dryRun: reportCtx.dryRun,
     skipDns,

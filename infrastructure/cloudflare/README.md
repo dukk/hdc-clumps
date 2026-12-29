@@ -80,9 +80,15 @@ After a live maintain, stderr logs each managed app AUD and the Access team doma
 
 **query:** `--zone <name>`, `--import-zones`, `--import-page-rules`, `--import-email-routing`, `--yes` (skip import confirm)
 
-**maintain:** `--zone <name>`, `--dry-run`, `--prune` (delete live resources not in config for managed keys), `--skip-dns`, `--skip-page-rules`, `--skip-email-routing`, `--skip-access`, `--only <sections>` (comma list of `dns`, `page-rules`, `email-routing`, `access`), `--no-report`, `--report <path>`, `--help` / `-h`
+**maintain:** `--zone <name>`, `--record <fqdn>` (repeatable exact DNS name), `--dry-run`, `--prune` (delete live resources not in config for managed keys), `--skip-dns`, `--skip-page-rules`, `--skip-email-routing`, `--skip-access`, `--only <sections>` (comma list of `dns`, `page-rules`, `email-routing`, `access`), `--no-report`, `--report <path>`, `--help` / `-h`
 
 `--only` selects sections; omitted sections are skipped. `--only access` works with `--dry-run`, `--zone`, and `--prune`. Unknown flags print an error plus usage and exit non-zero before any API call. `--help` prints usage and exits 0.
+
+`--record` is an exact FQDN (case and a trailing dot are ignored). Apex records match the zone name. Every record type at that name is in scope; other names are not planned or written, including `--prune` deletes. Use it with `--only dns` (or skip page rules, email routing, and Access). Combining `--record` with those other sections exits non-zero. Each name must match a configured record in the selected zones before any write; an unmatched or empty name writes nothing. Example dry run for one hostname:
+
+```bash
+hdc run infrastructure cloudflare maintain -- --only dns --zone dukk.org --record projects.dukk.org --dry-run
+```
 
 List helpers stop paginating on an empty page, when the running count reaches `total_count`, when `page >= total_pages` (if present), or when a page returns fewer than `per_page` items. A hard cap of 1000 pages throws instead of looping. Email Routing list responses may omit `total_pages`; maintain still finishes the post-plan DNS snapshot.
 
