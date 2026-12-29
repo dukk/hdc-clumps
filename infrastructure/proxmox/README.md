@@ -68,7 +68,13 @@ Old snapshots are left in place. The run warns that they still contain the old p
 
 Default vault key: `HDC_LXC_ROOT_PASSWORD_<SYSTEM_ID>` with the system id uppercased and non-alphanumerics turned into underscores. `pi-hole-a` becomes `HDC_LXC_ROOT_PASSWORD_PI_HOLE_A`. An explicit `proxmox.lxc.password_vault_key` wins. postfix-relay requires that explicit key.
 
-Remote scripts are sent as one single-quoted `bash -lc` payload. The password stays on stdin. A running guest is updated with `pct exec <vmid> -- chpasswd -e`, and a locked root keeps its lock prefix. A stopped guest is mounted once at `/var/lib/lxc/<vmid>/rootfs`; a symlinked `/etc` or `shadow` is refused. CT 488 is always refused. If a stopped-guest run is interrupted, recover with `pct unmount <vmid>`.
+Remote scripts are sent as one single-quoted `bash -lc` payload. The password stays on stdin. A running guest is updated with `pct exec <vmid> -- chpasswd -e`, and a locked root keeps its lock prefix. A live run of a stopped guest mounts it once at `/var/lib/lxc/<vmid>/rootfs`; a symlinked `/etc` or `shadow` is refused. `pct mount` sets the container lock to `mounted` until `pct unmount`. That lock is accepted only after this run mounted the guest. A `mounted` lock that was already present is refused.
+
+`--dry-run` writes nothing. For a stopped guest it does not mount, so the root lock is reported as `unread (guest is stopped)`. The state case is decided only as far as the vault allows. When the guest hash is required, the dry run says what the live run will check.
+
+CT 488 is always refused. If a stopped-guest run is interrupted or unmount fails, recover with `pct unmount <vmid>`. An unmount failure fails the run and says whether the guest password was changed.
+
+When a previous vault password was kept as `<vault-key>_PREVIOUS`, a successful verified rotate or resume removes that copy.
 
 ### Deploy / maintain capabilities
 

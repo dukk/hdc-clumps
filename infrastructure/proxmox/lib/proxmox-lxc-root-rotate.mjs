@@ -411,7 +411,7 @@ case "$newhash" in
   *) echo hash-failed; exit 5 ;;
 esac
 printf 'root:%s%s\\n' "$prefix" "$newhash" | pct exec ${id} -- chpasswd -e
-hashfile=$(mktemp)
+: > "$hashfile"
 chmod 600 "$hashfile"
 pct exec ${id} -- awk -F: '$1=="root"{print $2}' /etc/shadow > "$hashfile"
 perl -e '
@@ -543,7 +543,16 @@ fi
 }
 
 /**
- * Confirm pct mount output names the canonical rootfs and that it is mounted.
+ * Mount a stopped guest. A non-zero status means this call did not mount it.
+ * @param {number} vmid
+ */
+export function mountGuestScript(vmid) {
+  return `pct mount ${Number(vmid)}`;
+}
+
+/**
+ * Confirm the canonical rootfs is mounted and the shadow path is safe.
+ * Does not mount.
  * @param {number} vmid
  */
 export function mountCheckScript(vmid) {
@@ -551,8 +560,6 @@ export function mountCheckScript(vmid) {
   const root = lxcRootfsPath(id);
   return `set -eu
 root=${shellQuote(root)}
-out=$(pct mount ${id})
-printf '%s\\n' "$out" | grep -F -q ${shellQuote(root)}
 mountpoint -q "$root"
 ${shadowGuardScript(id)}
 echo mounted
@@ -748,200 +755,241 @@ export async function maybeRunLxcRootRotate(argv, clumpRoot, deps = {}) {
       ? deps.sshForNode(live.node)
       : resolvePveSshForHost(clumpRoot, nodeHostId(clumpRoot, live.node, hostId));
 
+  if (dryRun && !guard.running) {
+    return stoppedDryRun({
+      vault,
+      vaultKey,
+      systemId,
+      vmid,
+      live,
+      resume,
+      hasExposedConfig,
+      exposedPassword,
+      log,
+      targetMode: target.mode,
+    });
+  }
+
   const preflight = await sshWithStdin(ssh, NODE_PREFLIGHT_SCRIPT);
   if (preflight.status !== 0 || !String(preflight.stdout).includes("preflight-ok")) {
     return fail(log, `${systemId}: node is missing openssl, perl, pct, or mountpoint; guest was not touched`);
   }
 
   const session = createGuestSession({ ssh, vmid, running: guard.running, log });
+  let passwordChanged = false;
+  let outcome = null;
   try {
     if (!guard.running) {
       const mounted = await session.ensureMounted();
-      if (!mounted.ok) return fail(log, mounted.message);
+      if (!mounted.ok) outcome = fail(log, mounted.message);
+      else if (session.wasInterrupted()) outcome = fail(log, `${systemId}: interrupted; guest password was not changed`);
     } else {
       const probe = await sshWithStdin(ssh, chpasswdProbeScript(vmid));
       const word = String(probe.stdout ?? "").trim().split(/\n/).pop();
       if (probe.status !== 0 || word !== "chpasswd-e-ok") {
-        return fail(log, `${systemId}: guest chpasswd -e is missing; guest was not touched`);
+        outcome = fail(log, `${systemId}: guest chpasswd -e is missing; guest was not touched`);
       }
     }
 
-    const lockRead = await sshWithStdin(ssh, lockStateScript(vmid, guard.running));
-    const lockWord = String(lockRead.stdout ?? "").trim().split(/\n/).pop();
-    if (lockRead.status !== 0 || (lockWord !== "locked" && lockWord !== "unlocked" && lockWord !== "empty")) {
-      return fail(log, `${systemId}: could not read the root lock state; guest was not touched`);
+    let lockState = "";
+    if (!outcome) {
+      const lockRead = await sshWithStdin(ssh, lockStateScript(vmid, guard.running));
+      const lockWord = String(lockRead.stdout ?? "").trim().split(/\n/).pop();
+      if (lockRead.status !== 0 || (lockWord !== "locked" && lockWord !== "unlocked" && lockWord !== "empty")) {
+        outcome = fail(log, `${systemId}: could not read the root lock state; guest was not touched`);
+      } else if (lockWord === "empty") {
+        outcome = fail(log, `${systemId}: root hash is empty; passwordless root is a security problem`);
+      } else {
+        lockState = lockWord;
+      }
     }
-    if (lockWord === "empty") {
-      return fail(log, `${systemId}: root hash is empty; passwordless root is a security problem`);
-    }
-    const lockState = lockWord;
 
-    const vaultRead = await readVaultSecret(vault, vaultKey);
-    if (vaultRead.status === "locked" || vaultRead.status === "failed") {
-      return fail(log, `vault ${vaultRead.status} while reading ${vaultKey}; guest was not touched`);
+    let vaultRead = { status: "missing" };
+    if (!outcome) {
+      vaultRead = await readVaultSecret(vault, vaultKey);
+      if (vaultRead.status === "locked" || vaultRead.status === "failed") {
+        outcome = fail(log, `vault ${vaultRead.status} while reading ${vaultKey}; guest was not touched`);
+      }
     }
 
     let vaultEqualsGuest = null;
-    if (vaultRead.status === "found") {
+    if (!outcome && vaultRead.status === "found") {
       const matched = await sshWithStdin(ssh, guestMatchScript(vmid, guard.running), vaultRead.value);
       const word = String(matched.stdout ?? "").trim().split(/\n/).pop();
       if (matched.status === 0 && word === "match") vaultEqualsGuest = true;
       else if (matched.status === 0 && word === "differ") vaultEqualsGuest = false;
-      else vaultEqualsGuest = null;
+      if (vaultEqualsGuest === null) {
+        outcome = fail(log, `${systemId}: could not compare the guest password with the vault; guest was not changed`);
+      }
     }
-    if (vaultRead.status === "found" && vaultEqualsGuest === null) {
-      return fail(log, `${systemId}: could not compare the guest password with the vault; guest was not changed`);
-    }
 
-    const vaultEqualsExposed =
-      hasExposedConfig &&
-      vaultRead.status === "found" &&
-      exposedPassword.length > 0 &&
-      vaultRead.value === exposedPassword;
-    const decision = rotateStateCase({
-      vaultStatus: vaultRead.status,
-      vaultEqualsGuest,
-      vaultEqualsExposed,
-      resume,
-      hasExposedConfig,
-    });
+    if (!outcome) {
+      const vaultEqualsExposed =
+        hasExposedConfig &&
+        vaultRead.status === "found" &&
+        exposedPassword.length > 0 &&
+        vaultRead.value === exposedPassword;
+      const decision = rotateStateCase({
+        vaultStatus: vaultRead.status,
+        vaultEqualsGuest,
+        vaultEqualsExposed,
+        resume,
+        hasExposedConfig,
+      });
 
-    log(
-      `${systemId}: node ${live.node}, ${guard.running ? "running" : "stopped"}, root ${lockState}, vault key ${vaultKey}, case ${decision.case}`,
-    );
+      log(
+        `${systemId}: node ${live.node}, ${guard.running ? "running" : "stopped"}, root ${lockState}, vault key ${vaultKey}, case ${decision.case}`,
+      );
 
-    if (dryRun) {
-      return {
-        handled: true,
-        ok: true,
-        result: {
+      if (dryRun) {
+        outcome = {
+          handled: true,
           ok: true,
-          dry_run: true,
-          system_id: target.mode === "system-id" ? systemId : undefined,
+          result: {
+            ok: true,
+            dry_run: true,
+            system_id: target.mode === "system-id" ? systemId : undefined,
+            vmid,
+            node: live.node,
+            hostname: live.name,
+            running: guard.running,
+            root_lock: lockState,
+            vault_key: vaultKey,
+            state_case: decision.case,
+            action: decision.action,
+          },
+        };
+      } else if (decision.action === "refuse-resume") {
+        outcome = fail(log, `${systemId}: --resume cannot continue case ${decision.case}`);
+      } else if (decision.action === "already-applied") {
+        await dropPreviousCopy(vault, `${vaultKey}_PREVIOUS`, systemId, log);
+        outcome = {
+          handled: true,
+          ok: true,
+          result: { ok: true, system_id: target.mode === "system-id" ? systemId : undefined, vmid, resumed: true, changed: false, vault_key: vaultKey },
+        };
+      } else if (decision.action === "unknown") {
+        outcome = fail(log, `${systemId}: could not compare the guest password with the vault; guest was not changed`);
+      } else {
+        const beforeWrite = await recheckGuest({
+          deps,
+          auth,
           vmid,
           node: live.node,
-          hostname: live.name,
           running: guard.running,
-          root_lock: lockState,
-          vault_key: vaultKey,
-          state_case: decision.case,
-          action: decision.action,
-        },
-      };
-    }
+          hostname,
+          log,
+          label: systemId,
+          allowMountedLock: session.ownsMount(),
+        });
+        if (!beforeWrite.ok) outcome = beforeWrite.result;
 
-    if (decision.action === "refuse-resume") {
-      return fail(log, `${systemId}: --resume cannot continue case ${decision.case}`);
-    }
-    if (decision.action === "already-applied") {
-      return {
-        handled: true,
-        ok: true,
-        result: { ok: true, system_id: target.mode === "system-id" ? systemId : undefined, vmid, resumed: true, changed: false, vault_key: vaultKey },
-      };
-    }
-    if (decision.action === "unknown") {
-      return fail(log, `${systemId}: could not compare the guest password with the vault; guest was not changed`);
-    }
-
-    const beforeWrite = await recheckGuest({
-      deps,
-      auth,
-      vmid,
-      node: live.node,
-      running: guard.running,
-      hostname,
-      log,
-      label: systemId,
-    });
-    if (!beforeWrite.ok) return beforeWrite.result;
-
-    const previousKey = `${vaultKey}_PREVIOUS`;
-    let password = "";
-    let generated = false;
-    if (decision.action === "resume") {
-      if (vaultRead.status !== "found") return fail(log, `${systemId}: resume needs the saved vault password`);
-      password = vaultRead.value;
-    } else {
-      const gen = typeof deps.generatePassword === "function" ? deps.generatePassword : generateLxcRootPassword;
-      password = gen();
-      if (!password || password.includes("\n")) {
-        password = "";
-        return fail(log, `${systemId}: generated password is unusable; guest was not touched`);
-      }
-      generated = true;
-      if (vaultRead.status === "found") {
-        try {
-          await vault.setSecret(previousKey, vaultRead.value);
-          const prevBack = await readVaultSecret(vault, previousKey);
-          if (prevBack.status !== "found" || prevBack.value !== vaultRead.value) {
-            return fail(log, `${systemId}: could not keep the previous vault password; guest was not touched`);
+        const previousKey = `${vaultKey}_PREVIOUS`;
+        let password = "";
+        let generated = false;
+        if (!outcome && decision.action === "resume") {
+          if (vaultRead.status !== "found") outcome = fail(log, `${systemId}: resume needs the saved vault password`);
+          else password = vaultRead.value;
+        } else if (!outcome) {
+          const gen = typeof deps.generatePassword === "function" ? deps.generatePassword : generateLxcRootPassword;
+          password = gen();
+          if (!password || password.includes("\n")) {
+            password = "";
+            outcome = fail(log, `${systemId}: generated password is unusable; guest was not touched`);
+          } else {
+            generated = true;
+            if (vaultRead.status === "found") {
+              try {
+                await vault.setSecret(previousKey, vaultRead.value);
+                const prevBack = await readVaultSecret(vault, previousKey);
+                if (prevBack.status !== "found" || prevBack.value !== vaultRead.value) {
+                  outcome = fail(log, `${systemId}: could not keep the previous vault password; guest was not touched`);
+                }
+              } catch {
+                outcome = fail(log, `${systemId}: vault save failed; guest was not touched`);
+              }
+            }
+            if (!outcome) {
+              try {
+                await vault.setSecret(vaultKey, password);
+              } catch {
+                outcome = fail(log, `${systemId}: vault save failed; guest was not touched`);
+              }
+            }
+            if (!outcome) {
+              const back = await readVaultSecret(vault, vaultKey);
+              if (back.status !== "found" || back.value !== password) {
+                outcome = fail(log, `${systemId}: vault readback did not confirm ${vaultKey}; guest was not touched`);
+              }
+            }
           }
-        } catch {
-          return fail(log, `${systemId}: vault save failed; guest was not touched`);
+        }
+
+        if (!outcome) {
+          const beforeGuest = await recheckGuest({
+            deps,
+            auth,
+            vmid,
+            node: live.node,
+            running: guard.running,
+            hostname,
+            log,
+            label: systemId,
+            allowMountedLock: session.ownsMount(),
+          });
+          if (!beforeGuest.ok) {
+            password = "";
+            outcome = beforeGuest.result;
+          }
+        }
+
+        if (!outcome && session.wasInterrupted()) {
+          password = "";
+          outcome = fail(log, `${systemId}: interrupted; guest password was not changed`);
+        }
+
+        if (!outcome) {
+          const apply = guard.running
+            ? await sshWithStdin(ssh, runningApplyScript(vmid), password)
+            : await sshWithStdin(ssh, stoppedApplyScript(vmid), password);
+          password = "";
+          const applyWord = String(apply.stdout ?? "").trim().split(/\n/).pop();
+          if (apply.status !== 0 || (applyWord !== "locked" && applyWord !== "unlocked")) {
+            if (applyWord === "empty") outcome = fail(log, `${systemId}: root hash is empty; passwordless root is a security problem`);
+            else if (applyWord === "verify-failed") outcome = fail(log, `${systemId}: guest password verification failed`);
+            else outcome = fail(log, `${systemId}: guest password update failed`);
+          } else {
+            passwordChanged = true;
+            await dropPreviousCopy(vault, previousKey, systemId, log);
+            outcome = {
+              handled: true,
+              ok: true,
+              result: {
+                ok: true,
+                system_id: target.mode === "system-id" ? systemId : undefined,
+                vmid,
+                node: live.node,
+                vault_key: vaultKey,
+                state_case: decision.case,
+                generated,
+                root_lock: applyWord,
+              },
+            };
+          }
         }
       }
-      try {
-        await vault.setSecret(vaultKey, password);
-      } catch {
-        return fail(log, `${systemId}: vault save failed; guest was not touched`);
-      }
-      const back = await readVaultSecret(vault, vaultKey);
-      if (back.status !== "found" || back.value !== password) {
-        return fail(log, `${systemId}: vault readback did not confirm ${vaultKey}; guest was not touched`);
-      }
     }
-
-    const beforeGuest = await recheckGuest({
-      deps,
-      auth,
-      vmid,
-      node: live.node,
-      running: guard.running,
-      hostname,
-      log,
-      label: systemId,
-    });
-    if (!beforeGuest.ok) {
-      password = "";
-      return beforeGuest.result;
-    }
-
-    const apply = guard.running
-      ? await sshWithStdin(ssh, runningApplyScript(vmid), password)
-      : await sshWithStdin(ssh, stoppedApplyScript(vmid), password);
-    password = "";
-    const applyWord = String(apply.stdout ?? "").trim().split(/\n/).pop();
-    if (apply.status !== 0 || (applyWord !== "locked" && applyWord !== "unlocked")) {
-      if (applyWord === "empty") return fail(log, `${systemId}: root hash is empty; passwordless root is a security problem`);
-      if (applyWord === "verify-failed") return fail(log, `${systemId}: guest password verification failed`);
-      return fail(log, `${systemId}: guest password update failed`);
-    }
-
-    if (generated && vaultRead.status === "found" && typeof vault.deleteSecret === "function") {
-      try {
-        await vault.deleteSecret(previousKey);
-      } catch {
-        log(`${systemId}: new password verified; previous vault copy ${previousKey} is still stored`);
-      }
-    }
-    return {
-      handled: true,
-      ok: true,
-      result: {
-        ok: true,
-        system_id: target.mode === "system-id" ? systemId : undefined,
-        vmid,
-        node: live.node,
-        vault_key: vaultKey,
-        state_case: decision.case,
-        generated,
-        root_lock: applyWord,
-      },
-    };
   } finally {
-    await session.close();
+    const closed = await session.close();
+    if (!closed.ok) {
+      const changed = passwordChanged ? "the guest password was changed" : "the guest password was not changed";
+      outcome = fail(
+        log,
+        `${systemId}: unmount failed for CT ${vmid}; ${changed}. Recovery: pct unmount ${vmid}`,
+      );
+    }
   }
+  return outcome ?? fail(log, `${systemId}: rotate did not finish`);
 }
 
 /**
@@ -978,8 +1026,9 @@ async function readGuestGuards(opts) {
   if (cfg.template === 1 || cfg.template === true || opts.row.template === 1) {
     return { ok: false, result: fail(opts.log, `${opts.label}: CT ${opts.vmid} is a template`) };
   }
-  const lock = cfg.lock || opts.row.lock;
-  if (lock) {
+  const lock = String(cfg.lock || opts.row.lock || "");
+  // pct mount sets lock to exactly "mounted" until pct unmount. Accept that only after our own mount.
+  if (lock && !(opts.allowMountedLock && lock === "mounted")) {
     return { ok: false, result: fail(opts.log, `${opts.label}: CT ${opts.vmid} is locked (${lock})`) };
   }
   const snapshots =
@@ -1025,25 +1074,41 @@ async function recheckGuest(opts) {
  * Mount a stopped guest once. Always unmounts. Never starts the guest.
  * @param {{ ssh: { user: string; host: string }; vmid: number; running: boolean; log: (line: string) => void }} opts
  */
-function createGuestSession(opts) {
+export function createGuestSession(opts) {
   let mounted = false;
-  let closed = false;
-  const unmount = async () => {
-    if (!mounted) return { ok: true };
-    const r = await sshWithStdin(opts.ssh, `pct unmount ${opts.vmid}`);
-    if (r.status !== 0) {
-      opts.log(`UNMOUNT FAILED for CT ${opts.vmid}. Recovery: pct unmount ${opts.vmid}`);
-      return { ok: false };
-    }
-    mounted = false;
-    return { ok: true };
+  let interrupted = false;
+  /** @type {Promise<{ ok: boolean }> | null} */
+  let unmountPromise = null;
+  /** @type {Promise<{ ok: boolean }> | null} */
+  let closePromise = null;
+  const unmountOnce = () => {
+    if (unmountPromise) return unmountPromise;
+    unmountPromise = (async () => {
+      if (!mounted) return { ok: true };
+      const r = await sshWithStdin(opts.ssh, `pct unmount ${opts.vmid}`);
+      if (r.status !== 0) {
+        opts.log(`UNMOUNT FAILED for CT ${opts.vmid}. Recovery: pct unmount ${opts.vmid}`);
+        return { ok: false };
+      }
+      mounted = false;
+      return { ok: true };
+    })();
+    return unmountPromise;
   };
   const onStop = () => {
-    void unmount();
+    interrupted = true;
+    process.exitCode = 1;
+    void unmountOnce();
   };
   process.on("SIGINT", onStop);
   process.on("SIGTERM", onStop);
   return {
+    ownsMount() {
+      return mounted;
+    },
+    wasInterrupted() {
+      return interrupted;
+    },
     async ensureMounted() {
       if (opts.running) return { ok: true };
       const status = await sshWithStdin(opts.ssh, `pct status ${opts.vmid}`);
@@ -1051,24 +1116,113 @@ function createGuestSession(opts) {
         return { ok: false, message: `CT ${opts.vmid} is not stopped; refusing to mount` };
       }
       opts.log(`CT ${opts.vmid}: mounting stopped guest. If this run is interrupted, recover with: pct unmount ${opts.vmid}`);
-      const mount = await sshWithStdin(opts.ssh, mountCheckScript(opts.vmid));
-      if (mount.status !== 0 || !String(mount.stdout).includes("mounted")) {
-        await sshWithStdin(opts.ssh, `pct unmount ${opts.vmid}`);
-        const word = String(mount.stdout ?? "").trim().split(/\n/).pop();
-        if (word === "symlink-etc" || word === "symlink-shadow" || word === "shadow-path") {
-          return { ok: false, message: `CT ${opts.vmid}: refusing symlinked shadow path` };
-        }
+      const mount = await sshWithStdin(opts.ssh, mountGuestScript(opts.vmid));
+      if (mount.status !== 0) {
         return { ok: false, message: `pct mount failed for CT ${opts.vmid}` };
       }
       mounted = true;
+      if (!String(mount.stdout ?? "").includes(lxcRootfsPath(opts.vmid))) {
+        return { ok: false, message: `pct mount failed for CT ${opts.vmid}` };
+      }
+      const check = await sshWithStdin(opts.ssh, mountCheckScript(opts.vmid));
+      if (check.status !== 0 || !String(check.stdout).includes("mounted")) {
+        const word = String(check.stdout ?? "").trim().split(/\n/).pop();
+        if (word === "symlink-etc" || word === "symlink-shadow" || word === "shadow-path") {
+          return { ok: false, message: `CT ${opts.vmid}: refusing symlinked shadow path` };
+        }
+        return { ok: false, message: `mounted rootfs check failed for CT ${opts.vmid}` };
+      }
       return { ok: true };
     },
-    async close() {
-      if (closed) return;
-      closed = true;
-      process.off("SIGINT", onStop);
-      process.off("SIGTERM", onStop);
-      await unmount();
+    close() {
+      if (closePromise) return closePromise;
+      closePromise = (async () => {
+        const result = await unmountOnce();
+        process.off("SIGINT", onStop);
+        process.off("SIGTERM", onStop);
+        return result;
+      })();
+      return closePromise;
+    },
+  };
+}
+
+/**
+ * Remove the previous vault copy after the guest password is verified.
+ * @param {{ deleteSecret?: (key: string) => Promise<void>; getSecret: (key: string) => Promise<string> }} vault
+ * @param {string} previousKey
+ * @param {string} systemId
+ * @param {(line: string) => void} log
+ */
+async function dropPreviousCopy(vault, previousKey, systemId, log) {
+  if (typeof vault.deleteSecret !== "function") return;
+  const previous = await readVaultSecret(vault, previousKey);
+  if (previous.status !== "found") return;
+  try {
+    await vault.deleteSecret(previousKey);
+    log(`${systemId}: removed previous vault copy ${previousKey} after the guest password was verified`);
+  } catch {
+    log(`${systemId}: guest password verified; previous vault copy ${previousKey} is still stored`);
+  }
+}
+
+/**
+ * Dry-run a stopped guest without mounting it. The root hash stays unread.
+ * @param {object} opts
+ */
+async function stoppedDryRun(opts) {
+  const vaultRead = await readVaultSecret(opts.vault, opts.vaultKey);
+  if (vaultRead.status === "locked" || vaultRead.status === "failed") {
+    return fail(opts.log, `vault ${vaultRead.status} while reading ${opts.vaultKey}; guest was not touched`);
+  }
+  const vaultEqualsExposed =
+    opts.hasExposedConfig &&
+    vaultRead.status === "found" &&
+    opts.exposedPassword.length > 0 &&
+    vaultRead.value === opts.exposedPassword;
+  let decision;
+  let liveCheck;
+  if (vaultRead.status === "missing" || (opts.hasExposedConfig !== false && vaultEqualsExposed)) {
+    decision = rotateStateCase({
+      vaultStatus: vaultRead.status,
+      vaultEqualsGuest: null,
+      vaultEqualsExposed,
+      resume: opts.resume,
+      hasExposedConfig: opts.hasExposedConfig,
+    });
+    liveCheck =
+      decision.action === "refuse-resume"
+        ? "the live run will refuse --resume for this vault state"
+        : "the live run will mount the stopped guest, read the root lock, and generate a new password";
+  } else {
+    decision = { case: "guest-hash-unread", action: "compare-on-live-run" };
+    liveCheck = opts.resume
+      ? "the live run will mount the stopped guest, read the root lock, and compare the vault password with the guest hash"
+      : "the live run will mount the stopped guest, read the root lock, and compare the vault password with the guest hash before choosing resume or generate";
+  }
+  opts.log(
+    `${opts.systemId}: node ${opts.live.node}, stopped, root unread (guest is stopped), vault key ${opts.vaultKey}, case ${decision.case}`,
+  );
+  opts.log(`${opts.systemId}: ${liveCheck}`);
+  if (decision.action === "refuse-resume") {
+    return fail(opts.log, `${opts.systemId}: --resume cannot continue case ${decision.case}`);
+  }
+  return {
+    handled: true,
+    ok: true,
+    result: {
+      ok: true,
+      dry_run: true,
+      system_id: opts.targetMode === "system-id" ? opts.systemId : undefined,
+      vmid: opts.vmid,
+      node: opts.live.node,
+      hostname: opts.live.name,
+      running: false,
+      root_lock: "unread (guest is stopped)",
+      vault_key: opts.vaultKey,
+      state_case: decision.case,
+      action: decision.action,
+      live_run_will_check: liveCheck,
     },
   };
 }

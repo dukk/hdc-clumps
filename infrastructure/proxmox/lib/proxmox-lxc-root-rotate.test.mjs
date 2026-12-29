@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { maybeRunLxcRootRotate, remoteBashLc } from "./proxmox-lxc-root-rotate.mjs";
+import { createGuestSession, maybeRunLxcRootRotate, remoteBashLc, runningApplyScript } from "./proxmox-lxc-root-rotate.mjs";
 
 const FIXTURE = "fixture-rotate-secret-not-real";
 const SPECIAL = "fx'\"$`\\ not-real";
@@ -62,23 +62,39 @@ state="\${HDC_PCT_STATE:?}"
 cmd="\${1:-}"
 vmid="\${2:-}"
 root="/var/lib/lxc/\${vmid}/rootfs"
+printf '%s %s\\n' "$cmd" "$vmid" >> "$state/pct.log"
 case "$cmd" in
   status)
     printf 'status: %s\\n' "$(cat "$state/$vmid/status")"
     ;;
   mount)
+    if [ -f "$state/$vmid/fail-mount" ]; then
+      echo "pct mount failed" >&2
+      exit 1
+    fi
+    if [ -f "$state/$vmid/lock" ]; then
+      echo "CT $vmid is locked ($(cat "$state/$vmid/lock"))" >&2
+      exit 1
+    fi
     mkdir -p "$root"
     if ! mountpoint -q "$root"; then
       mount --bind "$state/$vmid/rootfs" "$root"
     fi
+    printf 'mounted\\n' > "$state/$vmid/lock"
     printf "mounted CT %s in '%s'\\n" "$vmid" "$root"
     ;;
   unmount)
+    if [ -f "$state/$vmid/fail-unmount" ]; then
+      echo "pct unmount failed" >&2
+      exit 1
+    fi
     if mountpoint -q "$root"; then umount "$root"; fi
+    rm -f "$state/$vmid/lock"
     ;;
   exec)
     shift 2
     if [ "\${1:-}" = "--" ]; then shift; fi
+    printf 'exec %s\\n' "\${1:-}" >> "$state/pct.log"
     if [ -f "$state/$vmid/missing-chpasswd" ]; then
       PATH=/usr/bin:/bin
       export PATH
@@ -162,8 +178,12 @@ function setupGuest(opts = {}) {
     symlinkSync(outside, join(state, String(vmid), "rootfs/etc/shadow"));
   }
   writeFileSync(join(state, String(vmid), "status"), opts.running === false ? "stopped\n" : "running\n");
+  writeFileSync(join(state, "pct.log"), "");
+  if (opts.lock) writeFileSync(join(state, String(vmid), "lock"), `${opts.lock}\n`);
   if (opts.missingChpasswd) writeFileSync(join(state, String(vmid), "missing-chpasswd"), "1\n");
   if (opts.failChpasswd) writeFileSync(join(state, String(vmid), "fail-chpasswd"), "1\n");
+  if (opts.failMount) writeFileSync(join(state, String(vmid), "fail-mount"), "1\n");
+  if (opts.failUnmount) writeFileSync(join(state, String(vmid), "fail-unmount"), "1\n");
   if (opts.corruptAfter) writeFileSync(join(state, String(vmid), "corrupt-after-chpasswd"), "1\n");
   bindHost(join(state, String(vmid), "rootfs"));
   sh("sudo", ["-n", "mkdir", "-p", `/var/lib/lxc/${vmid}/rootfs`]);
@@ -190,10 +210,16 @@ afterEach(() => {
 });
 
 function baseDeps(guest, overrides = {}) {
+  if (overrides.lock) {
+    const lockPath = join(guest.state, String(guest.vmid), "lock");
+    if (!existsSync(lockPath)) writeFileSync(lockPath, `${overrides.lock}\n`);
+  }
   const store = { ...(overrides.store ?? {}) };
   const logs = [];
+  const writes = [];
   const vault = {
     store,
+    writes,
     async getSecret(key) {
       if (overrides.vaultMode === "locked") throw new Error("Vault is locked");
       if (overrides.vaultMode === "failed") throw new Error("vault read failed");
@@ -201,9 +227,11 @@ function baseDeps(guest, overrides = {}) {
     },
     async setSecret(key, value) {
       if (overrides.saveFails) throw new Error("save failed");
+      writes.push(`set:${key}`);
       store[key] = value;
     },
     async deleteSecret(key) {
+      writes.push(`delete:${key}`);
       delete store[key];
     },
   };
@@ -234,10 +262,10 @@ function baseDeps(guest, overrides = {}) {
         type: overrides.type ?? "lxc",
         status: overrides.running === false ? "stopped" : "running",
         template: overrides.template ? 1 : 0,
-        lock: overrides.lock ?? "",
+        lock: guestLock(guest, overrides),
       },
     ],
-    readConfig: async () => ({ lock: overrides.lock ?? "", template: overrides.template ? 1 : 0 }),
+    readConfig: async () => ({ lock: guestLock(guest, overrides), template: overrides.template ? 1 : 0 }),
     readStatus: async () => ({ status: overrides.running === false ? "stopped" : "running" }),
     listSnapshots: async () => (overrides.snapshot ? [{ name: "snap1" }] : []),
     backupRunning: async () => Boolean(overrides.backup),
@@ -266,6 +294,17 @@ async function run(argv, deps, guest, secrets = [FIXTURE, SPECIAL, "exposed-fixt
 
 function rootField(rootfs) {
   return readFileSync(join(rootfs, "etc/shadow"), "utf8").split("\n")[0].split(":")[1];
+}
+
+function guestLock(guest, overrides = {}) {
+  const lockPath = join(guest.state, String(guest.vmid), "lock");
+  if (existsSync(lockPath)) return readFileSync(lockPath, "utf8").trim();
+  return overrides.lock ?? "";
+}
+
+function pctLog(guest) {
+  const path = join(guest.state, "pct.log");
+  return existsSync(path) ? readFileSync(path, "utf8") : "";
 }
 
 describe("rotate remote quoting", () => {
@@ -317,8 +356,107 @@ describe("rotate-lxc-root scripts", () => {
     expect(result.ok).toBe(true);
     expect(rootField(stopped.rootfs).startsWith("!$6$")).toBe(true);
     expect(stoppedDeps.logs.some((line) => line.includes("pct unmount 49022"))).toBe(true);
+    expect(existsSync(join(stopped.state, "49022/lock"))).toBe(false);
     const status = readFileSync(join(stopped.state, "49022/status"), "utf8");
     expect(status).toContain("stopped");
+  });
+
+  it("dry-run of a stopped guest does not mount, unmount, change the password, or write the vault", async () => {
+    const guest = setupGuest({ running: false, vmid: 49050 });
+    const before = rootField(guest.rootfs);
+    const deps = baseDeps(guest, { running: false, store: { [VAULT_KEY]: "vault-fixture-not-real" } });
+    const result = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a", "--dry-run"], deps, guest);
+    expect(result.ok).toBe(true);
+    expect(result.result.root_lock).toBe("unread (guest is stopped)");
+    expect(result.result.state_case).toBe("guest-hash-unread");
+    expect(result.result.live_run_will_check).toMatch(/compare the vault password with the guest hash/);
+    expect(rootField(guest.rootfs)).toBe(before);
+    expect(pctLog(guest)).not.toMatch(/^mount /m);
+    expect(pctLog(guest)).not.toMatch(/^unmount /m);
+    expect(pctLog(guest)).not.toMatch(/chpasswd/);
+    expect(deps.vault.writes).toEqual([]);
+    expect(deps.vault.store[VAULT_KEY]).toBe("vault-fixture-not-real");
+  });
+
+  it("dry-run of a running guest does not mount or write the vault", async () => {
+    const guest = setupGuest({ vmid: 49051 });
+    const deps = baseDeps(guest, { store: { [VAULT_KEY]: "vault-fixture-not-real" } });
+    const result = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a", "--dry-run"], deps, guest);
+    expect(result.ok).toBe(true);
+    expect(pctLog(guest)).not.toMatch(/^mount /m);
+    expect(pctLog(guest)).not.toMatch(/^unmount /m);
+    expect(pctLog(guest)).not.toMatch(/chpasswd/);
+    expect(deps.vault.writes).toEqual([]);
+  });
+
+  it("refuses a mounted lock that was already present and accepts it only after our mount", async () => {
+    const held = setupGuest({ running: false, vmid: 49052, lock: "mounted" });
+    const heldResult = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], baseDeps(held, { running: false }), held);
+    expect(heldResult.ok).toBe(false);
+    expect(heldResult.result.message).toMatch(/locked \(mounted\)/);
+    expect(pctLog(held)).not.toMatch(/^mount /m);
+
+    const stopped = setupGuest({ running: false, vmid: 49053 });
+    const stoppedDeps = baseDeps(stopped, { running: false });
+    const result = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], stoppedDeps, stopped);
+    expect(result.ok).toBe(true);
+    expect(pctLog(stopped)).toMatch(/^mount 49053$/m);
+    expect(pctLog(stopped)).toMatch(/^unmount 49053$/m);
+  });
+
+  it("fails the run when unmount fails and says whether the password changed", async () => {
+    const guest = setupGuest({ running: false, vmid: 49054, failUnmount: true });
+    const deps = baseDeps(guest, { running: false });
+    const result = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], deps, guest);
+    expect(result.ok).toBe(false);
+    expect(result.result.message).toMatch(/unmount failed/);
+    expect(result.result.message).toMatch(/guest password was changed/);
+    expect(result.result.message).toMatch(/pct unmount 49054/);
+  });
+
+  it("does not unmount when pct mount itself fails", async () => {
+    const guest = setupGuest({ running: false, vmid: 49055, failMount: true });
+    const result = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], baseDeps(guest, { running: false }), guest);
+    expect(result.ok).toBe(false);
+    expect(result.result.message).toMatch(/pct mount failed/);
+    expect(pctLog(guest)).toMatch(/^mount 49055$/m);
+    expect(pctLog(guest)).not.toMatch(/^unmount /m);
+  });
+
+  it("removes the previous vault copy after a resumed run is verified", async () => {
+    const guest = setupGuest({ failChpasswd: true, vmid: 49056 });
+    const firstDeps = baseDeps(guest, { store: { [VAULT_KEY]: "old-fixture-not-real" } });
+    const first = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], firstDeps, guest);
+    expect(first.ok).toBe(false);
+    expect(firstDeps.vault.store[`${VAULT_KEY}_PREVIOUS`]).toBe("old-fixture-not-real");
+    rmSync(join(guest.state, "49056/fail-chpasswd"));
+    const secondDeps = baseDeps(guest, { store: { ...firstDeps.vault.store } });
+    const second = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], secondDeps, guest);
+    expect(second.ok).toBe(true);
+    expect(second.result.generated).toBe(false);
+    expect(secondDeps.vault.store[`${VAULT_KEY}_PREVIOUS`]).toBeUndefined();
+    expect(secondDeps.logs.some((line) => line.includes(`removed previous vault copy ${VAULT_KEY}_PREVIOUS`))).toBe(true);
+  });
+
+  it("creates the running hash temp file once", () => {
+    const script = runningApplyScript(49057);
+    expect(script.match(/hashfile=\$\(mktemp\)/g)).toEqual(["hashfile=$(mktemp)"]);
+  });
+
+  it("unmounts once when close runs twice", async () => {
+    const guest = setupGuest({ running: false, vmid: 49058 });
+    const session = createGuestSession({
+      ssh: { user: "root", host: "pve.example.invalid" },
+      vmid: guest.vmid,
+      running: false,
+      log: () => {},
+    });
+    expect((await session.ensureMounted()).ok).toBe(true);
+    const [first, second] = await Promise.all([session.close(), session.close()]);
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    expect(pctLog(guest).match(/^unmount 49058$/gm)).toEqual(["unmount 49058"]);
+    expect(existsSync(join(guest.state, "49058/lock"))).toBe(false);
   });
 
   it("treats a yescrypt hash as differing from the vault", async () => {
@@ -449,12 +587,17 @@ describe("unconfigured guest rotate refusals", () => {
       configured: [],
       store: { [EXPLICIT_KEY]: "vault-fixture-not-real" },
     });
+    writeFileSync(join(guest.state, "pct.log"), "");
     const differ = await run([...explicit, "--dry-run"], again, guest);
     expect(differ.ok).toBe(true);
-    expect(differ.result.state_case).toBe("vault-differs-from-guest");
-    expect(differ.result.action).toBe("resume");
+    expect(differ.result.root_lock).toBe("unread (guest is stopped)");
+    expect(differ.result.state_case).toBe("guest-hash-unread");
+    expect(differ.result.action).toBe("compare-on-live-run");
+    expect(pctLog(guest)).not.toMatch(/^mount /m);
+    expect(again.vault.writes).toEqual([]);
   });
 });
+
 
 describe("every LXC deploy caller uses resolveLxcRootPassword", () => {
   it("finds no deploy script that sets an LXC password without the helper", () => {
