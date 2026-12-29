@@ -251,6 +251,51 @@ describe("network plan and apply", () => {
     expect(plan.delete).toEqual([]);
   });
 
+  it("detects DHCP relay server changes and keeps order strict", () => {
+    const live = liveNetwork({
+      ipv4Configuration: {
+        autoScaleEnabled: false,
+        hostIpAddress: "192.0.2.1",
+        prefixLength: 24,
+        dhcpConfiguration: {
+          mode: "RELAY",
+          dhcpServerIpAddresses: ["192.0.2.10", "192.0.2.11"],
+          vendorRelayField: "keep-me",
+        },
+      },
+    });
+    const same = planNetworkSync({
+      declared: [{ id: NET_A, dhcp: { mode: "relay", relay_servers: ["192.0.2.10", "192.0.2.11"] } }],
+      liveDetails: [live],
+      prune: false,
+      controllerAddress: "203.0.113.9",
+    });
+    expect(same.update).toHaveLength(0);
+    const reordered = planNetworkSync({
+      declared: [{ id: NET_A, dhcp: { relay_servers: ["192.0.2.11", "192.0.2.10"] } }],
+      liveDetails: [live],
+      prune: false,
+      controllerAddress: "203.0.113.9",
+    });
+    expect(reordered.update).toHaveLength(1);
+    expect(reordered.update[0].changes.some((change) => change.field === "dhcp_relay_servers")).toBe(true);
+    expect(reordered.update[0].body.ipv4Configuration.dhcpConfiguration.vendorRelayField).toBe("keep-me");
+    const changed = planNetworkSync({
+      declared: [{ id: NET_A, dhcp: { relay_servers: ["198.51.100.10"] } }],
+      liveDetails: [live],
+      prune: false,
+      controllerAddress: "203.0.113.9",
+    });
+    expect(changed.update[0].body.ipv4Configuration.dhcpConfiguration.dhcpServerIpAddresses).toEqual(["198.51.100.10"]);
+    const undeclared = planNetworkSync({
+      declared: [{ id: NET_A, name: "lan-example" }],
+      liveDetails: [live],
+      prune: false,
+      controllerAddress: "203.0.113.9",
+    });
+    expect(undeclared.update).toHaveLength(0);
+  });
+
   it("treats a DHCP DNS server reorder as a change", () => {
     const live = liveNetwork({
       ipv4Configuration: {

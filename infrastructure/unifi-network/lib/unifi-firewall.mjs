@@ -152,9 +152,18 @@ function normalizePolicy(raw, index) {
   if (row.source !== undefined) policy.source = normalizeEndpoint(row.source, `${label}.source`);
   if (row.destination !== undefined) policy.destination = normalizeEndpoint(row.destination, `${label}.destination`);
   if (row.protocol !== undefined) {
-    const protocol = strField(row.protocol).toLowerCase();
-    if (!PROTOCOLS.has(protocol)) throw new Error(`firewall.policies[${label}].protocol must be tcp, udp, tcp_udp, or icmp`);
-    policy.protocol = protocol;
+    if (row.protocol === null) policy.protocol = null;
+    else {
+      const protocol = strField(row.protocol).toLowerCase();
+      if (!PROTOCOLS.has(protocol)) throw new Error(`firewall.policies[${label}].protocol must be tcp, udp, tcp_udp, or icmp`);
+      policy.protocol = protocol;
+    }
+  }
+  if (row.match_opposite !== undefined) {
+    if (typeof row.match_opposite !== "boolean") {
+      throw new Error(`firewall.policies[${label}].match_opposite must be a boolean`);
+    }
+    policy.match_opposite = row.match_opposite;
   }
   if (row.ip_version !== undefined) {
     const version = strField(row.ip_version).toLowerCase();
@@ -162,14 +171,16 @@ function normalizePolicy(raw, index) {
     policy.ip_version = version;
   }
   if (row.connection_states !== undefined) {
-    if (!Array.isArray(row.connection_states) || !row.connection_states.length) {
+    if (row.connection_states === null) policy.connection_states = null;
+    else if (!Array.isArray(row.connection_states) || !row.connection_states.length) {
       throw new Error(`firewall.policies[${label}].connection_states must be a non-empty array`);
+    } else {
+      policy.connection_states = row.connection_states.map((s) => {
+        const state = strField(s).toUpperCase();
+        if (!STATES.has(state)) throw new Error(`firewall.policies[${label}].connection_states has unknown state ${state}`);
+        return state;
+      });
     }
-    policy.connection_states = row.connection_states.map((s) => {
-      const state = strField(s).toUpperCase();
-      if (!STATES.has(state)) throw new Error(`firewall.policies[${label}].connection_states has unknown state ${state}`);
-      return state;
-    });
   }
   if (row.logging !== undefined) {
     if (typeof row.logging !== "boolean") throw new Error(`firewall.policies[${label}].logging must be a boolean`);
@@ -192,17 +203,23 @@ function normalizeEndpoint(raw, label) {
   const row = /** @type {Record<string, unknown>} */ (raw);
   const zone = strField(row.zone);
   if (!zone) throw new Error(`firewall.policies ${label}.zone is required`);
-  /** @type {{ zone: string; network?: string; ip?: string; subnet?: string; port?: number; ports?: ({ start: number; stop: number } | number)[] }} */
+  /** @type {{ zone: string; network?: string | null; ip?: string | null; subnet?: string | null; port?: number | null; ports?: ({ start: number; stop: number } | number)[] | null; match_opposite?: boolean }} */
   const endpoint = { zone };
-  if (row.network !== undefined) endpoint.network = strField(row.network);
+  if (row.network !== undefined) endpoint.network = row.network === null ? null : strField(row.network);
   if (row.ip !== undefined) {
-    endpoint.ip = strField(row.ip);
-    if (!isIpv4(endpoint.ip)) throw new Error(`firewall.policies ${label}.ip must be a valid IPv4 address`);
+    if (row.ip === null) endpoint.ip = null;
+    else {
+      endpoint.ip = strField(row.ip);
+      if (!isIpv4(endpoint.ip)) throw new Error(`firewall.policies ${label}.ip must be a valid IPv4 address`);
+    }
   }
   if (row.subnet !== undefined) {
-    const cidr = parseCidr(strField(row.subnet));
-    if (!cidr) throw new Error(`firewall.policies ${label}.subnet must be a valid IPv4 CIDR`);
-    endpoint.subnet = cidr.cidr;
+    if (row.subnet === null) endpoint.subnet = null;
+    else {
+      const cidr = parseCidr(strField(row.subnet));
+      if (!cidr) throw new Error(`firewall.policies ${label}.subnet must be a valid IPv4 CIDR`);
+      endpoint.subnet = cidr.cidr;
+    }
   }
   if (row.ip && row.subnet) throw new Error(`firewall.policies ${label} cannot set both ip and subnet`);
   if (row.network && (row.ip || row.subnet)) {
@@ -212,13 +229,22 @@ function normalizeEndpoint(raw, label) {
     throw new Error(`firewall.policies ${label} cannot set both port and ports`);
   }
   if (row.port !== undefined) {
-    endpoint.port = requirePort(row.port, `firewall.policies ${label}.port`);
+    endpoint.port = row.port === null ? null : requirePort(row.port, `firewall.policies ${label}.port`);
   }
   if (row.ports !== undefined) {
-    if (!Array.isArray(row.ports) || !row.ports.length) {
-      throw new Error(`firewall.policies ${label}.ports must be a non-empty array`);
+    if (row.ports === null) endpoint.ports = null;
+    else {
+      if (!Array.isArray(row.ports) || !row.ports.length) {
+        throw new Error(`firewall.policies ${label}.ports must be a non-empty array`);
+      }
+      endpoint.ports = row.ports.map((item, i) => normalizePortItem(item, `firewall.policies ${label}.ports[${i}]`));
     }
-    endpoint.ports = row.ports.map((item, i) => normalizePortItem(item, `firewall.policies ${label}.ports[${i}]`));
+  }
+  if (row.match_opposite !== undefined) {
+    if (typeof row.match_opposite !== "boolean") {
+      throw new Error(`firewall.policies ${label}.match_opposite must be a boolean`);
+    }
+    endpoint.match_opposite = row.match_opposite;
   }
   return endpoint;
 }
@@ -411,10 +437,20 @@ export function mergeDeclaredPolicy(live, declared, refs) {
   }
   if (declared.source !== undefined) overlay.source = endpointBody(declared.source, refs, live.source);
   if (declared.destination !== undefined) overlay.destination = endpointBody(declared.destination, refs, live.destination);
-  if (declared.protocol !== undefined || declared.ip_version !== undefined) {
+  if (declared.protocol !== undefined || declared.ip_version !== undefined || declared.match_opposite !== undefined) {
     overlay.ipProtocolScope = protocolScope(declared, live.ipProtocolScope);
   }
-  return mergeDeclaredFields(live, overlay);
+  const merged = mergeDeclaredFields(live, overlay);
+  if (declared.source !== undefined) merged.source = overlay.source;
+  if (declared.destination !== undefined) merged.destination = overlay.destination;
+  if (declared.protocol !== undefined || declared.ip_version !== undefined || declared.match_opposite !== undefined) {
+    merged.ipProtocolScope = overlay.ipProtocolScope;
+  }
+  if (declared.connection_states === null) delete merged.connectionStateFilter;
+  if (declared.protocol === null && isObject(merged.ipProtocolScope)) {
+    delete /** @type {Record<string, unknown>} */ (merged.ipProtocolScope).protocolFilter;
+  }
+  return merged;
 }
 
 /**
@@ -425,30 +461,164 @@ export function mergeDeclaredPolicy(live, declared, refs) {
 function endpointBody(endpoint, refs, liveEndpoint) {
   const zone = resolveExact(refs.zones, endpoint.zone, "zone");
   const live = isObject(liveEndpoint) ? /** @type {Record<string, unknown>} */ (cloneJson(liveEndpoint)) : {};
-  /** @type {Record<string, unknown>} */
-  const body = { ...live, zoneId: zone.id };
-  const portFilter = portFilterBody(endpoint);
-  if (endpoint.network) {
+  const liveFilter = live.trafficFilter;
+  if (liveFilter !== undefined) assertKnownTrafficFilter(liveFilter, endpoint.zone);
+  const liveParts = splitTrafficFilter(liveFilter);
+  const addressDeclared = endpoint.network !== undefined || endpoint.ip !== undefined || endpoint.subnet !== undefined;
+  const portsDeclared = endpoint.port !== undefined || endpoint.ports !== undefined;
+  if (liveParts.address && !addressDeclared) {
+    throw new Error(
+      `Policy ${endpoint.zone} keeps a live address filter that the config omitted. Restate network, ip, or subnet, or set that field to null to clear it.`,
+    );
+  }
+  if (liveParts.ports && !portsDeclared) {
+    throw new Error(
+      `Policy ${endpoint.zone} keeps a live port filter that the config omitted. Restate port or ports, or set ports to null to clear it.`,
+    );
+  }
+
+  let address = liveParts.address;
+  if (endpoint.network === null || endpoint.ip === null || endpoint.subnet === null) address = null;
+  else if (endpoint.network) {
     const network = resolveExact(refs.networks, endpoint.network, "network");
-    body.trafficFilter = {
-      type: "NETWORK",
-      networkFilter: { matchOpposite: false, networkIds: [network.id] },
-      ...(portFilter ? { portFilter } : {}),
+    address = {
+      kind: "network",
+      matchOpposite: endpoint.match_opposite ?? liveParts.address?.matchOpposite ?? false,
+      networkIds: [network.id],
     };
   } else if (endpoint.ip || endpoint.subnet) {
-    body.trafficFilter = {
-      type: "IP_ADDRESS",
-      ipAddressFilter: {
-        type: "IP_ADDRESSES",
-        matchOpposite: false,
-        items: [endpoint.subnet ? { type: "SUBNET", value: endpoint.subnet } : { type: "IP_ADDRESS", value: endpoint.ip }],
-      },
-      ...(portFilter ? { portFilter } : {}),
+    address = {
+      kind: "ip",
+      matchOpposite: endpoint.match_opposite ?? liveParts.address?.matchOpposite ?? false,
+      items: [endpoint.subnet ? { type: "SUBNET", value: endpoint.subnet } : { type: "IP_ADDRESS", value: endpoint.ip }],
     };
-  } else if (portFilter) {
-    body.trafficFilter = { type: "PORT", portFilter };
+  } else if (address && endpoint.match_opposite !== undefined) {
+    address = { ...address, matchOpposite: endpoint.match_opposite };
   }
+
+  let ports = liveParts.ports;
+  if (endpoint.port === null || endpoint.ports === null) ports = null;
+  else if (portsDeclared) {
+    ports = portFilterBody(endpoint);
+    if (ports && endpoint.match_opposite !== undefined) ports.matchOpposite = endpoint.match_opposite;
+    else if (ports && liveParts.ports) ports.matchOpposite = liveParts.ports.matchOpposite === true;
+  } else if (ports && endpoint.match_opposite !== undefined) {
+    ports = { ...ports, matchOpposite: endpoint.match_opposite };
+  }
+
+  /** @type {Record<string, unknown>} */
+  const body = { zoneId: zone.id };
+  const trafficFilter = joinTrafficFilter(address, ports);
+  if (trafficFilter) body.trafficFilter = trafficFilter;
   return body;
+}
+
+/**
+ * @param {unknown} filter
+ * @param {string} side
+ */
+function assertKnownTrafficFilter(filter, side) {
+  if (!isObject(filter)) throw new Error(`Policy side ${side} has a traffic filter the code does not understand`);
+  const row = /** @type {Record<string, unknown>} */ (filter);
+  const type = strField(row.type);
+  if (type !== "PORT" && type !== "IP_ADDRESS" && type !== "NETWORK") {
+    throw new Error(`Policy side ${side} has traffic filter type ${JSON.stringify(type)} that the code does not understand`);
+  }
+  if (type === "PORT" && !isObject(row.portFilter)) {
+    throw new Error(`Policy side ${side} has a port filter the code does not understand`);
+  }
+  if (type === "IP_ADDRESS") {
+    const ipFilter = row.ipAddressFilter;
+    if (!isObject(ipFilter) || strField(/** @type {Record<string, unknown>} */ (ipFilter).type) !== "IP_ADDRESSES") {
+      throw new Error(`Policy side ${side} has an IP filter the code does not understand`);
+    }
+    const items = /** @type {Record<string, unknown>} */ (ipFilter).items;
+    if (!Array.isArray(items) || items.some((item) => !knownIpItem(item))) {
+      throw new Error(`Policy side ${side} has an IP item the code does not understand`);
+    }
+  }
+  if (type === "NETWORK" && !isObject(row.networkFilter)) {
+    throw new Error(`Policy side ${side} has a network filter the code does not understand`);
+  }
+  if (row.portFilter !== undefined) {
+    const portFilter = row.portFilter;
+    if (!isObject(portFilter) || strField(/** @type {Record<string, unknown>} */ (portFilter).type) !== "PORTS") {
+      throw new Error(`Policy side ${side} has a port filter the code does not understand`);
+    }
+    const items = /** @type {Record<string, unknown>} */ (portFilter).items;
+    if (!Array.isArray(items) || items.some((item) => !knownPortItem(item))) {
+      throw new Error(`Policy side ${side} has a port item the code does not understand`);
+    }
+  }
+}
+
+/**
+ * @param {unknown} item
+ */
+function knownIpItem(item) {
+  if (!isObject(item)) return false;
+  const type = strField(/** @type {Record<string, unknown>} */ (item).type);
+  return type === "IP_ADDRESS" || type === "SUBNET";
+}
+
+/**
+ * @param {unknown} item
+ */
+function knownPortItem(item) {
+  if (!isObject(item)) return false;
+  const type = strField(/** @type {Record<string, unknown>} */ (item).type);
+  return type === "PORT_NUMBER" || type === "PORT_NUMBER_RANGE";
+}
+
+/**
+ * @param {unknown} filter
+ */
+function splitTrafficFilter(filter) {
+  if (!isObject(filter)) return { address: null, ports: null };
+  const row = /** @type {Record<string, unknown>} */ (filter);
+  const type = strField(row.type);
+  /** @type {Record<string, unknown> | null} */
+  let address = null;
+  if (type === "NETWORK" && isObject(row.networkFilter)) {
+    const network = /** @type {Record<string, unknown>} */ (row.networkFilter);
+    address = {
+      kind: "network",
+      matchOpposite: network.matchOpposite === true,
+      networkIds: Array.isArray(network.networkIds) ? network.networkIds.map((id) => String(id)) : [],
+    };
+  } else if (type === "IP_ADDRESS" && isObject(row.ipAddressFilter)) {
+    const ipFilter = /** @type {Record<string, unknown>} */ (row.ipAddressFilter);
+    address = {
+      kind: "ip",
+      matchOpposite: ipFilter.matchOpposite === true,
+      items: Array.isArray(ipFilter.items) ? ipFilter.items : [],
+    };
+  }
+  const ports = isObject(row.portFilter) ? /** @type {Record<string, unknown>} */ (cloneJson(row.portFilter)) : null;
+  return { address, ports };
+}
+
+/**
+ * @param {Record<string, unknown> | null} address
+ * @param {Record<string, unknown> | null} ports
+ */
+function joinTrafficFilter(address, ports) {
+  if (address?.kind === "network") {
+    return {
+      type: "NETWORK",
+      networkFilter: { matchOpposite: address.matchOpposite === true, networkIds: address.networkIds },
+      ...(ports ? { portFilter: ports } : {}),
+    };
+  }
+  if (address?.kind === "ip") {
+    return {
+      type: "IP_ADDRESS",
+      ipAddressFilter: { type: "IP_ADDRESSES", matchOpposite: address.matchOpposite === true, items: address.items },
+      ...(ports ? { portFilter: ports } : {}),
+    };
+  }
+  if (ports) return { type: "PORT", portFilter: ports };
+  return null;
 }
 
 /**
@@ -484,21 +654,53 @@ function protocolScope(declared, liveScope) {
   /** @type {Record<string, unknown>} */
   const scope = { ipVersion };
   if (declared.protocol) {
+    if (live.protocolFilter) assertKnownProtocolFilter(live.protocolFilter);
     const protocol = String(declared.protocol).toLowerCase();
+    const liveFilter = isObject(live.protocolFilter) ? /** @type {Record<string, unknown>} */ (live.protocolFilter) : {};
+    const matchOpposite =
+      declared.match_opposite !== undefined ? declared.match_opposite : liveFilter.matchOpposite === true;
     if (protocol === "tcp_udp") {
       scope.protocolFilter = { type: "PRESET", preset: { name: "TCP_UDP" } };
     } else {
       const names = { tcp: "TCP", udp: "UDP", icmp: "ICMP" };
       scope.protocolFilter = {
         type: "NAMED_PROTOCOL",
-        matchOpposite: false,
+        matchOpposite,
         protocol: { name: names[protocol] },
       };
     }
+  } else if (declared.protocol === null) {
+    // Cleared below by deleting protocolFilter.
   } else if (live.protocolFilter) {
     scope.protocolFilter = cloneJson(live.protocolFilter);
+    if (declared.match_opposite !== undefined && isObject(scope.protocolFilter)) {
+      assertKnownProtocolFilter(scope.protocolFilter);
+      /** @type {Record<string, unknown>} */ (scope.protocolFilter).matchOpposite = declared.match_opposite;
+    }
   }
   return scope;
+}
+
+/**
+ * @param {unknown} filter
+ */
+function assertKnownProtocolFilter(filter) {
+  if (!isObject(filter)) throw new Error("Policy protocol filter is not an object the code understands");
+  const row = /** @type {Record<string, unknown>} */ (filter);
+  const type = strField(row.type);
+  if (type === "NAMED_PROTOCOL") {
+    const protocol = isObject(row.protocol) ? strField(/** @type {Record<string, unknown>} */ (row.protocol).name) : "";
+    if (!protocol) throw new Error("Policy protocol filter has no protocol name the code understands");
+    return;
+  }
+  if (type === "PRESET") {
+    const preset = isObject(row.preset) ? strField(/** @type {Record<string, unknown>} */ (row.preset).name) : "";
+    if (preset.toUpperCase() !== "TCP_UDP") {
+      throw new Error(`Policy protocol preset ${JSON.stringify(preset)} is not understood`);
+    }
+    return;
+  }
+  throw new Error(`Policy protocol filter type ${JSON.stringify(type)} is not understood`);
 }
 
 /**
@@ -695,43 +897,23 @@ export function planFirewallSync(opts) {
     }
     matchedPolicyIds.add(strField(live.id));
     const merged = mergeDeclaredPolicy(live, declared, policyRefs);
+    const changes = policyFieldChanges(live, merged, declared);
     if (isSystemFirewallItem(live)) {
-      const beforeSystem = policyView(live);
-      const afterSystem = policyView(merged);
-      const systemFields = ["name", "enabled", "action", "allow_return_traffic", "source_zone", "destination_zone", "ip_version", "logging", "connection_states"].filter(
-        (field) => declaredFieldPresent(declared, field),
-      );
-      const systemChanges = diffDeclaredFields(
-        beforeSystem,
-        afterSystem,
-        systemFields.filter((field) => field !== "connection_states"),
-      );
-      if (
-        systemFields.includes("connection_states") &&
-        !sameMembers(beforeSystem.connection_states ?? [], afterSystem.connection_states ?? [])
-      ) {
-        systemChanges.push({
-          field: "connection_states",
-          from: beforeSystem.connection_states,
-          to: afterSystem.connection_states,
-        });
-      }
-      if (systemChanges.length) {
+      if (changes.length) {
         throw new Error(`Policy ${strField(live.id)} is system-defined and cannot be changed`);
       }
       policyUnchanged.push({ declared, live, merged, body: firewallPolicyWriteBody(live), changes: [] });
       continue;
     }
-    const before = policyView(live);
-    const after = policyView(merged);
-    const fields = ["name", "enabled", "action", "allow_return_traffic", "source_zone", "destination_zone", "ip_version", "logging", "connection_states"].filter(
-      (field) => declaredFieldPresent(declared, field),
-    );
-    const changes = diffDeclaredFields(before, after, fields.filter((field) => field !== "connection_states"));
-    if (fields.includes("connection_states") && !sameMembers(before.connection_states ?? [], after.connection_states ?? [])) {
-      changes.push({ field: "connection_states", from: before.connection_states, to: after.connection_states });
-    }
-    const item = { declared, live, merged, body: firewallPolicyWriteBody(merged), changes };
+    const item = {
+      declared,
+      live,
+      merged,
+      body: firewallPolicyWriteBody(merged),
+      changes,
+      widen: allowRuleWidened(live, merged, changes),
+      omittedFilterWarnings: omittedFilterWarnings(live, declared),
+    };
     if (!changes.length) policyUnchanged.push(item);
     else policyUpdates.push(item);
   }
@@ -776,6 +958,7 @@ export function planFirewallSync(opts) {
     orderPlans,
     zoneMoveNotes,
     lockout,
+    networks: opts.networks,
     summary: {
       zone_create: zoneCreates.length,
       zone_update: zoneUpdates.length + zoneMoves.length,
@@ -800,6 +983,210 @@ function sameMembers(left, right) {
   const a = Array.isArray(left) ? left.map((value) => String(value)).sort() : [];
   const b = Array.isArray(right) ? right.map((value) => String(value)).sort() : [];
   return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
+/**
+ * @param {Record<string, unknown>} declared
+ * @param {string} field
+ */
+/**
+ * Compare every declared policy field after normalising order, duplicates, case, and numeric strings.
+ * @param {Record<string, unknown>} live
+ * @param {Record<string, unknown>} merged
+ * @param {Record<string, unknown>} declared
+ */
+function policyFieldChanges(live, merged, declared) {
+  const before = policyCompareView(live);
+  const after = policyCompareView(merged);
+  /** @type {string[]} */
+  const fields = [];
+  if (declared.name !== undefined) fields.push("name");
+  if (declared.enabled !== undefined) fields.push("enabled");
+  if (declared.action !== undefined) fields.push("action");
+  if (declared.allow_return_traffic !== undefined || declared.action !== undefined) fields.push("allow_return_traffic");
+  if (declared.logging !== undefined) fields.push("logging");
+  if (declared.ip_version !== undefined) fields.push("ip_version");
+  if (declared.protocol !== undefined || declared.match_opposite !== undefined) {
+    fields.push("protocol", "protocol_match_opposite");
+  }
+  if (declared.connection_states !== undefined) fields.push("connection_states");
+  if (declared.source !== undefined) fields.push("source_zone", "source_filter");
+  if (declared.destination !== undefined) fields.push("destination_zone", "destination_filter");
+  /** @type {{ field: string; from: unknown; to: unknown }[]} */
+  const changes = [];
+  for (const field of fields) {
+    if (before[field] !== after[field]) changes.push({ field, from: before[field], to: after[field] });
+  }
+  return changes;
+}
+
+/**
+ * @param {Record<string, unknown>} live
+ */
+function policyCompareView(live) {
+  const view = policyView(live);
+  const scope = isObject(live.ipProtocolScope) ? /** @type {Record<string, unknown>} */ (live.ipProtocolScope) : {};
+  const filter = isObject(scope.protocolFilter) ? /** @type {Record<string, unknown>} */ (scope.protocolFilter) : null;
+  let protocol = "";
+  let protocolMatch = "";
+  if (filter) {
+    if (strField(filter.type) === "PRESET") {
+      const preset = isObject(filter.preset) ? strField(/** @type {Record<string, unknown>} */ (filter.preset).name) : "";
+      protocol = preset.toUpperCase() === "TCP_UDP" ? "tcp_udp" : preset.toLowerCase();
+    } else if (strField(filter.type) === "NAMED_PROTOCOL") {
+      const name = isObject(filter.protocol) ? strField(/** @type {Record<string, unknown>} */ (filter.protocol).name) : "";
+      protocol = name.toLowerCase();
+      protocolMatch = filter.matchOpposite === true ? "true" : filter.matchOpposite === false ? "false" : "";
+    } else {
+      protocol = strField(filter.type).toLowerCase();
+    }
+  }
+  const action = isObject(live.action) ? /** @type {Record<string, unknown>} */ (live.action) : {};
+  return {
+    name: view.name,
+    enabled: typeof live.enabled === "boolean" ? live.enabled : "unset",
+    action: view.action,
+    allow_return_traffic: typeof action.allowReturnTraffic === "boolean" ? action.allowReturnTraffic : "unset",
+    logging: typeof live.loggingEnabled === "boolean" ? live.loggingEnabled : "unset",
+    ip_version: view.ip_version,
+    protocol,
+    protocol_match_opposite: protocolMatch,
+    connection_states: canonicalStates(live.connectionStateFilter),
+    source_zone: view.source_zone,
+    destination_zone: view.destination_zone,
+    source_filter: canonicalEndpointFilter(live.source),
+    destination_filter: canonicalEndpointFilter(live.destination),
+  };
+}
+
+/**
+ * @param {unknown} states
+ */
+function canonicalStates(states) {
+  if (!Array.isArray(states) || !states.length) return "";
+  return [...new Set(states.map((state) => String(state).toUpperCase()))].sort().join(",");
+}
+
+/**
+ * @param {unknown} endpoint
+ */
+function canonicalEndpointFilter(endpoint) {
+  if (!isObject(endpoint)) return "";
+  const filter = /** @type {Record<string, unknown>} */ (endpoint).trafficFilter;
+  if (filter === undefined) return "";
+  if (!isObject(filter)) return "unknown";
+  const row = /** @type {Record<string, unknown>} */ (filter);
+  const type = strField(row.type);
+  const parts = [];
+  if (type === "NETWORK" && isObject(row.networkFilter)) {
+    const network = /** @type {Record<string, unknown>} */ (row.networkFilter);
+    const ids = Array.isArray(network.networkIds) ? [...new Set(network.networkIds.map((id) => String(id)))].sort() : [];
+    parts.push(`network:${matchFlag(network.matchOpposite)}${ids.join(",")}`);
+  } else if (type === "IP_ADDRESS" && isObject(row.ipAddressFilter)) {
+    const ipFilter = /** @type {Record<string, unknown>} */ (row.ipAddressFilter);
+    const items = Array.isArray(ipFilter.items) ? ipFilter.items.map((item) => canonicalIpItem(item)).sort() : [];
+    parts.push(`ip:${matchFlag(ipFilter.matchOpposite)}${[...new Set(items)].join(",")}`);
+  } else if (type !== "PORT") {
+    parts.push(`type:${type || "unknown"}`);
+  }
+  if (isObject(row.portFilter)) {
+    const portFilter = /** @type {Record<string, unknown>} */ (row.portFilter);
+    const items = Array.isArray(portFilter.items) ? portFilter.items.map((item) => canonicalPortItem(item)).sort() : [];
+    parts.push(`ports:${matchFlag(portFilter.matchOpposite)}${[...new Set(items)].join(",")}`);
+  }
+  return parts.join("|");
+}
+
+/**
+ * @param {unknown} item
+ */
+function canonicalIpItem(item) {
+  if (!isObject(item)) return String(item);
+  const row = /** @type {Record<string, unknown>} */ (item);
+  return `${strField(row.type)}:${strField(row.value)}`;
+}
+
+/**
+ * @param {unknown} item
+ */
+/**
+ * Required matchOpposite is compared as written. An absent value is not treated as false.
+ * @param {unknown} value
+ */
+function matchFlag(value) {
+  if (value === true) return "not:";
+  if (value === false) return "";
+  return "unset:";
+}
+
+/**
+ * @param {unknown} item
+ */
+function canonicalPortItem(item) {
+  if (!isObject(item)) return String(item);
+  const row = /** @type {Record<string, unknown>} */ (item);
+  if (strField(row.type) === "PORT_NUMBER_RANGE") return `range:${Number(row.start)}-${Number(row.stop)}`;
+  if (strField(row.type) === "PORT_NUMBER") return `port:${Number(row.value)}`;
+  return `${strField(row.type)}`;
+}
+
+/**
+ * @param {Record<string, unknown>} live
+ * @param {Record<string, unknown>} merged
+ * @param {{ field: string }[]} changes
+ */
+function allowRuleWidened(live, merged, changes) {
+  if (!changes.length) return false;
+  const next = policyCompareView(merged);
+  if (next.action !== "allow" || next.enabled !== true) return false;
+  const before = policyCompareView(live);
+  if (before.enabled !== true || before.action !== "allow") return true;
+  if (filterWider(before.source_filter, next.source_filter) || filterWider(before.destination_filter, next.destination_filter)) {
+    return true;
+  }
+  if (before.protocol && !next.protocol) return true;
+  if (before.connection_states && !next.connection_states) return true;
+  if (before.allow_return_traffic !== true && next.allow_return_traffic === true) return true;
+  if (before.ip_version === "ipv4" && next.ip_version !== "ipv4") return true;
+  if (before.ip_version === "ipv6" && next.ip_version === "ipv4_and_ipv6") return true;
+  return changes.some((change) => change.field === "source_zone" || change.field === "destination_zone");
+}
+
+/**
+ * A missing filter is wider than any present filter. Dropping items is wider. Adding matchOpposite is wider.
+ * @param {string} before
+ * @param {string} after
+ */
+function filterWider(before, after) {
+  if (before && !after) return true;
+  if (!before || !after || before === after) return false;
+  if (!before.includes("not:") && after.includes("not:")) return true;
+  const beforeItems = new Set(before.split(/[:,|]/).filter(Boolean));
+  return after.split(/[:,|]/).filter(Boolean).some((item) => !beforeItems.has(item));
+}
+
+/**
+ * @param {Record<string, unknown>} live
+ * @param {Record<string, unknown>} declared
+ */
+function omittedFilterWarnings(live, declared) {
+  /** @type {string[]} */
+  const warnings = [];
+  const name = strField(declared.name) || strField(live.name) || strField(live.id);
+  if (declared.source === undefined && canonicalEndpointFilter(live.source)) {
+    warnings.push(`Policy ${name} has a live source filter and the config does not declare source; the live filter is kept`);
+  }
+  if (declared.destination === undefined && canonicalEndpointFilter(live.destination)) {
+    warnings.push(`Policy ${name} has a live destination filter and the config does not declare destination; the live filter is kept`);
+  }
+  const scope = isObject(live.ipProtocolScope) ? live.ipProtocolScope : {};
+  if (declared.protocol === undefined && isObject(scope) && /** @type {Record<string, unknown>} */ (scope).protocolFilter) {
+    warnings.push(`Policy ${name} has a live protocol filter and the config does not declare protocol; the live filter is kept`);
+  }
+  if (declared.connection_states === undefined && Array.isArray(live.connectionStateFilter) && live.connectionStateFilter.length) {
+    warnings.push(`Policy ${name} has live connection states and the config does not declare connection_states; the live states are kept`);
+  }
+  return warnings;
 }
 
 /**
@@ -1192,13 +1579,17 @@ export async function applyFirewallSync(api, plan, opts) {
     for (const item of plan.zoneCreates) {
       await run(`create zone ${item.declared.name}`, () => api.createZone(item.body));
     }
+    for (const item of [...plan.policyUpdates, ...plan.policyUnchanged]) {
+      for (const warning of item.omittedFilterWarnings ?? []) log(`WARN filter: ${warning}`);
+    }
     for (const item of plan.policyUpdates) {
       log(`Policy ${strField(item.live.id)}:`);
       for (const line of formatFieldChanges(item.changes)) log(line);
+      if (item.widen) log("WARN widen: this change widens an enabled allow rule");
       await run(`update policy ${strField(item.live.id)}`, async () => {
         await api.updatePolicy(strField(item.live.id), item.body);
         const back = await api.getPolicy(strField(item.live.id));
-        assertPolicyReadback(item.live, back, item.declared);
+        assertPolicyReadback(item.live, back, item.declared, await api.listZones(), plan.networks ?? []);
       });
     }
     for (const item of plan.policyCreates.filter((p) => p.declared.action === "allow")) {
@@ -1219,12 +1610,16 @@ export async function applyFirewallSync(api, plan, opts) {
           id = strField(hits[0].id);
         }
         const back = await api.getPolicy(id);
-        assertPolicyReadback(null, back, item.declared);
+        assertPolicyReadback(null, back, item.declared, await api.listZones(), plan.networks ?? []);
       });
     }
     for (const item of plan.policyCreates.filter((p) => p.declared.action !== "allow")) {
       await run(`create disabled ${item.declared.action} policy ${item.declared.name}`, async () => {
-        await api.createPolicy({ ...(await resolvePendingZones(api, item.body)), enabled: false });
+        const created = await api.createPolicy({ ...(await resolvePendingZones(api, item.body)), enabled: false });
+        const id = strField(created && typeof created === "object" ? created.id : "");
+        if (!id) throw new Error(`created policy ${item.declared.name} returned no id`);
+        const back = await api.getPolicy(id);
+        assertPolicyReadback(null, back, { ...item.declared, enabled: false }, await api.listZones(), plan.networks ?? []);
       });
     }
     const livePolicies = dryRun ? [] : await api.listPolicies();
@@ -1251,6 +1646,8 @@ export async function applyFirewallSync(api, plan, opts) {
         const live = (await api.listPolicies()).find((p) => isUserFirewallPolicy(p) && strField(p.name) === item.declared.name);
         if (!live) throw new Error(`created policy ${item.declared.name} was not found for enable`);
         await api.updatePolicy(strField(live.id), { ...firewallPolicyWriteBody(live), enabled: true });
+        const back = await api.getPolicy(strField(live.id));
+        assertPolicyReadback(live, back, { ...item.declared, enabled: true }, await api.listZones(), plan.networks ?? []);
       });
     }
     for (const item of plan.zoneUpdates) {
@@ -1327,18 +1724,42 @@ function realPolicyId(id, policies) {
  * @param {Record<string, unknown>} after
  * @param {Record<string, unknown>} declared
  */
-function assertPolicyReadback(before, after, declared) {
+function assertPolicyReadback(before, after, declared, zones = [], networks = []) {
   if (!after || typeof after !== "object") throw new Error("readback missing policy");
   if (!isUserFirewallPolicy(after)) throw new Error("readback policy is not user-defined");
-  if (declared.name !== undefined && strField(after.name) !== declared.name) throw new Error("readback mismatch: name");
-  if (declared.enabled !== undefined && Boolean(after.enabled) !== declared.enabled) throw new Error("readback mismatch: enabled");
+  const view = policyCompareView(after);
+  if (declared.name !== undefined && view.name !== declared.name) throw new Error("readback mismatch: name");
+  if (declared.enabled !== undefined && view.enabled !== declared.enabled) throw new Error("readback mismatch: enabled");
+  if (declared.action !== undefined && view.action !== declared.action) throw new Error("readback mismatch: action");
+  if (declared.allow_return_traffic !== undefined && view.allow_return_traffic !== declared.allow_return_traffic) {
+    throw new Error("readback mismatch: allow_return_traffic");
+  }
+  if (declared.logging !== undefined && view.logging !== declared.logging) throw new Error("readback mismatch: logging");
+  if (declared.ip_version !== undefined && view.ip_version !== declared.ip_version) throw new Error("readback mismatch: ip_version");
+  if (declared.protocol !== undefined) {
+    const want = declared.protocol === null ? "" : declared.protocol;
+    if (view.protocol !== want) throw new Error("readback mismatch: protocol");
+  }
+  if (declared.match_opposite !== undefined && view.protocol_match_opposite !== String(declared.match_opposite)) {
+    throw new Error("readback mismatch: match_opposite");
+  }
+  if (declared.connection_states !== undefined) {
+    const want = declared.connection_states === null ? "" : canonicalStates(declared.connection_states);
+    if (view.connection_states !== want) throw new Error("readback mismatch: connection_states");
+  }
+  const refs = {
+    zones: zones.map((zone) => ({ id: strField(zone.id), name: strField(zone.name) })),
+    networks: networks.map((network) => ({ id: strField(network.id), name: strField(network.name) })),
+  };
+  if (declared.source !== undefined) assertEndpointReadback("source", after.source, declared.source, refs);
+  if (declared.destination !== undefined) assertEndpointReadback("destination", after.destination, declared.destination, refs);
   if (before) {
     for (const field of ["description", "reportFlowEnabled"]) {
       if (JSON.stringify(before[field] ?? null) !== JSON.stringify(after[field] ?? null)) {
         throw new Error(`readback mismatch: ${field}`);
       }
     }
-    if (before.connectionStateFilter === undefined && after.connectionStateFilter !== undefined) {
+    if (before.connectionStateFilter === undefined && after.connectionStateFilter !== undefined && declared.connection_states === undefined) {
       throw new Error("readback mismatch: connectionStateFilter");
     }
     const beforeScope = before.ipProtocolScope && typeof before.ipProtocolScope === "object" ? before.ipProtocolScope : {};
@@ -1346,6 +1767,22 @@ function assertPolicyReadback(before, after, declared) {
     if (beforeScope.protocolFilter === undefined && afterScope.protocolFilter !== undefined && declared.protocol === undefined) {
       throw new Error("readback mismatch: protocolFilter");
     }
+  }
+}
+
+/**
+ * @param {string} side
+ * @param {unknown} liveEndpoint
+ * @param {Record<string, unknown>} declared
+ * @param {{ zones: { id: string; name: string }[]; networks: { id: string; name: string }[] }} refs
+ */
+function assertEndpointReadback(side, liveEndpoint, declared, refs) {
+  const live = isObject(liveEndpoint) ? /** @type {Record<string, unknown>} */ (liveEndpoint) : {};
+  const zone = resolveExact(refs.zones, String(declared.zone ?? ""), "zone");
+  if (strField(live.zoneId) !== zone.id) throw new Error(`readback mismatch: ${side} zone`);
+  const expected = endpointBody(declared, refs, liveEndpoint);
+  if (canonicalEndpointFilter(live) !== canonicalEndpointFilter(expected)) {
+    throw new Error(`readback mismatch: ${side} filter`);
   }
 }
 

@@ -292,6 +292,8 @@ export function liveNetworkView(live) {
     dhcp_start: range && typeof range.start === "string" ? range.start : null,
     dhcp_end: range && typeof range.stop === "string" ? range.stop : null,
     dhcp_dns: dnsOverride && dnsOverride.length ? dnsOverride.map((x) => String(x)) : "automatic",
+    dhcp_relay_servers:
+      dhcp && Array.isArray(dhcp.dhcpServerIpAddresses) ? dhcp.dhcpServerIpAddresses.map((x) => String(x)) : [],
     reservations: null,
     mdns: typeof live.mdnsForwardingEnabled === "boolean" ? live.mdnsForwardingEnabled : null,
     default: live.default === true,
@@ -349,7 +351,10 @@ function mergeDhcp(liveDhcp, declared, gateway) {
   if (mode === "relay") {
     const servers = declared.relay_servers ?? (live && Array.isArray(live.dhcpServerIpAddresses) ? live.dhcpServerIpAddresses : []);
     if (!servers.length) throw new Error("DHCP relay requires relay_servers");
-    return { mode: "RELAY", dhcpServerIpAddresses: servers };
+    const next = live && String(live.mode).toUpperCase() === "RELAY" ? live : {};
+    next.mode = "RELAY";
+    next.dhcpServerIpAddresses = servers;
+    return next;
   }
   const liveRange = live && isObject(live.ipAddressRange) ? /** @type {Record<string, unknown>} */ (live.ipAddressRange) : {};
   const start = declared.start ?? (typeof liveRange.start === "string" ? liveRange.start : "");
@@ -625,6 +630,7 @@ function declaredFieldNames(entry) {
   if (entry.dhcp?.start !== undefined) fields.push("dhcp_start");
   if (entry.dhcp?.end !== undefined) fields.push("dhcp_end");
   if (entry.dhcp?.dns !== undefined) fields.push("dhcp_dns");
+  if (entry.dhcp?.relay_servers !== undefined) fields.push("dhcp_relay_servers");
   if (entry.mdns !== undefined) fields.push("mdns");
   return fields;
 }
@@ -643,6 +649,7 @@ function declaredView(entry, view) {
     dhcp_start: entry.dhcp?.start ?? view.dhcp_start,
     dhcp_end: entry.dhcp?.end ?? view.dhcp_end,
     dhcp_dns: entry.dhcp?.dns ?? view.dhcp_dns,
+    dhcp_relay_servers: entry.dhcp?.relay_servers ?? view.dhcp_relay_servers,
     mdns: entry.mdns ?? view.mdns,
   };
 }
@@ -1014,6 +1021,11 @@ export function readbackNetwork(live, declared) {
     const want = declared.dhcp.dns;
     const got = view.dhcp_dns;
     if (JSON.stringify(want) !== JSON.stringify(got)) mismatches.push("dhcp_dns");
+  }
+  if (declared.dhcp?.relay_servers !== undefined) {
+    if (JSON.stringify(declared.dhcp.relay_servers) !== JSON.stringify(view.dhcp_relay_servers)) {
+      mismatches.push("dhcp_relay_servers");
+    }
   }
   if (declared.mdns !== undefined && view.mdns !== declared.mdns) mismatches.push("mdns");
   return mismatches;

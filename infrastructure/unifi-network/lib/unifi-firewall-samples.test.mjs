@@ -44,6 +44,50 @@ function zones() {
   ];
 }
 
+function probeFixture() {
+  return {
+    id: "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa",
+    enabled: false,
+    name: "hdc-firewall-probe",
+    index: 10002,
+    action: { type: "ALLOW", allowReturnTraffic: false },
+    source: { zoneId: ZONE_INTERNAL },
+    destination: {
+      zoneId: ZONE_INTERNAL,
+      trafficFilter: {
+        type: "PORT",
+        portFilter: {
+          type: "PORTS",
+          matchOpposite: false,
+          items: [{ type: "PORT_NUMBER_RANGE", start: 14318, stop: 14323 }],
+        },
+      },
+    },
+    ipProtocolScope: {
+      ipVersion: "IPV4",
+      protocolFilter: { type: "NAMED_PROTOCOL", protocol: { name: "TCP" }, matchOpposite: false },
+    },
+    loggingEnabled: false,
+    metadata: { origin: "USER_DEFINED" },
+    collected_at: "2026-12-29T21:25:54.309Z",
+  };
+}
+
+function probeConfig() {
+  return {
+    name: "hdc-firewall-probe",
+    enabled: false,
+    action: "allow",
+    allow_return_traffic: false,
+    source: { zone: "Internal" },
+    destination: { zone: "Internal", ports: [{ start: 14318, stop: 14323 }] },
+    protocol: "tcp",
+    ip_version: "ipv4",
+    logging: false,
+    create: true,
+  };
+}
+
 function userPolicy(overrides = {}) {
   return {
     id: POL_USER,
@@ -572,6 +616,216 @@ describe("firewall samples", () => {
     await applyFirewallSync(api, planned, { dryRun: true, log: (line) => lines.push(line) });
     expect(writes(api)).toEqual([]);
     expect(lines.join("\n")).toMatch(/cannot be known until the zone exists/);
+  });
+
+  it("plans nothing for the live probe fixture", async () => {
+    const live = probeFixture();
+    const planned = plan({
+      firewall: { policies: [probeConfig()], policy_order: ["hdc-firewall-probe"] },
+      policies: [live],
+      ordering: { [`${ZONE_INTERNAL}|${ZONE_INTERNAL}`]: { beforeSystemDefined: [live.id], afterSystemDefined: [] } },
+    });
+    expect(planned.policyCreates).toHaveLength(0);
+    expect(planned.policyUpdates).toHaveLength(0);
+    expect(planned.orderPlans.every((item) => !item.changed)).toBe(true);
+    const api = createStrictApi({ zones: zones(), policies: [live], ordering: { [`${ZONE_INTERNAL}|${ZONE_INTERNAL}`]: { beforeSystemDefined: [live.id], afterSystemDefined: [] } } });
+    await applyFirewallSync(api, planned, { dryRun: false, log: () => {} });
+    expect(writes(api)).toEqual([]);
+  });
+
+  it("ignores port order, duplicate ports, and numeric port strings", () => {
+    const live = probeFixture();
+    live.destination.trafficFilter.portFilter.items = [
+      { type: "PORT_NUMBER", value: "443" },
+      { type: "PORT_NUMBER_RANGE", start: "14318", stop: "14323" },
+      { type: "PORT_NUMBER", value: 443 },
+    ];
+    const planned = plan({
+      firewall: {
+        policies: [{
+          ...probeConfig(),
+          destination: { zone: "Internal", ports: [{ start: 14318, stop: 14323 }, 443] },
+        }],
+      },
+      policies: [live],
+      ordering: { [`${ZONE_INTERNAL}|${ZONE_INTERNAL}`]: { beforeSystemDefined: [live.id], afterSystemDefined: [] } },
+    });
+    expect(planned.policyUpdates).toHaveLength(0);
+
+    const ipLive = probeFixture();
+    ipLive.destination.trafficFilter = {
+      type: "IP_ADDRESS",
+      ipAddressFilter: {
+        type: "IP_ADDRESSES",
+        matchOpposite: false,
+        items: [
+          { type: "IP_ADDRESS", value: "192.0.2.10" },
+          { type: "IP_ADDRESS", value: "192.0.2.10" },
+        ],
+      },
+    };
+    const ipSame = plan({
+      firewall: { policies: [{ ...probeConfig(), destination: { zone: "Internal", ip: "192.0.2.10" } }] },
+      policies: [ipLive],
+      ordering: { [`${ZONE_INTERNAL}|${ZONE_INTERNAL}`]: { beforeSystemDefined: [ipLive.id], afterSystemDefined: [] } },
+    });
+    expect(ipSame.policyUpdates).toHaveLength(0);
+  });
+
+  it("detects port, IP, and protocol edits and shows old and new values", async () => {
+    const live = probeFixture();
+    const ordering = { [`${ZONE_INTERNAL}|${ZONE_INTERNAL}`]: { beforeSystemDefined: [live.id], afterSystemDefined: [] } };
+    const portPlan = plan({
+      firewall: { policies: [{ ...probeConfig(), destination: { zone: "Internal", ports: [{ start: 14318, stop: 14324 }] } }] },
+      policies: [live],
+      ordering,
+    });
+    expect(portPlan.policyUpdates).toHaveLength(1);
+    expect(portPlan.policyUpdates[0].changes.some((change) => change.field === "destination_filter")).toBe(true);
+    const lines = [];
+    await applyFirewallSync(createStrictApi({ zones: zones(), policies: [live], ordering }), portPlan, {
+      dryRun: true,
+      log: (line) => lines.push(line),
+    });
+    expect(lines.join("\n")).toMatch(/destination_filter: .*14323.* → .*14324/);
+
+    const ipPlan = plan({
+      firewall: {
+        policies: [{
+          ...probeConfig(),
+          destination: { zone: "Internal", ip: "192.0.2.20", ports: [{ start: 14318, stop: 14323 }] },
+        }],
+      },
+      policies: [live],
+      ordering,
+    });
+    expect(ipPlan.policyUpdates[0].body.destination.trafficFilter.type).toBe("IP_ADDRESS");
+    const ipLines = [];
+    await applyFirewallSync(createStrictApi({ zones: zones(), policies: [live], ordering }), ipPlan, {
+      dryRun: true,
+      log: (line) => ipLines.push(line),
+    });
+    expect(ipLines.join("\n")).toMatch(/destination_filter: .*14318.* → .*192\.0\.2\.20/);
+
+    const protocolPlan = plan({
+      firewall: { policies: [{ ...probeConfig(), protocol: "udp" }] },
+      policies: [live],
+      ordering,
+    });
+    expect(protocolPlan.policyUpdates[0].body.ipProtocolScope.protocolFilter.protocol.name).toBe("UDP");
+    const protocolLines = [];
+    await applyFirewallSync(createStrictApi({ zones: zones(), policies: [live], ordering }), protocolPlan, {
+      dryRun: true,
+      log: (line) => protocolLines.push(line),
+    });
+    expect(protocolLines.join("\n")).toMatch(/protocol: "tcp" → "udp"/);
+
+    const widened = plan({
+      firewall: { policies: [{ ...probeConfig(), enabled: true, destination: { zone: "Internal", ports: [{ start: 14318, stop: 14323 }, 443] } }] },
+      policies: [{ ...live, enabled: true }],
+      ordering,
+    });
+    expect(widened.policyUpdates[0].widen).toBe(true);
+  });
+
+  it("detects source, zone, action, and network edits", () => {
+    const live = probeFixture();
+    const ordering = { [`${ZONE_INTERNAL}|${ZONE_INTERNAL}`]: { beforeSystemDefined: [live.id], afterSystemDefined: [] } };
+    const sourcePlan = plan({
+      firewall: { policies: [{ ...probeConfig(), source: { zone: "Internal", ip: "192.0.2.10" } }] },
+      policies: [live],
+      ordering,
+    });
+    expect(sourcePlan.policyUpdates[0].changes.some((change) => change.field === "source_filter")).toBe(true);
+
+    const zonePlan = plan({
+      firewall: { policies: [{ ...probeConfig(), destination: { zone: "Lab", ports: [{ start: 14318, stop: 14323 }] } }] },
+      policies: [live],
+      ordering: {
+        [`${ZONE_INTERNAL}|${ZONE_INTERNAL}`]: { beforeSystemDefined: [live.id], afterSystemDefined: [] },
+        [`${ZONE_INTERNAL}|${ZONE_LAB}`]: { beforeSystemDefined: [], afterSystemDefined: [] },
+      },
+    });
+    expect(zonePlan.policyUpdates[0].changes.some((change) => change.field === "destination_zone")).toBe(true);
+
+    for (const patch of [
+      { enabled: true },
+      { action: "block" },
+      { allow_return_traffic: true },
+      { logging: true },
+      { ip_version: "ipv6" },
+      { match_opposite: true },
+      { connection_states: ["NEW"] },
+    ]) {
+      const planned = plan({
+        firewall: { policies: [{ ...probeConfig(), ...patch }] },
+        policies: [live],
+        ordering,
+      });
+      expect(planned.policyUpdates, JSON.stringify(patch)).toHaveLength(1);
+    }
+
+    const networkLive = probeFixture();
+    networkLive.destination = {
+      zoneId: ZONE_INTERNAL,
+      trafficFilter: { type: "NETWORK", networkFilter: { matchOpposite: false, networkIds: [NET_LAB] } },
+    };
+    const networkPlan = plan({
+      firewall: { policies: [{ ...probeConfig(), destination: { zone: "Internal", network: "lan-hdc" } }] },
+      policies: [networkLive],
+      ordering,
+    });
+    expect(networkPlan.policyUpdates[0].body.destination.trafficFilter.networkFilter.networkIds).toEqual([NET_HDC]);
+  });
+
+  it("refuses an unknown filter shape and a removed filter", () => {
+    const live = probeFixture();
+    const ordering = { [`${ZONE_INTERNAL}|${ZONE_INTERNAL}`]: { beforeSystemDefined: [live.id], afterSystemDefined: [] } };
+    const unknown = probeFixture();
+    unknown.destination.trafficFilter = { type: "DOMAIN", domainFilter: { domains: ["example.invalid"] } };
+    expect(() =>
+      plan({
+        firewall: { policies: [probeConfig()] },
+        policies: [unknown],
+        ordering,
+      }),
+    ).toThrow(/does not understand/);
+    expect(() =>
+      plan({
+        firewall: { policies: [{ ...probeConfig(), destination: { zone: "Internal" } }] },
+        policies: [live],
+        ordering,
+      }),
+    ).toThrow(/omitted/);
+    const cleared = plan({
+      firewall: { policies: [{ ...probeConfig(), enabled: true, destination: { zone: "Internal", ports: null } }] },
+      policies: [{ ...live, enabled: true }],
+      ordering,
+    });
+    expect(cleared.policyUpdates[0].body.destination.trafficFilter).toBeUndefined();
+    expect(cleared.policyUpdates[0].widen).toBe(true);
+  });
+
+  it("keeps undeclared fields in the update body and fails a bad read-back", async () => {
+    const live = { ...probeFixture(), description: "keep-description", reportFlowEnabled: false };
+    const ordering = { [`${ZONE_INTERNAL}|${ZONE_INTERNAL}`]: { beforeSystemDefined: [live.id], afterSystemDefined: [] } };
+    const planned = plan({
+      firewall: { policies: [{ ...probeConfig(), logging: true }] },
+      policies: [live],
+      ordering,
+    });
+    expect(planned.policyUpdates[0].body.description).toBe("keep-description");
+    expect(planned.policyUpdates[0].body.reportFlowEnabled).toBe(false);
+    expect(planned.policyUpdates[0].body.collected_at).toBeUndefined();
+    expect(planned.policyUpdates[0].body.destination.trafficFilter.portFilter.items).toEqual([
+      { type: "PORT_NUMBER_RANGE", start: 14318, stop: 14323 },
+    ]);
+
+    const api = createStrictApi({ zones: zones(), policies: [live], ordering });
+    api.getPolicy = async () => structuredClone(live);
+    const result = await applyFirewallSync(api, planned, { dryRun: false, log: () => {} });
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/readback mismatch/);
   });
 
   it("creates an allow policy, accepts the derived twin, and makes no writes on the second run", async () => {
