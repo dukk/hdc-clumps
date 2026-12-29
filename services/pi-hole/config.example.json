@@ -28,6 +28,31 @@
         "www.googletagmanager.com",
         "www.google-analytics.com",
         "analytics.google.com"
+      ],
+      "groups": [
+        { "name": "Default", "enabled": true, "comment": "The default group" },
+        { "name": "Kids", "enabled": true, "comment": "Example client group" }
+      ],
+      "lists": [
+        {
+          "address": "https://lists.example.invalid/block.txt",
+          "type": "block",
+          "enabled": true,
+          "comment": "Example block list",
+          "groups": ["Default"]
+        }
+      ],
+      "clients": [
+        {
+          "client": "192.0.2.0/25",
+          "comment": "Example LAN subnet",
+          "groups": ["Default"]
+        },
+        {
+          "client": "192.0.2.128/25",
+          "comment": "Example clients that leave Default",
+          "groups": ["Kids"]
+        }
       ]
     },
     "install": {

@@ -13,13 +13,16 @@ Deploy Pi-hole on Proxmox LXC (multi-instance), sync allowlist exceptions, updat
 | Verb | Purpose |
 |------|---------|
 | `deploy` | LXC provision + unattended Pi-hole install + allowlist sync |
-| `maintain` | Re-apply config/allowlist; gravity update; optional core update; `--apply-network` to set static `ip_config` on existing CTs |
-| `query` | Per-instance status via `pct exec`; `--live` compares configured vs live allowlist |
+| `maintain` | Re-apply config/allowlist; gravity update; optional core update; `--apply-network` to set static `ip_config` on existing CTs. When `pihole.groups`, `pihole.lists`, or `pihole.clients` is declared, also sync those over the Pi-hole v6 REST API |
+| `query` | Per-instance status via `pct exec`; `--live` compares configured vs live allowlist. Also lists groups, subscribed lists, and clients with membership by group name |
 
 ```bash
 hdc run service pi-hole deploy --
 hdc run service pi-hole maintain --
 hdc run service pi-hole query -- --live
+hdc run service pi-hole maintain -- --only groups,lists,clients --dry-run
+hdc run service pi-hole maintain -- --only groups,lists,clients
+hdc run service pi-hole query -- --instance a
 ```
 
 ## Allowlist (exceptions)
@@ -41,6 +44,54 @@ This is **not** the same as `local_dns[]` (custom A records). Allowlist entries 
 |------|--------|
 | `--skip-allowlist` | Skip allowlist sync (gravity-only maintain) |
 | `--prune` | Remove allowlist entries not in config (maintain only; may delete UI-added entries) |
+
+## Groups, lists, and clients
+
+Declare the same `groups`, `lists`, and `clients` under `defaults.pihole`. Maintain applies that declaration to every selected instance. Group **names** are resolved to ids on each instance, because the numeric ids can differ.
+
+```json
+"groups": [
+  { "name": "Default", "enabled": true, "comment": "The default group" },
+  { "name": "Kids", "enabled": true, "comment": "Example client group" }
+],
+"lists": [
+  {
+    "address": "https://lists.example.invalid/block.txt",
+    "type": "block",
+    "enabled": true,
+    "comment": "Example block list",
+    "groups": ["Default"]
+  }
+],
+"clients": [
+  { "client": "192.0.2.0/25", "comment": "Example LAN subnet", "groups": ["Default"] },
+  { "client": "aa:bb:cc:dd:ee:ff", "comment": "Example device", "groups": ["Kids"] }
+]
+```
+
+- A client identity is an IPv4/IPv6 address, a CIDR subnet, or a MAC address. CIDR values must be the network address (host bits clear) with a valid prefix.
+- List `address` values must be `http` or `https` URLs. `type` is `block` or `allow`.
+- Omitted fields keep the live value. An item that already matches is not written.
+- A declared `groups` array is the **complete** membership for that list or client. If `Default` is not in that array, the item leaves Default and **no longer receives Default's block lists**. The dry run prints that note.
+- Undeclared groups, lists, and clients stay in place unless you pass `--prune`. `--prune` deletes undeclared items only in sections that are declared, and it refuses to prune a declared section that is empty. The Default group (id 0) is never deleted. It is not renamed or disabled unless that change is declared.
+- Apply order is groups, then lists, then clients. Prune runs in reverse. Gravity (`POST /api/action/gravity`) runs once per instance, and only when a list changed.
+- Both selected instances are checked and authenticated before either is written. The first instance is applied and read back before the second is touched. If one instance is unreachable, the run fails and writes nothing.
+- Overlapping client subnets are a warning. Pi-hole keeps the match with the most prefix bits. If two matches have the same prefix length, FTL uses the matching client row with the highest id.
+- `--dry-run` prints a field-by-field diff per instance and where the instances currently differ. It writes nothing.
+- `--only groups,lists,clients` runs only this sync. It skips the usual gravity update, core update, allowlist sync, guest baseline, and network apply.
+- `--instance a` or `--system-id pi-hole-a` limits the run to one instance.
+- Unknown flags fail before any Pi-hole call. `--help` prints usage and does not call an instance.
+- With none of `groups`, `lists`, or `clients` declared, maintain behaves as it did before this sync.
+
+The sync uses the Pi-hole v6 REST API (`POST /api/auth`, `GET/POST/PUT/DELETE` on `/api/groups`, `/api/lists`, and `/api/clients`, then `DELETE /api/auth`). It does not write `gravity.db` directly. The password, app password, and session id are not logged. Each API session is closed after use.
+
+```bash
+hdc run service pi-hole query --
+hdc run service pi-hole maintain -- --only groups,lists,clients --dry-run
+hdc run service pi-hole maintain -- --only groups,lists,clients --instance a
+```
+
+`query` still runs the existing `pct exec` status check, and it also opens a read-only API session to list groups, lists, and clients. A normal `maintain` without `--only` still runs the previous maintain steps after the group sync, including `pihole -g` and the guest baseline, when those sections are declared.
 
 ## Common flags
 

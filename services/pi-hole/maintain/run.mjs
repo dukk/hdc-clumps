@@ -14,7 +14,14 @@ import { fileURLToPath } from "node:url";
 import { stderr as errout } from "node:process";
 
 import { buildNet0, gatewayFromProxmox, resolveLxcIpConfig } from "hdc/package/lxc-network.mjs";
-import { parseArgvFlags } from "hdc/package/parse-argv-flags.mjs";
+import { parseIpv4FromIpConfig } from "hdc/package/lxc-network.mjs";
+import { resolvePiHoleWebPassword } from "hdc/package/inventory.mjs";
+import { parsePiHoleMaintainArgv, PIHOLE_MAINTAIN_USAGE } from "../lib/pi-hole-argv.mjs";
+import {
+  groupSyncConfigFromClump,
+  hasGroupSyncConfig,
+  syncPiHoleGroups,
+} from "../lib/pi-hole-group-sync.mjs";
 import { ensureGuestLinuxBaseline } from "hdc/package/guest-linux-baseline.mjs";
 import { createPackageVaultAccess } from "hdc/package/package-vault-access.mjs";
 import { provisionLogFromConsole } from "hdc/package/host-provisioner.mjs";
@@ -206,7 +213,40 @@ async function maintainOne(deployment, flags, vaultAccess) {
   };
 }
 
+/**
+ * @param {ReturnType<typeof resolvePiHoleDeployments>[number]} deployment
+ * @param {Record<string, string>} flags
+ */
+function apiTargetForDeployment(deployment, flags) {
+  const px = isObject(deployment.proxmox) ? deployment.proxmox : {};
+  const lxc = isObject(px.lxc) ? px.lxc : {};
+  const ip = parseIpv4FromIpConfig(typeof lxc.ip_config === "string" ? lxc.ip_config : "");
+  if (!ip) {
+    throw new Error(`${deployment.systemId}: proxmox.lxc.ip_config must be a static address for the Pi-hole API`);
+  }
+  const pihole = isObject(deployment.pihole) ? deployment.pihole : {};
+  return {
+    systemId: deployment.systemId,
+    baseUrl: `http://${ip}`,
+    password: resolvePiHoleWebPassword(pihole, flags),
+  };
+}
+
 async function main() {
+  const parsedArgv = parsePiHoleMaintainArgv(process.argv.slice(2));
+  if (parsedArgv.help) {
+    errout.write(`${PIHOLE_MAINTAIN_USAGE}\n`);
+    return;
+  }
+  if (!parsedArgv.ok) {
+    for (const err of parsedArgv.errors) errout.write(`[hdc] ${target} ${verb}: ${err}\n`);
+    process.stdout.write(
+      `${JSON.stringify({ ok: false, target, verb, message: parsedArgv.errors.join("; ") }, null, 2)}\n`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+
   errout.write(`[hdc] ${target} ${verb}: Pi-hole gravity/core update (stderr log; JSON on stdout).\n`);
 
   if (!existsSync(ensurePackageConfig().path)) {
@@ -219,7 +259,7 @@ async function main() {
   }
 
   const cfg = readCfg();
-  const flags = parseArgvFlags(process.argv.slice(2));
+  const flags = parsedArgv.flags;
   const vaultAccess = createPackageVaultAccess();
   await vaultAccess.unlock({});
   let deployments;
@@ -231,6 +271,60 @@ async function main() {
       `${JSON.stringify({ ok: false, target, verb, message: String(/** @type {Error} */ (e).message || e) }, null, 2)}\n`,
     );
     process.exitCode = 1;
+    return;
+  }
+
+  const syncCfg = groupSyncConfigFromClump(cfg);
+  const syncDeclared = hasGroupSyncConfig(syncCfg);
+  /** @type {Record<string, unknown> | null} */
+  let groupSync = null;
+  if (parsedArgv.only && !syncDeclared) {
+    const message = "--only groups,lists,clients requires pihole.groups, pihole.lists, or pihole.clients";
+    errout.write(`[hdc] ${target} ${verb}: ${message}\n`);
+    process.stdout.write(`${JSON.stringify({ ok: false, target, verb, message }, null, 2)}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  if (syncDeclared || parsedArgv.only) {
+    try {
+      const apiInstances = deployments.map((deployment) => apiTargetForDeployment(deployment, flags));
+      errout.write(
+        `[hdc] ${target} ${verb}: group/list/client sync on ${apiInstances.map((i) => i.systemId).join(", ")}${parsedArgv.dryRun ? " (dry-run)" : ""} …\n`,
+      );
+      groupSync = await syncPiHoleGroups({
+        pihole: syncCfg,
+        instances: apiInstances,
+        dryRun: parsedArgv.dryRun,
+        prune: parsedArgv.prune,
+        sections: parsedArgv.only,
+        log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+      });
+    } catch (e) {
+      const message = String(/** @type {Error} */ (e).message || e);
+      errout.write(`[hdc] ${target} ${verb}: group sync failed: ${message}\n`);
+      groupSync = { ok: false, message };
+    }
+    if (!groupSync.ok) {
+      const payload = { ok: false, target, verb, group_sync: groupSync, message: groupSync.message };
+      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+      process.exitCode = 1;
+      return;
+    }
+  }
+
+  if (parsedArgv.only) {
+    const payload = { ok: true, target, verb, only: [...parsedArgv.only], group_sync: groupSync };
+    runOperationReportTail({
+      clumpRoot,
+      repoRoot: root,
+      verb,
+      argv: process.argv.slice(2),
+      payload,
+      ok: true,
+      extraSections: piHoleReportExtraSections,
+      log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+    });
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
     return;
   }
 
@@ -247,7 +341,7 @@ async function main() {
   }
 
   const ok = instances.every((r) => r.ok);
-  const payload = { ok, target, verb, count: instances.length, instances };
+  const payload = { ok, target, verb, count: instances.length, instances, group_sync: groupSync };
   runOperationReportTail({
     clumpRoot,
     repoRoot: root,

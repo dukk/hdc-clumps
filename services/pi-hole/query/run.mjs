@@ -9,7 +9,10 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { stderr as errout } from "node:process";
 
-import { parseArgvFlags } from "hdc/package/parse-argv-flags.mjs";
+import { parseIpv4FromIpConfig } from "hdc/package/lxc-network.mjs";
+import { resolvePiHoleWebPassword } from "hdc/package/inventory.mjs";
+import { parsePiHoleQueryArgv, PIHOLE_QUERY_USAGE } from "../lib/pi-hole-argv.mjs";
+import { queryPiHoleGroups } from "../lib/pi-hole-group-sync.mjs";
 import { repoRoot } from "hdc/cli/paths.mjs";
 import { loadManualSystemSidecar, primaryIpFromSystem } from "hdc/package/inventory.mjs";
 import { resolvePiHoleDeployments } from "hdc/package/deployments.mjs";
@@ -80,6 +83,32 @@ async function queryOne(deployment, flags) {
     status,
   };
 
+  const pxLxc = isObject(px.lxc) ? px.lxc : {};
+  const apiIp =
+    ip ||
+    parseIpv4FromIpConfig(typeof pxLxc.ip_config === "string" ? pxLxc.ip_config : "");
+  if (apiIp) {
+    try {
+      const piholeCfg = isObject(deployment.pihole) ? deployment.pihole : {};
+      const password = resolvePiHoleWebPassword(piholeCfg, flags);
+      row.groups = await queryPiHoleGroups({
+        instance: {
+          systemId,
+          baseUrl: `http://${apiIp}`,
+          password,
+        },
+        log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+      });
+      if (!row.groups.ok) row.ok = false;
+    } catch (e) {
+      row.groups = { ok: false, message: String(/** @type {Error} */ (e).message || e) };
+      row.ok = false;
+    }
+  } else {
+    row.groups = { ok: false, message: "no instance address for group listing" };
+    row.ok = false;
+  }
+
   if (flags.live !== undefined) {
     const piholeCfg = isObject(deployment.pihole) ? deployment.pihole : {};
     let configured;
@@ -109,6 +138,20 @@ async function queryOne(deployment, flags) {
 }
 
 async function main() {
+  const parsedArgv = parsePiHoleQueryArgv(process.argv.slice(2));
+  if (parsedArgv.help) {
+    errout.write(`${PIHOLE_QUERY_USAGE}\n`);
+    return;
+  }
+  if (!parsedArgv.ok) {
+    for (const err of parsedArgv.errors) errout.write(`[hdc] ${target} ${verb}: ${err}\n`);
+    process.stdout.write(
+      `${JSON.stringify({ ok: false, target, verb, message: parsedArgv.errors.join("; ") }, null, 2)}\n`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+
   errout.write(`[hdc] ${target} ${verb}: Pi-hole status (stderr log; JSON on stdout).\n`);
 
   if (!existsSync(ensurePackageConfig().path)) {
@@ -121,7 +164,7 @@ async function main() {
   }
 
   const cfg = readCfg();
-  const flags = parseArgvFlags(process.argv.slice(2));
+  const flags = parsedArgv.flags;
   let deployments;
   try {
     deployments = resolvePiHoleDeployments(cfg, flags, { skipInstall: true });
