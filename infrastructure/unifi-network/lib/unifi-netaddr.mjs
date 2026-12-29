@@ -130,14 +130,68 @@ export function ipInRange(ip, start, end) {
 }
 
 /**
+ * Hostname from a controller base URL.
+ * @param {string} baseUrl
+ */
+export function controllerHostFromUrl(baseUrl) {
+  try {
+    return new URL(baseUrl).hostname.trim();
+  } catch {
+    return "";
+  }
+}
+
+/**
  * Controller host from a base URL, only when the host is a literal IPv4 address.
  * @param {string} baseUrl
  */
 export function controllerIpv4FromUrl(baseUrl) {
-  try {
-    const host = new URL(baseUrl).hostname;
-    return isIpv4(host) ? host : "";
-  } catch {
-    return "";
+  const host = controllerHostFromUrl(baseUrl);
+  return isIpv4(host) ? host : "";
+}
+
+/**
+ * Resolve the controller IPv4 address.
+ * Order: config override, literal URL host, then DNS A lookup of the hostname.
+ * Does not contact the controller API.
+ *
+ * @param {object} opts
+ * @param {string} [opts.override]
+ * @param {string} opts.baseUrl
+ * @param {(hostname: string) => Promise<string>} [opts.lookup]
+ * @returns {Promise<{ address: string; source: string; error: string }>}
+ */
+export async function resolveControllerAddress(opts) {
+  const override = strField(opts.override);
+  if (override) {
+    if (!isIpv4(override)) {
+      return { address: "", source: "controller_address", error: "controller_address must be a literal IPv4 address" };
+    }
+    return { address: override, source: "controller_address", error: "" };
   }
+  const host = controllerHostFromUrl(opts.baseUrl);
+  if (!host) {
+    return { address: "", source: "controller_base_url", error: "controller_base_url has no host" };
+  }
+  if (isIpv4(host)) return { address: host, source: "controller_base_url", error: "" };
+  const lookup = opts.lookup ?? defaultLookupIpv4;
+  try {
+    const address = strField(await lookup(host));
+    if (!isIpv4(address)) {
+      return { address: "", source: "dns", error: `hostname ${host} did not resolve to an IPv4 address` };
+    }
+    return { address, source: "dns", error: "" };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return { address: "", source: "dns", error: `hostname ${host} could not be resolved (${msg})` };
+  }
+}
+
+/**
+ * @param {string} hostname
+ */
+async function defaultLookupIpv4(hostname) {
+  const dns = await import("node:dns/promises");
+  const result = await dns.lookup(hostname, { family: 4 });
+  return result.address;
 }

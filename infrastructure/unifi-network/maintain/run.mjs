@@ -28,7 +28,7 @@ import {
   ssidNetworkRefs,
 } from "hdc/package/unifi-networks-live.mjs";
 import { applyNetworkSync, planNetworkSync } from "hdc/package/unifi-networks.mjs";
-import { controllerIpv4FromUrl } from "hdc/package/unifi-netaddr.mjs";
+import { resolveControllerAddress } from "hdc/package/unifi-netaddr.mjs";
 import { createUnifiVaultAccess } from "hdc/package/vault-deps.mjs";
 import {
   createOperationReportContext,
@@ -182,6 +182,15 @@ async function main() {
         references[id] = await networkApi.getReferences(id);
       }
     }
+    const controller = await resolveControllerAddress({
+      override: ctx.config.controllerAddress,
+      baseUrl: ctx.base,
+    });
+    if (controller.address) {
+      log(`Controller address ${controller.address} (source ${controller.source})`);
+    } else {
+      log(`Controller address unresolved: ${controller.error}`);
+    }
     const plan = planNetworkSync({
       declared: declaredNetworks,
       liveDetails: liveNetworks,
@@ -189,7 +198,8 @@ async function main() {
       clients: knownClientAddresses(integrationClients, classicUsers),
       ssids: ssidNetworkRefs(broadcasts),
       references,
-      controllerAddress: controllerIpv4FromUrl(ctx.base),
+      controllerAddress: controller.address,
+      controllerResolveError: controller.error,
       localAddresses: localIpv4Addresses(),
       prune: prune && !networkFilters.length,
       allowReaddress,

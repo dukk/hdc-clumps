@@ -50,9 +50,9 @@ Replaces `port_forwards[]` in hdc-private `config.json` with the current control
 
 Query lists every live network with the Integration API `id`, VLAN, subnet, gateway, DHCP mode, range, DNS servers, and mDNS membership. Fixed-IP reservations are not shown: Integration API v1 has no reservation read, and classic `rest/user` fixed-IP field names are not confirmed by this clump, fixtures, or official docs.
 
-Maintain matches `networks[]` by `id` (rename is in-place). Without `id`, the exact unique live name is used. A missing network is created only with `create: true`. Omitted fields keep live values. Writes are Integration API read-merge-write and keep unknown fields, including `dhcpGuarding` and IPv6. Undeclared networks are deleted only with `--prune`. The default network, the network that contains the controller address, system-managed networks, and any network still used by an SSID, device, or connected client are never pruned.
+Maintain matches `networks[]` by `id` (rename is in-place). Without `id`, the exact unique live name is used. A missing network is created only with `create: true`. Omitted fields keep live values. Writes are Integration API read-merge-write and keep unknown fields, including `dhcpGuarding` and IPv6. `--prune` does not delete networks: fixed-IP reservations cannot be read, so a network that only has reservations could otherwise be removed.
 
-Subnet, gateway, and VLAN changes require `--allow-readdress`. A VLAN or subnet change on the network that contains the controller address is refused even with that flag. `controller_base_url` must use a literal IPv4 host for that check. DHCP DNS, range, and mDNS changes do not need the flag. Dry-run lists known clients, the hdc host, and the controller when their current address is on the old subnet and outside the new one. Clients must renew the DHCP lease after subnet, gateway, VLAN, or DHCP changes.
+Subnet, gateway, and VLAN changes require `--allow-readdress`. The controller address comes from optional `controller_address`, otherwise from a literal IPv4 `controller_base_url` host, otherwise from a DNS lookup of that hostname. If the address cannot be resolved or does not match exactly one live network, every subnet, gateway, or VLAN change is refused, including with `--allow-readdress`. A subnet, gateway, or VLAN change on the controller's own network is refused even with that flag. DHCP DNS, range, and mDNS changes do not need the flag. Dry-run lists known clients, the hdc host, and the controller when their current address is on the old subnet and outside the new one. Clients must renew the DHCP lease after subnet, gateway, VLAN, or DHCP changes.
 
 Declared `reservations[]` are validated (MAC, IP inside the subnet, no duplicate MAC or IP) and then refused before any write. A MAC the controller has never seen is not created. Client alias sync still PUTs only `_id` and `name` on `rest/user`, so alias updates cannot clear reservation fields.
 
@@ -156,7 +156,7 @@ Use `any` only when a single public IP or intentionally binding to all WAN addre
 
 **query:** `--export-inventory`, `--import-port-forwards`, `--prune` (with export-inventory only), `--yes` (skip confirmation), `--ssid <id-or-name>` (repeatable), `--network <id-or-name>` (repeatable), `--help`
 
-**maintain:** `--dry-run`, `--prune` (delete live rules / undeclared SSIDs / undeclared networks not in config), `--rule <id>`, `--only ssids`, `--only networks`, `--only ssids,networks`, `--ssid <id-or-name>` (repeatable), `--network <id-or-name>` (repeatable), `--allow-readdress`, `--skip-client-aliases`, `--skip-port-forwards`, `--no-report`, `--report <path>`, `--help`
+**maintain:** `--dry-run`, `--prune` (delete live rules / undeclared SSIDs; network prune is refused until reservations can be read), `--rule <id>`, `--only ssids`, `--only networks`, `--only ssids,networks`, `--ssid <id-or-name>` (repeatable), `--network <id-or-name>` (repeatable), `--allow-readdress`, `--skip-client-aliases`, `--skip-port-forwards`, `--no-report`, `--report <path>`, `--help`
 
 ## Related
 

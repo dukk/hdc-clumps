@@ -4,10 +4,12 @@ import { parseUnifiMaintainArgv, parseUnifiQueryArgv } from "./unifi-argv.mjs";
 import { classicSetClientName } from "./unifi-api.mjs";
 import {
   applyNetworkSync,
+  networkPruneBlocked,
   planNetworkSync,
   RESERVATION_WRITE_BLOCKED,
 } from "./unifi-networks.mjs";
 import { validateDeclaredNetworks, normalizeNetworkConfigList } from "./unifi-networks.mjs";
+import { resolveControllerAddress } from "./unifi-netaddr.mjs";
 
 const NET_A = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const NET_B = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
@@ -187,7 +189,7 @@ describe("declared network validation", () => {
             dhcp: { start: "198.51.100.10", end: "198.51.100.20" },
           },
         ],
-        liveDetails: [liveNetwork(), otherNetwork()],
+        liveDetails: [liveNetwork(), otherNetwork(), defaultNetwork()],
         prune: false,
         allowReaddress: true,
         controllerAddress: "203.0.113.9",
@@ -276,7 +278,7 @@ describe("network plan and apply", () => {
             dhcp: { start: "192.0.2.10", end: "192.0.2.20" },
           },
         ],
-        liveDetails: [liveNetwork()],
+        liveDetails: [liveNetwork(), defaultNetwork()],
         prune: false,
         controllerAddress: "203.0.113.9",
       }),
@@ -291,6 +293,63 @@ describe("network plan and apply", () => {
         controllerAddress: "192.0.2.9",
       }),
     ).toThrow(/controller address/);
+
+    expect(() =>
+      planNetworkSync({
+        declared: [{ id: NET_A, subnet: "192.0.2.0/24", gateway: "192.0.2.2" }],
+        liveDetails: [liveNetwork()],
+        prune: false,
+        allowReaddress: true,
+        controllerAddress: "192.0.2.9",
+      }),
+    ).toThrow(/controller address/);
+  });
+
+  it("refuses subnet, gateway, or VLAN changes when the controller cannot be matched", () => {
+    expect(() =>
+      planNetworkSync({
+        declared: [{ id: NET_A, vlan_id: 21 }],
+        liveDetails: [liveNetwork()],
+        prune: false,
+        allowReaddress: true,
+        controllerAddress: "",
+        controllerResolveError: "hostname unifi.example.com could not be resolved",
+      }),
+    ).toThrow(/could not be resolved/);
+
+    expect(() =>
+      planNetworkSync({
+        declared: [{ id: NET_A, vlan_id: 21 }],
+        liveDetails: [liveNetwork()],
+        prune: false,
+        allowReaddress: true,
+        controllerAddress: "203.0.113.9",
+      }),
+    ).toThrow(/matched 0 live networks/);
+  });
+
+  it("resolves a controller hostname and prefers the config override", async () => {
+    const resolved = await resolveControllerAddress({
+      baseUrl: "https://unifi.example.com:8443",
+      lookup: async () => "192.0.2.9",
+    });
+    expect(resolved).toEqual({ address: "192.0.2.9", source: "dns", error: "" });
+    const override = await resolveControllerAddress({
+      override: "198.51.100.9",
+      baseUrl: "https://unifi.example.com:8443",
+      lookup: async () => {
+        throw new Error("lookup should not run");
+      },
+    });
+    expect(override.address).toBe("198.51.100.9");
+    const failed = await resolveControllerAddress({
+      baseUrl: "https://unifi.example.com:8443",
+      lookup: async () => {
+        throw new Error("ENOTFOUND");
+      },
+    });
+    expect(failed.address).toBe("");
+    expect(failed.error).toMatch(/could not be resolved/);
   });
 
   it("allows DHCP DNS changes without --allow-readdress", () => {
@@ -317,35 +376,31 @@ describe("network plan and apply", () => {
     expect(writes(api)).toHaveLength(1);
   });
 
-  it("refuses to prune the default network, an SSID network, or a network with a client", () => {
-    expect(() =>
-      planNetworkSync({
-        declared: [{ id: NET_A, name: "lan-example" }],
-        liveDetails: [liveNetwork(), defaultNetwork()],
-        prune: true,
-        controllerAddress: "203.0.113.9",
-      }),
-    ).toThrow(/default network/);
-
+  it("refuses network prune until reservations can be read", () => {
     expect(() =>
       planNetworkSync({
         declared: [{ id: NET_A, name: "lan-example" }],
         liveDetails: [liveNetwork(), otherNetwork()],
         prune: true,
+        controllerAddress: "203.0.113.9",
+      }),
+    ).toThrow(/reservations cannot be read/);
+  });
+
+  it("still treats the default network, an SSID network, and a client network as protected", () => {
+    expect(networkPruneBlocked(defaultNetwork(), { controllerAddress: "203.0.113.9" }).reason).toMatch(/default/);
+    expect(
+      networkPruneBlocked(otherNetwork(), {
         controllerAddress: "203.0.113.9",
         ssids: [{ id: "ssid", name: "wifi", networkId: NET_B }],
-      }),
-    ).toThrow(/SSID/);
-
-    expect(() =>
-      planNetworkSync({
-        declared: [{ id: NET_A, name: "lan-example" }],
-        liveDetails: [liveNetwork(), otherNetwork()],
-        prune: true,
+      }).reason,
+    ).toMatch(/SSID/);
+    expect(
+      networkPruneBlocked(otherNetwork(), {
         controllerAddress: "203.0.113.9",
         clients: [{ mac: "02:00:00:00:00:02", ip: "198.51.100.20", name: "host-b" }],
-      }),
-    ).toThrow(/connected client/);
+      }).reason,
+    ).toMatch(/connected client/);
   });
 
   it("refuses declared reservations, including an unknown MAC, and does not write clients", () => {

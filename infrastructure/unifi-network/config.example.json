@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "controller_base_url": "https://unifi.example.com:8443",
+  "controller_address": "192.0.2.2",
   "default_site_id": "",
   "wan_ips": {
     ".234": "203.0.113.234",

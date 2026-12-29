@@ -384,6 +384,13 @@ export function normalizeUnifiConfig(cfg) {
     typeof cfg.controller_base_url === "string" && cfg.controller_base_url.trim()
       ? cfg.controller_base_url.trim()
       : "";
+  const controllerAddress =
+    typeof cfg.controller_address === "string" && cfg.controller_address.trim()
+      ? cfg.controller_address.trim()
+      : "";
+  if (controllerAddress && !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(controllerAddress)) {
+    throw new Error("controller_address must be a literal IPv4 address");
+  }
   const defaultSiteId =
     typeof cfg.default_site_id === "string" ? cfg.default_site_id.trim() : "";
   const wanIps = normalizeWanIps(cfg.wan_ips);
@@ -407,6 +414,7 @@ export function normalizeUnifiConfig(cfg) {
 
   return {
     controllerBaseUrl,
+    controllerAddress,
     defaultSiteId,
     wanIps,
     portForwards,

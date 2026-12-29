@@ -455,6 +455,7 @@ export function extraClassicSubnets(classicRows, liveViews) {
  * @param {{ id: string; name: string; networkId?: string }[]} [opts.ssids]
  * @param {Record<string, { referenceResources?: { resourceType?: string; referenceCount?: number }[] }>} [opts.references]
  * @param {string} [opts.controllerAddress]
+ * @param {string} [opts.controllerResolveError]
  * @param {string[]} [opts.localAddresses]
  * @param {boolean} opts.prune
  * @param {boolean} [opts.allowReaddress]
@@ -475,6 +476,11 @@ export function planNetworkSync(opts) {
   }
 
   const prune = Boolean(opts.prune) && !filters.length;
+  if (prune) {
+    throw new Error(
+      "Refusing --prune for networks: fixed-IP reservations cannot be read, so a network that only has reservations could be deleted.",
+    );
+  }
   assertPruneAllowed({ prune, declaredCount: opts.declared.length, kind: "network" });
 
   const liveViews = opts.liveDetails.map((row) => liveNetworkView(row));
@@ -498,6 +504,14 @@ export function planNetworkSync(opts) {
     const live = matchLiveNetwork(entry, opts.liveDetails);
     if (!live) {
       const created = defaultCreateNetwork(entry);
+      assertControllerReaddressAllowed({
+        networkId: "",
+        controllerAddress,
+        liveViews,
+        allowReaddress: true,
+        resolveError: strField(opts.controllerResolveError),
+        creating: true,
+      });
       assertNoOverlap(liveNetworkView(created), liveViews, extraSubnets, "");
       create.push({
         declared: entry,
@@ -515,24 +529,13 @@ export function planNetworkSync(opts) {
     const readdress = readdressChanges(before, after, entry);
     const outside = devicesLeavingSubnet(before, after, clients, opts.localAddresses ?? [], controllerAddress);
     if (readdress.length) {
-      if (controllerAddress && before.subnet) {
-        const liveCidr = parseCidr(before.subnet);
-        if (liveCidr && ipInCidr(controllerAddress, liveCidr) && readdress.some((f) => f === "subnet" || f === "vlan_id")) {
-          throw new Error(
-            `Network ${before.id}: refusing VLAN or subnet change because controller address ${controllerAddress} is on this network`,
-          );
-        }
-      }
-      if (!controllerAddress && readdress.some((f) => f === "subnet" || f === "vlan_id")) {
-        throw new Error(
-          `Network ${before.id}: controller address is not a literal IPv4 in controller_base_url, so a VLAN or subnet change cannot be checked`,
-        );
-      }
-      if (!opts.allowReaddress) {
-        throw new Error(
-          `Network ${before.id}: changing ${readdress.join(", ")} requires --allow-readdress`,
-        );
-      }
+      assertControllerReaddressAllowed({
+        networkId: before.id,
+        controllerAddress,
+        liveViews,
+        allowReaddress: Boolean(opts.allowReaddress),
+        resolveError: strField(opts.controllerResolveError),
+      });
     }
     assertNoOverlap(after, plannedViews(opts.liveDetails, declared, live, merged), extraSubnets, before.id);
     const changes = diffDeclaredFields(before, after, declaredFieldNames(entry));
@@ -622,6 +625,55 @@ function declaredView(entry, view) {
     dhcp_dns: entry.dhcp?.dns ?? view.dhcp_dns,
     mdns: entry.mdns ?? view.mdns,
   };
+}
+
+/**
+ * @param {ReturnType<typeof liveNetworkView>[]} liveViews
+ * @param {string} controllerAddress
+ */
+export function networksContainingAddress(liveViews, controllerAddress) {
+  if (!controllerAddress || !isIpv4(controllerAddress)) return [];
+  return liveViews.filter((view) => {
+    if (!view.subnet) return false;
+    const cidr = parseCidr(view.subnet);
+    return Boolean(cidr && ipInCidr(controllerAddress, cidr));
+  });
+}
+
+/**
+ * Refuse subnet, gateway, or VLAN changes when the controller cannot be placed,
+ * and refuse those changes on the controller's own network even with the flag.
+ *
+ * @param {object} opts
+ * @param {string} opts.networkId
+ * @param {string} opts.controllerAddress
+ * @param {ReturnType<typeof liveNetworkView>[]} opts.liveViews
+ * @param {boolean} opts.allowReaddress
+ * @param {string} [opts.resolveError]
+ * @param {boolean} [opts.creating]
+ */
+export function assertControllerReaddressAllowed(opts) {
+  const label = opts.networkId || "new network";
+  if (!opts.controllerAddress) {
+    const why = opts.resolveError || "controller address could not be resolved";
+    throw new Error(
+      `Network ${label}: refusing subnet, gateway, or VLAN change because ${why}. Set controller_address or use a resolvable controller_base_url.`,
+    );
+  }
+  const hits = networksContainingAddress(opts.liveViews, opts.controllerAddress);
+  if (hits.length !== 1) {
+    throw new Error(
+      `Network ${label}: refusing subnet, gateway, or VLAN change because controller address ${opts.controllerAddress} matched ${hits.length} live networks`,
+    );
+  }
+  if (!opts.creating && hits[0].id === opts.networkId) {
+    throw new Error(
+      `Network ${opts.networkId}: refusing subnet, gateway, or VLAN change because controller address ${opts.controllerAddress} is on this network`,
+    );
+  }
+  if (!opts.creating && !opts.allowReaddress) {
+    throw new Error(`Network ${opts.networkId}: changing subnet, gateway, or VLAN requires --allow-readdress`);
+  }
 }
 
 /**
