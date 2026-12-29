@@ -51,7 +51,13 @@ Phase two (`--only tsig --phase retire --acme-updated`) refuses to run without `
 
 `--dry-run` with `--only tsig` lists the files that would change and writes nothing on any host or in the vault. Prepare dry-run also says that it will add and remove TXT `hdc-tsig-test`. BIND `check-names` rejects a leading underscore, so the reserved owner has none. A rerun reuses a pending vault secret. Each run backs up the live files on both servers before changing either, and a failure restores those backups. After a successful retire the backups are removed because they hold the old secret. Key file bytes go over SSH stdin, not the remote command line.
 
-`bind deploy` refuses when a live server still has `hdc-bind-xfer-next` whose secret differs from `hdc-bind-xfer`.
+`--only tsig --phase acme` and `--phase retire`, including `--dry-run`, stop when the nginx or nginx-waf config cannot be loaded, or when that package resolves to zero hosts. The error names the package. Pass `--skip-acme-package nginx` or `--skip-acme-package nginx-waf` only when that package is unused. The skip is printed in the report. Prepare treats a load failure as ACME files not yet back on `hdc-bind-xfer`.
+
+Uploads use the same SSH user and options as the guest exec for that host. The user is resolved once. Before a live change, rotation uploads a non-secret probe to a temporary file, reads it back, and deletes it, on both DNS servers and on the ACME hosts for that phase. `--dry-run` writes nothing: it only checks that the upload SSH command can run `true`.
+
+After retire, the ACME files still say `hdc-bind-xfer-next`. A normal nginx maintain does not rewrite them. `nginx maintain --renew-certs` rewrites `/etc/letsencrypt/hdc-dns-rfc2136.ini` only when it obtains a missing certificate, using `letsencrypt.dns.key_name` (default `hdc-bind-xfer`) and vault `HDC_BIND_TSIG_KEY`. A normal nginx-waf maintain rewrites the credential files when cert HA is enabled. Without cert HA, nginx-waf rewrites them only when it obtains or expands a certificate, using `acme.dns.key_name` (default `hdc-bind-xfer`) and the vault secret.
+
+`bind deploy` checks the live key files once, before it resolves the vault secret, changes a server, or destroys a VM. It refuses while `hdc-bind-xfer-next` is still on a server and the ACME files do not all use `hdc-bind-xfer`, and while the next key secret differs from `hdc-bind-xfer`. `test -f` skips that check only when the key file is absent (exit 1), or when the guest is being created for the first time. Any other SSH failure refuses deploy. `--destroy-existing` on an unreachable host also needs `--allow-unreachable-destroy`.
 
 ## Single-record maintain
 
@@ -71,7 +77,7 @@ NS below the apex is unreliable on these servers: they recurse with global forwa
 
 ## Common flags
 
-`--instance a|b`, `--destroy-existing`, `--skip-provision`, `--skip-install`, `--skip-disk-resize`, `--skip-log-purge`, `--skip-admin-user`, `--skip-clamav`, `--skip-guest-agent`, `--skip-apt`, `--only record --zone <zone> --name <owner>`, `--only tsig [--phase prepare|acme|retire] [--acme-updated]`, `--dry-run` (only with `--only record` or `--only tsig`), `--no-report`. `--regenerate-tsig` is refused.
+`--instance a|b`, `--destroy-existing`, `--allow-unreachable-destroy`, `--skip-provision`, `--skip-install`, `--skip-disk-resize`, `--skip-log-purge`, `--skip-admin-user`, `--skip-clamav`, `--skip-guest-agent`, `--skip-apt`, `--only record --zone <zone> --name <owner>`, `--only tsig [--phase prepare|acme|retire] [--acme-updated] [--skip-acme-package nginx|nginx-waf]`, `--dry-run` (only with `--only record` or `--only tsig`), `--no-report`. `--regenerate-tsig` is refused.
 
 ## After deploy
 

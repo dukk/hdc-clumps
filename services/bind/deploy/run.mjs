@@ -3,7 +3,7 @@ import { resolveGuestSshUser } from "hdc/package/guest-ssh-resolve.mjs";
 /**
  * Deploy BIND primary/secondary on Proxmox QEMU (rebuild) or configure-only on SSH hosts.
  *
- * Usage: hdc run service bind deploy -- [--instance a|b] [--destroy-existing] [--skip-provision] [--reboot]
+ * Usage: hdc run service bind deploy -- [--instance a|b] [--destroy-existing] [--allow-unreachable-destroy] [--skip-provision] [--reboot]
  *   [--regenerate-tsig]  Refused. Rotate with maintain --only tsig.
  */
 import { basename, dirname, join } from "node:path";
@@ -19,7 +19,22 @@ import { fetchClusterVmResources } from "../../../infrastructure/proxmox/lib/pro
 import { createProxmoxHostProvisioner } from "../../../infrastructure/proxmox/lib/proxmox-host-provisioner.mjs";
 import { createBindVaultAccess } from "hdc/package/vault-deps.mjs";
 import { resolveBindTsigSecret } from "hdc/package/bind-tsig.mjs";
-import { assertDeploySafeForLiveKeys } from "hdc/package/bind-tsig-rotate.mjs";
+import {
+  assertDeploySafeForLiveKeys,
+  classifyDeployKeyProbe,
+  deployUnreachableAction,
+  resolveBindSshUser,
+} from "hdc/package/bind-tsig-rotate.mjs";
+import { checkAcmeCredentialFiles, evaluateAcmePackageLoads } from "hdc/package/bind-tsig-acme.mjs";
+import { tryLoadClumpConfigFromClumpRoot } from "hdc/package/clump-run-config.mjs";
+import {
+  resolveNginxDeployments,
+  sshTargetFromDeployment as nginxSshTarget,
+} from "../../nginx/lib/deployments.mjs";
+import {
+  resolveNginxWafDeployments,
+  sshTargetFromDeployment as nginxWafSshTarget,
+} from "../../nginx-waf/lib/deployments.mjs";
 import {
   bindGlobalSettings,
   normalizeBindConfig,
@@ -67,6 +82,8 @@ function ensurePackageConfig() {
 
 const root = repoRoot();
 const proxmoxRoot = join(root, "clumps", "infrastructure", "proxmox");
+/** Set once by the deploy preflight, before any VM is changed or destroyed. */
+let deployAcmeCanonical = false;
 
 /** @param {unknown} v */
 function isObject(v) {
@@ -111,10 +128,19 @@ function runConfigure(deployment, global, tsigSecret, log, bindBlock, flags) {
   if (!host) {
     throw new Error(`${deployment.systemId}: configure.ssh.host required`);
   }
-  const exec = createConfigureExec("ssh", { user, host });
+  const effective = resolveBindSshUser(user, host);
+  const exec = createConfigureExec("ssh", { user: effective, host, useGuestSshFallback: false });
   const keyPresent = exec.run("test -f /etc/bind/hdc/tsig.key", { capture: true });
-  if (keyPresent.status === 0) {
-    assertDeploySafeForLiveKeys({ servers: [{ label: deployment.systemId, exec }] });
+  const probe = classifyDeployKeyProbe(keyPresent.status);
+  if (probe === "present") {
+    assertDeploySafeForLiveKeys({
+      servers: [{ label: deployment.systemId, exec }],
+      acmeCanonical: deployAcmeCanonical,
+    });
+  } else if (probe === "unreachable") {
+    throw new Error(
+      `${deployment.systemId}: cannot read /etc/bind/hdc/tsig.key (ssh exit ${keyPresent.status ?? 1})`,
+    );
   }
   return configureBind({
     exec,
@@ -412,6 +438,190 @@ async function deployOne(deployment, flags, global, tsigSecret, log, bindBlock) 
   };
 }
 
+/**
+ * @param {ReturnType<typeof resolveBindDeployments>[number]} deployment
+ * @param {ReturnType<typeof bindGlobalSettings>} global
+ */
+async function guestExistsForDeploy(deployment, global) {
+  if (deployment.mode === "configure-only") return true;
+  const px = deployment.proxmox;
+  if (!isObject(px)) return true;
+  const hostId = typeof px.host_id === "string" ? px.host_id.trim() : "";
+  const q = isObject(px.qemu) ? px.qemu : {};
+  if (!hostId) return true;
+  const hostname =
+    deployment.hostname ||
+    (typeof q.name === "string" && q.name.trim() ? q.name.trim() : deployment.systemId.replace(/^vm-/, ""));
+  const auth = await authorizeProxmoxForHost({ clumpRoot: proxmoxRoot, hostId });
+  const resources = await fetchClusterVmResources(
+    auth.host.apiBase,
+    auth.authorization,
+    auth.rejectUnauthorized,
+  );
+  return Boolean(locateGuestByName(resources, hostname));
+}
+
+/**
+ * Load ACME hosts for the deploy guard. A package that cannot be loaded fails the check.
+ */
+function deploySkipAcmePackages() {
+  /** @type {string[]} */
+  const skipped = [];
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i++) {
+    const a = String(argv[i]);
+    if (a !== "--skip-acme-package" && a !== "--skip_acme_package") continue;
+    const value = String(argv[i + 1] ?? "").trim();
+    if (value !== "nginx" && value !== "nginx-waf") {
+      throw new Error("--skip-acme-package must be nginx or nginx-waf");
+    }
+    if (!skipped.includes(value)) skipped.push(value);
+    i += 1;
+  }
+  return skipped;
+}
+
+function loadDeployAcmeHosts() {
+  const skipPackages = deploySkipAcmePackages();
+  /** @type {{ label: string, exec: { run: Function } }[]} */
+  const hosts = [];
+  const packages = [
+    {
+      id: "nginx",
+      root: join(clumpRoot, "..", "nginx"),
+      example: "clumps/services/nginx/config.example.json",
+      resolve: resolveNginxDeployments,
+      ssh: nginxSshTarget,
+    },
+    {
+      id: "nginx-waf",
+      root: join(clumpRoot, "..", "nginx-waf"),
+      example: "clumps/services/nginx-waf/config.example.json",
+      resolve: resolveNginxWafDeployments,
+      ssh: nginxWafSshTarget,
+    },
+  ];
+  /** @type {{ id: string, loaded: boolean, hostCount: number }[]} */
+  const rows = [];
+  for (const pkg of packages) {
+    if (skipPackages.includes(pkg.id)) {
+      rows.push({ id: pkg.id, loaded: false, hostCount: 0 });
+      errout.write(`[hdc] ${target} ${verb}: skipped ACME package ${pkg.id}\n`);
+      continue;
+    }
+    const loaded = tryLoadClumpConfigFromClumpRoot(pkg.root, { exampleRel: pkg.example });
+    if (!loaded?.ok || !loaded.data) {
+      rows.push({ id: pkg.id, loaded: false, hostCount: 0 });
+      continue;
+    }
+    let deployments = [];
+    try {
+      deployments = pkg.resolve(loaded.data, {});
+    } catch {
+      rows.push({ id: pkg.id, loaded: false, hostCount: 0 });
+      continue;
+    }
+    rows.push({ id: pkg.id, loaded: true, hostCount: deployments.length });
+    for (const deployment of deployments) {
+      const configured = pkg.ssh(deployment);
+      const effective = resolveBindSshUser(configured.user, configured.host);
+      hosts.push({
+        label: `${pkg.id}:${deployment.systemId}`,
+        exec: createConfigureExec("ssh", {
+          user: effective,
+          host: configured.host,
+          useGuestSshFallback: false,
+        }),
+      });
+    }
+  }
+  return { ...evaluateAcmePackageLoads(rows, skipPackages), hosts };
+}
+
+/**
+ * Refuse deploy before vault writes, configure, or VM destroy.
+ * @param {ReturnType<typeof resolveBindDeployments>} deployments
+ * @param {ReturnType<typeof bindGlobalSettings>} global
+ * @param {Record<string, string>} flags
+ */
+async function assertDeploySafeBeforeChanges(deployments, global, flags) {
+  const destroyExisting = flagGet(flags, "destroy-existing") !== undefined;
+  const allowUnreachableDestroy = flagGet(flags, "allow-unreachable-destroy") !== undefined;
+  const skipProvision = flagGet(flags, "skip-provision") !== undefined;
+  /** @type {{ label: string, exec: { run: Function } }[]} */
+  const live = [];
+  for (const deployment of deployments) {
+    const ssh = isObject(deployment.configure) && isObject(deployment.configure.ssh) ? deployment.configure.ssh : {};
+    const host = typeof ssh.host === "string" ? ssh.host.trim() : "";
+    if (!host) continue;
+    const user = resolveGuestSshUser(ssh.user);
+    const effective = resolveBindSshUser(user, host);
+    const exec = createConfigureExec("ssh", { user: effective, host, useGuestSshFallback: false });
+    const present = exec.run("test -f /etc/bind/hdc/tsig.key", { capture: true });
+    const probe = classifyDeployKeyProbe(present.status);
+    if (probe === "present") {
+      live.push({ label: deployment.systemId, exec });
+      continue;
+    }
+    if (probe === "absent") continue;
+    const configureOnly = skipProvision || deployment.mode === "configure-only";
+    const exists = configureOnly ? true : await guestExistsForDeploy(deployment, global);
+    const action = deployUnreachableAction({
+      firstCreate: !exists,
+      destroyExisting,
+      allowUnreachableDestroy,
+    });
+    if (action === "skip") {
+      errout.write(
+        `[hdc] ${target} ${verb}: ${deployment.systemId} is unreachable; continuing because ` +
+          `${exists ? "--destroy-existing --allow-unreachable-destroy" : "the guest is not present yet"}\n`,
+      );
+      continue;
+    }
+    if (action === "need-flag") {
+      throw new Error(
+        `${deployment.systemId} is unreachable during --destroy-existing; pass --allow-unreachable-destroy to rebuild it without reading the live TSIG key`,
+      );
+    }
+    throw new Error(
+      `${deployment.systemId}: cannot read /etc/bind/hdc/tsig.key (ssh exit ${present.status ?? 1}); refusing deploy`,
+    );
+  }
+  if (!live.length) {
+    deployAcmeCanonical = false;
+    return;
+  }
+  let sawNext = false;
+  for (const server of live) {
+    const text = server.exec.run("cat /etc/bind/hdc/tsig.key", { capture: true });
+    if (!text || text.status !== 0) {
+      throw new Error(`${server.label}: cannot read /etc/bind/hdc/tsig.key`);
+    }
+    if (String(text.stdout ?? "").includes("hdc-bind-xfer-next")) sawNext = true;
+  }
+  if (!sawNext) {
+    assertDeploySafeForLiveKeys({ servers: live, acmeCanonical: true });
+    deployAcmeCanonical = true;
+    return;
+  }
+  const acme = loadDeployAcmeHosts();
+  if (acme.problems.length || !acme.hosts.length) {
+    const detail = acme.problems.length ? acme.problems.join("; ") : "no ACME hosts were found";
+    throw new Error(`live hdc-bind-xfer-next is present and ACME files could not be checked: ${detail}`);
+  }
+  const canonical = checkAcmeCredentialFiles({ hosts: acme.hosts, expectName: "hdc-bind-xfer" });
+  deployAcmeCanonical = canonical.ok;
+  if (!canonical.ok) {
+    throw new Error(
+      `live hdc-bind-xfer-next is present and ACME files do not all use hdc-bind-xfer: ${canonical.problems.join("; ")}. ` +
+        "bind deploy writes only hdc-bind-xfer. Move every ACME credential file back to dns_rfc2136_name hdc-bind-xfer with the current HDC_BIND_TSIG_KEY secret, then rerun deploy. " +
+        "nginx maintain writes that file only when --renew-certs obtains a missing certificate. " +
+        "nginx-waf maintain writes it when cert HA is enabled, or when it obtains or expands a certificate.",
+    );
+  }
+  assertDeploySafeForLiveKeys({ servers: live, acmeCanonical: true });
+}
+
 async function main() {
   errout.write(`[hdc] ${target} ${verb}: BIND DNS primary/secondary (stderr log; JSON on stdout).\n`);
 
@@ -446,6 +656,16 @@ async function main() {
   }
 
   const global = bindGlobalSettings(normalized);
+  try {
+    errout.write(`[hdc] ${target} ${verb}: checking live TSIG keys before any change …\n`);
+    await assertDeploySafeBeforeChanges(deployments, global, flags);
+  } catch (e) {
+    const msg = String(/** @type {Error} */ (e).message || e);
+    errout.write(`[hdc] ${target} ${verb}: ${msg}\n`);
+    process.stdout.write(`${JSON.stringify({ ok: false, target, verb, message: msg }, null, 2)}\n`);
+    process.exitCode = 1;
+    return;
+  }
   const vault = createBindVaultAccess();
   const regenerateTsig = flagGet(flags, "regenerate-tsig") !== undefined;
   errout.write(`[hdc] ${target} ${verb}: resolving TSIG secret (key ${global.tsigVaultKey}) …\n`);
@@ -465,18 +685,6 @@ async function main() {
     process.stdout.write(`${JSON.stringify({ ok: false, target, verb, message: msg }, null, 2)}\n`);
     process.exitCode = 1;
     return;
-  }
-
-  for (const deployment of deployments) {
-    const ssh = isObject(deployment.configure) && isObject(deployment.configure.ssh) ? deployment.configure.ssh : {};
-    const host = typeof ssh.host === "string" ? ssh.host.trim() : "";
-    if (!host) continue;
-    const user = resolveGuestSshUser(ssh.user);
-    const exec = createConfigureExec("ssh", { user, host });
-    const present = exec.run("test -f /etc/bind/hdc/tsig.key", { capture: true });
-    if (present.status === 0) {
-      assertDeploySafeForLiveKeys({ servers: [{ label: deployment.systemId, exec }] });
-    }
   }
 
   if (deployments.length > 1) {

@@ -61,4 +61,20 @@ describe("bind-maintain-argv", () => {
     expect(parsed.ok).toBe(true);
     expect(parsed.tsigPhase).toBe("acme");
   });
+
+  it("accepts --skip-acme-package only with --only tsig", () => {
+    const parsed = parseBindMaintainArgv([
+      "--only",
+      "tsig",
+      "--phase",
+      "acme",
+      "--skip-acme-package",
+      "nginx",
+      "--skip-acme-package",
+      "nginx-waf",
+    ]);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.skipAcmePackages).toEqual(["nginx", "nginx-waf"]);
+    expect(parseBindMaintainArgv(["--skip-acme-package", "nginx"]).ok).toBe(false);
+  });
 });

@@ -9,6 +9,7 @@
  * secret in a remote command line is visible in the process list.
  */
 import { spawnSync } from "node:child_process";
+import { devNull } from "node:os";
 import { TSIG_KEY_NAME } from "./bind-render.mjs";
 import { generateBindTsigSecret } from "./bind-tsig.mjs";
 
@@ -18,14 +19,23 @@ export const TSIG_LOCAL_PATH = "/etc/bind/hdc/local.conf";
 /** BIND check-names rejects a leading underscore, so the reserved test owner has none. */
 export const TSIG_TEST_OWNER = "hdc-tsig-test";
 
-const SSH_OPTS = [
+/** Same options as guest exec (`sshRemote`). Uploads must use this set. */
+export const BIND_SSH_OPTS = [
   "-o",
   "BatchMode=yes",
   "-o",
-  "StrictHostKeyChecking=accept-new",
+  "StrictHostKeyChecking=no",
   "-o",
-  "ConnectTimeout=10",
+  `UserKnownHostsFile=${devNull}`,
+  "-o",
+  "ConnectTimeout=15",
+  "-o",
+  "ServerAliveInterval=30",
+  "-o",
+  "ServerAliveCountMax=6",
 ];
+
+const BIND_SSH_FALLBACK_USER = "root";
 
 const KNOWN_KEYS = new Set([TSIG_KEY_NAME, TSIG_NEXT_KEY_NAME]);
 
@@ -122,23 +132,125 @@ export function rewriteLocalKeyRefs(text, role, phase) {
 }
 
 /**
+ * Remote command used for stdin uploads. Non-root users go through passwordless sudo.
+ * @param {string} user
+ * @param {string} inner
+ */
+export function bindUploadRemoteCommand(user, inner) {
+  const wrapped = user === "root" ? inner : `sudo -n bash -lc ${shellQuote(inner)}`;
+  return `bash -lc ${shellQuote(wrapped)}`;
+}
+
+/**
+ * @param {string} user
+ * @param {string} host
+ * @param {string} remote
+ */
+export function bindSshArgv(user, host, remote) {
+  return [...BIND_SSH_OPTS, `${user}@${host}`, remote];
+}
+
+/**
+ * @param {{ user: string, host: string }} target
+ * @param {string} remote
+ * @param {string} [input]
+ */
+function spawnBindSsh(target, remote, input) {
+  return spawnSync("ssh", bindSshArgv(target.user, target.host, remote), {
+    input: input ?? "",
+    encoding: "utf8",
+    timeout: 30000,
+  });
+}
+
+/**
+ * Resolve the SSH user once. Prefer the configured user, then root, using the upload command path.
+ * @param {string} preferredUser
+ * @param {string} host
+ * @param {(user: string, host: string) => boolean} [probe]
+ */
+export function resolveBindSshUser(preferredUser, host, probe) {
+  const preferred = String(preferredUser || "").trim() || BIND_SSH_FALLBACK_USER;
+  const check =
+    probe ??
+    ((user, sshHost) => {
+      const r = spawnBindSsh({ user, host: sshHost }, bindUploadRemoteCommand(user, "true"));
+      return (r.status ?? 1) === 0;
+    });
+  if (check(preferred, host)) return preferred;
+  if (preferred !== BIND_SSH_FALLBACK_USER && check(BIND_SSH_FALLBACK_USER, host)) {
+    return BIND_SSH_FALLBACK_USER;
+  }
+  return preferred;
+}
+
+/**
  * @param {{ user: string, host: string }} target
  * @param {string} remotePath
  * @param {string} content
  */
 export function uploadOverSshStdin(target, remotePath, content) {
   const inner = `umask 077 && cat > ${shellQuote(remotePath)}`;
-  const wrapped = target.user === "root" ? inner : `sudo -n bash -lc ${shellQuote(inner)}`;
-  const remote = `bash -lc ${shellQuote(wrapped)}`;
-  const r = spawnSync("ssh", [...SSH_OPTS, `${target.user}@${target.host}`, remote], {
-    input: content,
-    encoding: "utf8",
-    timeout: 30000,
-  });
+  const remote = bindUploadRemoteCommand(target.user, inner);
+  const r = spawnBindSsh(target, remote, content);
   if (r.status !== 0) {
     const detail = `${r.stderr ?? ""}`.trim() || `exit ${r.status ?? 1}`;
     throw new Error(`stdin upload to ${target.host} failed: ${detail}`);
   }
+}
+
+/**
+ * Confirm the upload SSH path before a live change.
+ * Dry-run writes nothing: it only runs `true` with the upload user and options.
+ * @param {object} opts
+ */
+export function preflightBindUpload(opts) {
+  const label = opts.label ?? opts.target.host;
+  if (opts.dryRun) {
+    const remote = bindUploadRemoteCommand(opts.target.user, "true");
+    const r = (opts.spawn ?? spawnBindSsh)(opts.target, remote, "");
+    if ((r.status ?? 1) !== 0) {
+      const detail = `${r.stderr ?? ""}`.trim() || `exit ${r.status ?? 1}`;
+      throw new Error(`upload SSH check failed on ${label}: ${detail}`);
+    }
+    return { ok: true, dry_run: true };
+  }
+  const made = opts.exec.run("mktemp /tmp/hdc-tsig-upload.XXXXXX", { capture: true });
+  const path = String(made?.stdout ?? "").trim();
+  if (!made || made.status !== 0 || !path) {
+    throw new Error(`upload preflight mktemp failed on ${label}`);
+  }
+  const probe = "hdc-tsig-upload-probe\n";
+  try {
+    opts.upload(path, probe);
+    const back = opts.exec.run(`cat ${shellQuote(path)}`, { capture: true });
+    if (!back || back.status !== 0 || String(back.stdout ?? "") !== probe) {
+      throw new Error(`upload preflight readback failed on ${label}`);
+    }
+  } finally {
+    opts.exec.run(`rm -f ${shellQuote(path)}`, { capture: true });
+  }
+  return { ok: true, dry_run: false };
+}
+
+/**
+ * Classify `test -f` for the live TSIG key. Only exit 1 means the file is absent.
+ * @param {number | null | undefined} status
+ */
+export function classifyDeployKeyProbe(status) {
+  if (status === 0) return "present";
+  if (status === 1) return "absent";
+  return "unreachable";
+}
+
+/**
+ * @param {object} opts
+ */
+export function deployUnreachableAction(opts) {
+  if (opts.firstCreate) return "skip";
+  if (opts.destroyExisting && opts.allowUnreachableDestroy) return "skip";
+  if (opts.destroyExisting) return "need-flag";
+  return "refuse";
 }
 
 /** @param {{ run: Function }} exec @param {string} cmd */
@@ -358,7 +470,11 @@ export function proveDnsUpdate(opts) {
  */
 export async function proveSecondaryRetransfer(opts) {
   const zone = opts.zone;
-  const started = Math.floor(Date.now() / 1000) - 2;
+  const clock = captureOk(opts.secondaryExec, "date +%s");
+  const started = Number(String(clock.stdout ?? "").trim());
+  if (!Number.isFinite(started) || started <= 0) {
+    throw new Error("secondary date +%s did not return a unix time");
+  }
   captureOk(opts.secondaryExec, `${opts.retransferCmd ?? "rndc retransfer"} ${shellQuote(zone)}`);
   const deadline = Date.now() + opts.waitMs;
   let last = "secondary transfer not confirmed";
@@ -659,8 +775,15 @@ export async function runBindTsigRotate(opts) {
   }
 }
 
+export const DEPLOY_NEXT_KEY_HELP =
+  "bind deploy writes only hdc-bind-xfer, which would drop the key name the ACME files still use. " +
+  "Move every ACME credential file back to dns_rfc2136_name hdc-bind-xfer with the current HDC_BIND_TSIG_KEY secret, then rerun deploy. " +
+  "nginx maintain writes that file only when --renew-certs obtains a missing certificate. " +
+  "nginx-waf maintain writes it when cert HA is enabled, or when it obtains or expands a certificate.";
+
 /**
- * Refuse deploy when a live next key secret differs from the main key.
+ * Refuse deploy during overlap, and refuse while hdc-bind-xfer-next is still live
+ * unless every checked ACME file already uses hdc-bind-xfer.
  * @param {object} opts
  */
 export function assertDeploySafeForLiveKeys(opts) {
@@ -672,6 +795,9 @@ export function assertDeploySafeForLiveKeys(opts) {
       throw new Error(
         `${server.label} still has hdc-bind-xfer-next with a secret that differs from hdc-bind-xfer; finish TSIG rotation before bind deploy`,
       );
+    }
+    if (next && opts.acmeCanonical !== true) {
+      throw new Error(`${server.label} still has hdc-bind-xfer-next. ${DEPLOY_NEXT_KEY_HELP}`);
     }
   }
 }

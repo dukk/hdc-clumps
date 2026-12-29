@@ -1,12 +1,26 @@
 import { describe, expect, it } from "vitest";
 import { renderNamedLocal } from "./bind-render.mjs";
 import {
-  rewriteLocalKeyRefs,
+  BIND_SSH_OPTS,
+  assertDeploySafeForLiveKeys,
+  bindSshArgv,
+  classifyDeployKeyProbe,
+  deployUnreachableAction,
+  preflightBindUpload,
+  proveSecondaryRetransfer,
   renderTsigKeyFile,
+  resolveBindSshUser,
+  rewriteLocalKeyRefs,
   runBindTsigRotate,
   secretForKey,
 } from "./bind-tsig-rotate.mjs";
-import { checkAcmeCredentialFiles, rewriteCredentialFile, runBindTsigAcme } from "./bind-tsig-acme.mjs";
+import {
+  checkAcmeCredentialFiles,
+  evaluateAcmePackageLoads,
+  requireAcmeHostsForPhase,
+  rewriteCredentialFile,
+  runBindTsigAcme,
+} from "./bind-tsig-acme.mjs";
 
 const OLD = "b2xkLXNlY3JldC1vbGQtc2VjcmV0LW9sZC1zZWNyZXQ=";
 const LIVE = "bGl2ZS1zZWNyZXQtbGl2ZS1zZWNyZXQtbGl2ZS1zZWM=";
@@ -265,5 +279,125 @@ describe("ACME credential files", () => {
       rejectSecret: "pending-secret",
     });
     expect(stale.ok).toBe(false);
+  });
+});
+
+describe("TSIG review fixes", () => {
+  it("stops ACME and retire when a package config cannot be loaded or resolves to zero hosts", () => {
+    const missing = evaluateAcmePackageLoads([
+      { id: "nginx", loaded: false, hostCount: 0 },
+      { id: "nginx-waf", loaded: true, hostCount: 1 },
+    ]);
+    expect(missing.problems).toEqual(["nginx config could not be loaded"]);
+    expect(() => requireAcmeHostsForPhase(missing, "acme", 1)).toThrow(/nginx config could not be loaded/);
+    expect(() => requireAcmeHostsForPhase(missing, "retire", 1)).toThrow(/nginx config could not be loaded/);
+
+    const empty = evaluateAcmePackageLoads([
+      { id: "nginx", loaded: true, hostCount: 0 },
+      { id: "nginx-waf", loaded: true, hostCount: 2 },
+    ]);
+    expect(() => requireAcmeHostsForPhase(empty, "retire", 2)).toThrow(/nginx resolved to zero hosts/);
+
+    const skipped = evaluateAcmePackageLoads(
+      [
+        { id: "nginx", loaded: false, hostCount: 0 },
+        { id: "nginx-waf", loaded: true, hostCount: 1 },
+      ],
+      ["nginx"],
+    );
+    expect(skipped.problems).toEqual([]);
+    expect(skipped.skipped).toEqual(["nginx"]);
+    expect(() => requireAcmeHostsForPhase(skipped, "acme", 1)).not.toThrow();
+  });
+
+  it("uses the resolved SSH user and exec options for uploads, and dry-run preflight only runs true", () => {
+    const user = resolveBindSshUser("hdc", "dns.example.invalid", (candidate) => candidate === "root");
+    expect(user).toBe("root");
+    const argv = bindSshArgv(user, "dns.example.invalid", "true");
+    expect(argv).toContain("StrictHostKeyChecking=no");
+    expect(argv.some((bit) => String(bit).startsWith("UserKnownHostsFile="))).toBe(true);
+    expect(argv).toContain("root@dns.example.invalid");
+    expect(BIND_SSH_OPTS).toContain("ConnectTimeout=15");
+
+    const calls = [];
+    preflightBindUpload({
+      label: "primary",
+      dryRun: true,
+      target: { user: "root", host: "dns.example.invalid" },
+      spawn(target, remote) {
+        calls.push({ user: target.user, remote });
+        return { status: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].user).toBe("root");
+    expect(calls[0].remote).toContain("true");
+    expect(calls[0].remote).not.toContain("mktemp");
+  });
+
+  it("refuses deploy while hdc-bind-xfer-next is live unless ACME files use hdc-bind-xfer", () => {
+    expect(classifyDeployKeyProbe(1)).toBe("absent");
+    expect(classifyDeployKeyProbe(255)).toBe("unreachable");
+    expect(classifyDeployKeyProbe(0)).toBe("present");
+    expect(deployUnreachableAction({ firstCreate: false, destroyExisting: true, allowUnreachableDestroy: false })).toBe(
+      "need-flag",
+    );
+
+    const key = renderTsigKeyFile([
+      { name: "hdc-bind-xfer", secret: LIVE },
+      { name: "hdc-bind-xfer-next", secret: LIVE },
+    ]);
+    const exec = {
+      run(cmd) {
+        if (String(cmd).startsWith("cat ")) return { status: 0, stdout: key, stderr: "" };
+        return { status: 0, stdout: "", stderr: "" };
+      },
+    };
+    expect(() =>
+      assertDeploySafeForLiveKeys({
+        servers: [{ label: "primary", exec }],
+        acmeCanonical: false,
+      }),
+    ).toThrow(/hdc-bind-xfer-next/);
+    expect(() =>
+      assertDeploySafeForLiveKeys({
+        servers: [{ label: "primary", exec }],
+        acmeCanonical: true,
+      }),
+    ).not.toThrow();
+  });
+
+  it("takes the retransfer start time from the secondary clock", async () => {
+    const realNow = Date.now;
+    Date.now = () => realNow() + 60_000;
+    const started = 1_700_000_000;
+    const loaded = new Date((started + 5) * 1000).toString();
+    try {
+      const result = await proveSecondaryRetransfer({
+        zone: "example.invalid",
+        primaryHost: "192.0.2.2",
+        waitMs: 50,
+        intervalMs: 10,
+        primaryExec: {
+          run() {
+            return { status: 0, stdout: "ns.example.invalid. hostmaster.example.invalid. 9 60 60 60 60\n", stderr: "" };
+          },
+        },
+        secondaryExec: {
+          run(cmd) {
+            if (cmd === "date +%s") return { status: 0, stdout: `${started}\n`, stderr: "" };
+            if (String(cmd).includes("retransfer")) return { status: 0, stdout: "", stderr: "" };
+            return {
+              status: 0,
+              stdout: `serial: 9\nlast loaded: ${loaded}\n`,
+              stderr: "",
+            };
+          },
+        },
+      });
+      expect(result.ok).toBe(true);
+    } finally {
+      Date.now = realNow;
+    }
   });
 });

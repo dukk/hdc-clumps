@@ -225,4 +225,54 @@ export function checkAcmeCredentialFiles(opts) {
   return { ok: problems.length === 0, problems };
 }
 
+export const ACME_PACKAGE_IDS = Object.freeze(["nginx", "nginx-waf"]);
+
+/**
+ * Decide which ACME packages can be checked. A missing config or zero hosts is a problem
+ * unless that package was skipped with an explicit flag.
+ * @param {{ id: string, loaded: boolean, hostCount: number }[]} rows
+ * @param {string[]} [skipPackages]
+ */
+export function evaluateAcmePackageLoads(rows, skipPackages = []) {
+  const skip = new Set(skipPackages);
+  /** @type {string[]} */
+  const skipped = [];
+  /** @type {string[]} */
+  const problems = [];
+  /** @type {string[]} */
+  const included = [];
+  for (const row of rows) {
+    if (skip.has(row.id)) {
+      skipped.push(row.id);
+      continue;
+    }
+    if (!row.loaded) {
+      problems.push(`${row.id} config could not be loaded`);
+      continue;
+    }
+    if (!row.hostCount) {
+      problems.push(`${row.id} resolved to zero hosts`);
+      continue;
+    }
+    included.push(row.id);
+  }
+  return { skipped, problems, included };
+}
+
+/**
+ * ACME and retire must stop when a package could not be checked.
+ * @param {{ skipped: string[], problems: string[], included: string[] }} evaluated
+ * @param {string} phase
+ * @param {number} hostCount
+ */
+export function requireAcmeHostsForPhase(evaluated, phase, hostCount) {
+  if (evaluated.problems.length) {
+    throw new Error(`TSIG ${phase} cannot check ACME hosts: ${evaluated.problems.join("; ")}`);
+  }
+  if (!hostCount) {
+    const skipped = evaluated.skipped.length ? ` (skipped ${evaluated.skipped.join(", ")})` : "";
+    throw new Error(`TSIG ${phase} found no ACME hosts${skipped}`);
+  }
+}
+
 export { uploadOverSshStdin };

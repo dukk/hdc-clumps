@@ -1,9 +1,10 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import {
+  assertDeploySafeForLiveKeys,
   proveDnsUpdate,
   proveSecondaryRetransfer,
   renderTsigKeyFile,
@@ -13,8 +14,42 @@ import {
 import { checkAcmeCredentialFiles, runBindTsigAcme } from "./bind-tsig-acme.mjs";
 import { mkdirSync as mkdirSyncFs } from "node:fs";
 
-const namedBin = spawnSync("named", ["-v"], { encoding: "utf8" });
-const haveBind = namedBin.status === 0;
+/** PATH without /usr/sbin, so the lab must call BIND tools by absolute path. */
+const LAB_PATH = "/usr/bin:/bin";
+
+/**
+ * @param {string} name
+ */
+function bindTool(name) {
+  for (const dir of ["/usr/sbin", "/usr/bin", "/sbin", "/bin"]) {
+    const path = join(dir, name);
+    if (existsSync(path)) return path;
+  }
+  return "";
+}
+
+const NAMED = bindTool("named");
+const RNDC = bindTool("rndc");
+const NAMED_CHECKCONF = bindTool("named-checkconf");
+const DIG = bindTool("dig");
+const NSUPDATE = bindTool("nsupdate");
+const missingBind = [
+  ["named", NAMED],
+  ["rndc", RNDC],
+  ["named-checkconf", NAMED_CHECKCONF],
+  ["dig", DIG],
+  ["nsupdate", NSUPDATE],
+]
+  .filter(([, path]) => !path)
+  .map(([name]) => name);
+const namedBin = NAMED ? spawnSync(NAMED, ["-v"], { encoding: "utf8" }) : { status: 1, stderr: "named not found" };
+const haveBind = missingBind.length === 0 && namedBin.status === 0;
+if (!haveBind) {
+  const why = missingBind.length
+    ? `missing ${missingBind.join(", ")} under /usr/sbin, /usr/bin, /sbin, or /bin`
+    : `${NAMED} -v failed: ${String(namedBin.stderr || namedBin.stdout || "no output").trim()}`;
+  console.error(`BIND TSIG lab skipped: ${why}`);
+}
 
 const OLD = Buffer.from("old-lab-tsig-secret-old-lab-tsig").toString("base64");
 const ZONE = "lab.example.invalid";
@@ -23,7 +58,23 @@ const ZONE = "lab.example.invalid";
  * @param {string} cmd
  */
 function sh(cmd) {
-  return spawnSync("bash", ["-lc", cmd], { encoding: "utf8" });
+  return spawnSync("bash", ["-lc", cmd], {
+    encoding: "utf8",
+    env: { ...process.env, PATH: LAB_PATH },
+  });
+}
+
+/**
+ * Point bare BIND tool names at absolute paths. The lab PATH omits /usr/sbin.
+ * @param {string} cmd
+ */
+function labCmd(cmd) {
+  return String(cmd)
+    .replace(/(^|[\s"'=])rndc\b/g, `$1${RNDC}`)
+    .replace(/(^|[\s"'=])named-checkconf\b/g, `$1${NAMED_CHECKCONF}`)
+    .replace(/(^|[\s"'=])named\b/g, `$1${NAMED}`)
+    .replace(/(^|[\s"'=])nsupdate\b/g, `$1${NSUPDATE}`)
+    .replace(/(^|[\s"'=])dig\b/g, `$1${DIG}`);
 }
 
 /**
@@ -37,11 +88,11 @@ function localServer(dir, role, port, rndcPort) {
     role,
     keyPath,
     localPath,
-    reloadCmd: `rndc -c ${join(dir, "rndc.conf")} reload`,
-    checkCmd: `named-checkconf ${join(dir, "named.conf")}`,
+    reloadCmd: `${RNDC} -c ${join(dir, "rndc.conf")} reload`,
+    checkCmd: `${NAMED_CHECKCONF} ${join(dir, "named.conf")}`,
     exec: {
       run(cmd) {
-        const r = sh(cmd);
+        const r = sh(labCmd(cmd));
         return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
       },
     },
@@ -92,8 +143,8 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
   const secondaryDir = join(root, "secondary");
 
   afterAll(() => {
-    sh(`rndc -c ${join(primaryDir, "rndc.conf")} stop || true`);
-    sh(`rndc -c ${join(secondaryDir, "rndc.conf")} stop || true`);
+    sh(`${RNDC} -c ${join(primaryDir, "rndc.conf")} stop || true`);
+    sh(`${RNDC} -c ${join(secondaryDir, "rndc.conf")} stop || true`);
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -102,8 +153,8 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
     writeLab(secondaryDir, "secondary", 25454, 29554, 25453);
     chmodSync(join(primaryDir, "tsig.key"), 0o640);
     chmodSync(join(secondaryDir, "tsig.key"), 0o640);
-    const pStart = sh(`named -c ${join(primaryDir, "named.conf")}`);
-    const sStart = sh(`named -c ${join(secondaryDir, "named.conf")}`);
+    const pStart = sh(`${NAMED} -c ${join(primaryDir, "named.conf")}`);
+    const sStart = sh(`${NAMED} -c ${join(secondaryDir, "named.conf")}`);
     expect(pStart.status, pStart.stderr).toBe(0);
     expect(sStart.status, sStart.stderr).toBe(0);
 
@@ -127,7 +178,7 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
       const keyFile = join(root, "proof.key");
       writeFileSync(keyFile, renderTsigKeyFile([{ name: keyName, secret }]), { mode: 0o600 });
       const r = sh(
-        `dig +time=2 +tries=1 @127.0.0.1 -p 25453 -k ${keyFile} AXFR ${ZONE}`,
+        `${DIG} +time=2 +tries=1 @127.0.0.1 -p 25453 -k ${keyFile} AXFR ${ZONE}`,
       );
       const text = `${r.stdout}\n${r.stderr}`;
       const failed = /Transfer failed|REFUSED|BADKEY|TSIG verify failure/i.test(text);
@@ -142,7 +193,7 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
         script,
         `server 127.0.0.1 25453\nzone ${ZONE}\nupdate add ${label}.${ZONE} 60 A 127.0.0.9\nsend\n`,
       );
-      return sh(`nsupdate -k ${keyFile} ${script}`);
+      return sh(`${NSUPDATE} -k ${keyFile} ${script}`);
     };
     const proveUpdate = (keyName, secret) =>
       proveDnsUpdate({
@@ -154,18 +205,25 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
         keyName,
         secret,
       });
-    const retransfer = () =>
-      proveSecondaryRetransfer({
-        primaryExec: primary.exec,
-        secondaryExec: secondary.exec,
-        primaryHost: "127.0.0.1",
-        primaryPort: 25453,
-        zone: ZONE,
-        retransferCmd: `rndc -c ${join(secondaryDir, "rndc.conf")} retransfer`,
-        zonestatusCmd: `rndc -c ${join(secondaryDir, "rndc.conf")} zonestatus`,
-        waitMs: 8000,
-        intervalMs: 200,
-      });
+    const retransfer = async () => {
+      const realNow = Date.now;
+      Date.now = () => realNow() + 30_000;
+      try {
+        return await proveSecondaryRetransfer({
+          primaryExec: primary.exec,
+          secondaryExec: secondary.exec,
+          primaryHost: "127.0.0.1",
+          primaryPort: 25453,
+          zone: ZONE,
+          retransferCmd: `${RNDC} -c ${join(secondaryDir, "rndc.conf")} retransfer`,
+          zonestatusCmd: `${RNDC} -c ${join(secondaryDir, "rndc.conf")} zonestatus`,
+          waitMs: 8000,
+          intervalMs: 200,
+        });
+      } finally {
+        Date.now = realNow;
+      }
+    };
 
     await runBindTsigRotate({
       phase: "prepare",
@@ -231,8 +289,8 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
       join(sDir, "local.conf"),
       readFileSync(join(sDir, "local.conf"), "utf8").replace("port 25453", "port 25463"),
     );
-    expect(sh(`named -c ${join(pDir, "named.conf")}`).status).toBe(0);
-    expect(sh(`named -c ${join(sDir, "named.conf")}`).status).toBe(0);
+    expect(sh(`${NAMED} -c ${join(pDir, "named.conf")}`).status).toBe(0);
+    expect(sh(`${NAMED} -c ${join(sDir, "named.conf")}`).status).toBe(0);
     const primary = localServer(pDir, "primary", 25463, 29563);
     const secondary = localServer(sDir, "secondary", 25464, 29564);
     const vaultStore = { HDC_BIND_TSIG_KEY: OLD };
@@ -251,7 +309,7 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
     const transfer = (keyName, secret) => {
       const keyFile = join(failRoot, "proof.key");
       writeFileSync(keyFile, renderTsigKeyFile([{ name: keyName, secret }]), { mode: 0o600 });
-      const r = sh(`dig +time=2 +tries=1 @127.0.0.1 -p 25463 -k ${keyFile} AXFR ${ZONE}`);
+      const r = sh(`${DIG} +time=2 +tries=1 @127.0.0.1 -p 25463 -k ${keyFile} AXFR ${ZONE}`);
       const text = `${r.stdout}\n${r.stderr}`;
       const failed = /Transfer failed|REFUSED|BADKEY|TSIG verify failure/i.test(text);
       return { ok: r.status === 0 && !failed && /\bSOA\b/.test(text), detail: "axfr" };
@@ -275,8 +333,8 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
         primaryHost: "127.0.0.1",
         primaryPort: 25463,
         zone: ZONE,
-        retransferCmd: `rndc -c ${join(sDir, "rndc.conf")} retransfer`,
-        zonestatusCmd: `rndc -c ${join(sDir, "rndc.conf")} zonestatus`,
+        retransferCmd: `${RNDC} -c ${join(sDir, "rndc.conf")} retransfer`,
+        zonestatusCmd: `${RNDC} -c ${join(sDir, "rndc.conf")} zonestatus`,
         waitMs: 8000,
         intervalMs: 200,
       });
@@ -382,8 +440,8 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
       expect(vaultStore.HDC_BIND_TSIG_KEY_NEXT).toBe(pending);
       expect(transfer("hdc-bind-xfer-next", pending).ok).toBe(true);
     } finally {
-      sh(`rndc -c ${join(pDir, "rndc.conf")} stop || true`);
-      sh(`rndc -c ${join(sDir, "rndc.conf")} stop || true`);
+      sh(`${RNDC} -c ${join(pDir, "rndc.conf")} stop || true`);
+      sh(`${RNDC} -c ${join(sDir, "rndc.conf")} stop || true`);
       rmSync(failRoot, { recursive: true, force: true });
     }
   }, 90000);
@@ -399,8 +457,8 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
       join(sDir, "local.conf"),
       readFileSync(join(sDir, "local.conf"), "utf8").replace("port 25453", "port 25473"),
     );
-    expect(sh(`named -c ${join(pDir, "named.conf")}`).status).toBe(0);
-    expect(sh(`named -c ${join(sDir, "named.conf")}`).status).toBe(0);
+    expect(sh(`${NAMED} -c ${join(pDir, "named.conf")}`).status).toBe(0);
+    expect(sh(`${NAMED} -c ${join(sDir, "named.conf")}`).status).toBe(0);
     const primary = localServer(pDir, "primary", 25473, 29573);
     const secondary = localServer(sDir, "secondary", 25474, 29574);
     const vaultStore = { HDC_BIND_TSIG_KEY: OLD };
@@ -421,7 +479,7 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
     const transfer = (keyName, secret) => {
       const keyFile = join(root2, "proof.key");
       writeFileSync(keyFile, renderTsigKeyFile([{ name: keyName, secret }]), { mode: 0o600 });
-      const r = sh(`dig +time=2 +tries=1 @127.0.0.1 -p 25473 -k ${keyFile} AXFR ${ZONE}`);
+      const r = sh(`${DIG} +time=2 +tries=1 @127.0.0.1 -p 25473 -k ${keyFile} AXFR ${ZONE}`);
       const text = `${r.stdout}\n${r.stderr}`;
       const failed = /Transfer failed|REFUSED|BADKEY|TSIG verify failure/i.test(text);
       return { ok: r.status === 0 && !failed && /\bSOA\b/.test(text), detail: "axfr" };
@@ -431,7 +489,7 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
       writeFileSync(keyFile, renderTsigKeyFile([{ name: keyName, secret }]), { mode: 0o600 });
       const script = join(root2, "update.txt");
       writeFileSync(script, `server 127.0.0.1 25473\nzone ${ZONE}\nupdate add ${label}.${ZONE} 60 A 127.0.0.8\nsend\n`);
-      return sh(`nsupdate -k ${keyFile} ${script}`);
+      return sh(`${NSUPDATE} -k ${keyFile} ${script}`);
     };
     const retransfer = () =>
       proveSecondaryRetransfer({
@@ -440,8 +498,8 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
         primaryHost: "127.0.0.1",
         primaryPort: 25473,
         zone: ZONE,
-        retransferCmd: `rndc -c ${join(sDir, "rndc.conf")} retransfer`,
-        zonestatusCmd: `rndc -c ${join(sDir, "rndc.conf")} zonestatus`,
+        retransferCmd: `${RNDC} -c ${join(sDir, "rndc.conf")} retransfer`,
+        zonestatusCmd: `${RNDC} -c ${join(sDir, "rndc.conf")} zonestatus`,
         waitMs: 8000,
         intervalMs: 200,
       });
@@ -472,8 +530,8 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
       const liveOnly = Buffer.from("live-only-tsig-secret-live-only!!").toString("base64");
       writeFileSync(primary.keyPath, renderTsigKeyFile([{ name: "hdc-bind-xfer", secret: liveOnly }]), { mode: 0o640 });
       writeFileSync(secondary.keyPath, renderTsigKeyFile([{ name: "hdc-bind-xfer", secret: liveOnly }]), { mode: 0o640 });
-      expect(sh(`rndc -c ${join(pDir, "rndc.conf")} reload`).status).toBe(0);
-      expect(sh(`rndc -c ${join(sDir, "rndc.conf")} reload`).status).toBe(0);
+      expect(sh(`${RNDC} -c ${join(pDir, "rndc.conf")} reload`).status).toBe(0);
+      expect(sh(`${RNDC} -c ${join(sDir, "rndc.conf")} reload`).status).toBe(0);
       await runBindTsigRotate({
         phase: "prepare",
         vault,
@@ -508,8 +566,8 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
         readFileSync(secondary.localPath, "utf8").replace("key hdc-bind-xfer-next", "key hdc-bind-xfer"),
       );
       delete vaultStore.HDC_BIND_TSIG_KEY_NEXT;
-      expect(sh(`rndc -c ${join(pDir, "rndc.conf")} reload`).status).toBe(0);
-      expect(sh(`rndc -c ${join(sDir, "rndc.conf")} reload`).status).toBe(0);
+      expect(sh(`${RNDC} -c ${join(pDir, "rndc.conf")} reload`).status).toBe(0);
+      expect(sh(`${RNDC} -c ${join(sDir, "rndc.conf")} reload`).status).toBe(0);
 
       failSave = "HDC_BIND_TSIG_KEY_NEXT";
       await expect(
@@ -623,6 +681,18 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
         log: () => {},
       });
       expect(vaultStore.HDC_BIND_TSIG_KEY).toBe(pending);
+      expect(readFileSync(credA, "utf8")).toContain("hdc-bind-xfer-next");
+      const stillNext = checkAcmeCredentialFiles({ hosts, credRoot, expectName: "hdc-bind-xfer" });
+      expect(stillNext.ok).toBe(false);
+      expect(() =>
+        assertDeploySafeForLiveKeys({
+          servers: [
+            { label: "primary", exec: primary.exec, keyPath: primary.keyPath },
+            { label: "secondary", exec: secondary.exec, keyPath: secondary.keyPath },
+          ],
+          acmeCanonical: stillNext.ok,
+        }),
+      ).toThrow(/hdc-bind-xfer-next/);
 
       await expect(
         runBindTsigRotate({
@@ -640,6 +710,15 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
       writeFileSync(credB, `dns_rfc2136_name = hdc-bind-xfer\ndns_rfc2136_secret = ${pending}\n`, { mode: 0o600 });
       const canonical = checkAcmeCredentialFiles({ hosts, credRoot, expectName: "hdc-bind-xfer" });
       expect(canonical.ok).toBe(true);
+      expect(() =>
+        assertDeploySafeForLiveKeys({
+          servers: [
+            { label: "primary", exec: primary.exec, keyPath: primary.keyPath },
+            { label: "secondary", exec: secondary.exec, keyPath: secondary.keyPath },
+          ],
+          acmeCanonical: canonical.ok,
+        }),
+      ).not.toThrow();
       await runBindTsigRotate({
         phase: "prepare",
         acmeCanonical: canonical.ok,
@@ -656,8 +735,8 @@ describe.skipIf(!haveBind)("BIND TSIG rotation lab", () => {
       expect(vaultStore.HDC_BIND_TSIG_KEY_NEXT).toBeTruthy();
       expect(vaultStore.HDC_BIND_TSIG_KEY_NEXT).not.toBe(pending);
     } finally {
-      sh(`rndc -c ${join(pDir, "rndc.conf")} stop || true`);
-      sh(`rndc -c ${join(sDir, "rndc.conf")} stop || true`);
+      sh(`${RNDC} -c ${join(pDir, "rndc.conf")} stop || true`);
+      sh(`${RNDC} -c ${join(sDir, "rndc.conf")} stop || true`);
       rmSync(root2, { recursive: true, force: true });
     }
   }, 120000);
