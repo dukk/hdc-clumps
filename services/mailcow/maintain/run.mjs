@@ -4,6 +4,7 @@
  *
  * Usage: hdc run service mailcow maintain -- [--instance a | --system-id vm-mailcow-a]
  *        hdc run service mailcow maintain -- [--skip-upgrade] [--skip-domains] [--skip-cloudflare-dkim] [--skip-mailboxes] [--skip-aliases] [--prune] [--rotate-mailbox-passwords] [--skip-clamav]
+ *        hdc run service mailcow maintain -- --only remove-domain --domain dead.example.invalid [--dry-run]
  */
 import { resolveGuestSshUser } from "hdc/package/guest-ssh-resolve.mjs";
 import { guestBaselineResultFields } from "hdc/package/guest-baseline-report.mjs";
@@ -15,7 +16,11 @@ import { stderr as errout } from "node:process";
 import { ensureGuestLinuxBaseline } from "hdc/package/guest-linux-baseline.mjs";
 import { createPackageVaultAccess } from "hdc/package/package-vault-access.mjs";
 import { provisionLogFromConsole } from "hdc/package/host-provisioner.mjs";
-import { parseArgvFlags, flagGet } from "hdc/package/parse-argv-flags.mjs";
+import { flagGet } from "hdc/package/parse-argv-flags.mjs";
+import { MAILCOW_MAINTAIN_USAGE, parseMailcowMaintainArgv } from "../lib/mailcow-argv.mjs";
+import { removeMailcowDomain } from "../lib/mailcow-remove-domain.mjs";
+import { createMailcowApiClient } from "../lib/mailcow-api.mjs";
+import { normalizeHostname, resolveApiBaseUrl } from "../lib/mailcow-render.mjs";
 import { createConfigureExec } from "../../postfix-relay/lib/postfix-relay-configure.mjs";
 import { repoRoot } from "hdc/cli/paths.mjs";
 import { runOperationReportTail } from "hdc/package/operation-report.mjs";
@@ -251,7 +256,118 @@ async function maintainOne(deployment, flags, vault) {
   };
 }
 
+/**
+ * @param {Record<string, unknown>} mailcowCfg
+ * @param {ReturnType<typeof createMailcowVaultAccess>} vault
+ * @param {string} domain
+ * @param {boolean} dryRun
+ */
+async function maintainRemoveDomain(mailcowCfg, vault, domain, dryRun) {
+  const apiKey = await resolveMailcowApiKey(vault, mailcowCfg, { required: true });
+  if (!apiKey) {
+    return { ok: false, message: "API key not set" };
+  }
+  const hostname = normalizeHostname(mailcowCfg);
+  const rawClient = createMailcowApiClient(resolveApiBaseUrl(mailcowCfg), apiKey);
+  const client = {
+    request: async (path, opts) => {
+      try {
+        return await rawClient.request(path, opts);
+      } catch (e) {
+        const msg = String(/** @type {Error} */ (e).message || e);
+        const status = msg.match(/failed \((\d+)\)/);
+        throw new Error(`mailcow API ${path} failed${status ? ` (${status[1]})` : ""}`);
+      }
+    },
+  };
+  errout.write(
+    `[hdc] ${target} ${verb}: targeted remove-domain ${domain}${dryRun ? " (dry-run, no writes)" : ""}.\n`,
+  );
+  return removeMailcowDomain({
+    client,
+    domain,
+    mailcowCfg,
+    hostname,
+    dryRun,
+    secrets: [apiKey],
+    log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+  });
+}
+
 async function main() {
+  const parsed = parseMailcowMaintainArgv(process.argv.slice(2));
+  if (parsed.help) {
+    errout.write(`${MAILCOW_MAINTAIN_USAGE}\n`);
+    process.exitCode = 0;
+    return;
+  }
+  if (!parsed.ok) {
+    for (const err of parsed.errors) {
+      errout.write(`[hdc] ${target} ${verb}: ${err}\n`);
+    }
+    process.stdout.write(
+      `${JSON.stringify({ ok: false, target, verb, message: parsed.errors.join("; ") }, null, 2)}\n`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+
+  if (parsed.only === "remove-domain") {
+    errout.write(
+      `[hdc] ${target} ${verb}: remove one mail domain and its DKIM key (stderr log; JSON on stdout).\n`,
+    );
+    if (!existsSync(ensurePackageConfig().path)) {
+      process.stdout.write(
+        `${JSON.stringify({ ok: false, target, verb, message: "clump config missing — see stderr" }, null, 2)}\n`,
+      );
+      process.exitCode = 1;
+      return;
+    }
+    const cfg = readCfg();
+    const flags = parsed.flags;
+    let deployments;
+    try {
+      deployments = resolveMailcowDeployments(cfg, flags);
+    } catch (e) {
+      errout.write(`[hdc] ${target} ${verb}: ${/** @type {Error} */ (e).message}\n`);
+      process.stdout.write(
+        `${JSON.stringify({ ok: false, target, verb, message: String(/** @type {Error} */ (e).message || e) }, null, 2)}\n`,
+      );
+      process.exitCode = 1;
+      return;
+    }
+    if (deployments.length !== 1) {
+      const message = "remove-domain requires exactly one mailcow deployment; pass --instance or --system-id";
+      errout.write(`[hdc] ${target} ${verb}: ${message}\n`);
+      process.stdout.write(`${JSON.stringify({ ok: false, target, verb, message }, null, 2)}\n`);
+      process.exitCode = 1;
+      return;
+    }
+    const mailcowCfg = isObject(deployments[0].mailcow) ? deployments[0].mailcow : {};
+    const vault = createMailcowVaultAccess();
+    const result = await maintainRemoveDomain(
+      mailcowCfg,
+      vault,
+      String(parsed.domain ?? ""),
+      parsed.dryRun,
+    );
+    const payload = { ok: result.ok, target, verb, count: 1, results: [result] };
+    if (!parsed.dryRun) {
+      runOperationReportTail({
+        clumpRoot,
+        repoRoot: root,
+        verb,
+        argv: process.argv.slice(2),
+        payload,
+        ok: result.ok,
+        log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+      });
+    }
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    process.exitCode = result.ok ? 0 : 1;
+    return;
+  }
+
   errout.write(`[hdc] ${target} ${verb}: refresh Mailcow stack (stderr log; JSON on stdout).\n`);
 
   if (!existsSync(ensurePackageConfig().path)) {
@@ -263,7 +379,7 @@ async function main() {
   }
 
   const cfg = readCfg();
-  const flags = parseArgvFlags(process.argv.slice(2));
+  const flags = parsed.flags;
   let deployments;
   try {
     deployments = resolveMailcowDeployments(cfg, flags);

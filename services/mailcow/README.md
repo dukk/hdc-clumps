@@ -56,6 +56,8 @@ hdc secrets set HDC_MAILCOW_MAILBOX_ADMIN_EXAMPLE_INVALID_PASSWORD
 hdc run service mailcow deploy -- --instance a
 hdc run service mailcow deploy -- --instance a --destroy-existing
 hdc run service mailcow maintain --
+hdc run service mailcow maintain -- --only remove-domain --domain dead.example.invalid --dry-run
+hdc run service mailcow maintain -- --only remove-domain --domain dead.example.invalid
 hdc run service mailcow query -- --live
 hdc run service mailcow teardown -- --dry-run
 ```
@@ -65,9 +67,27 @@ hdc run service mailcow teardown -- --dry-run
 | Verb | Flags |
 | --- | --- |
 | `deploy` | `--skip-install`, `--skip-existing`, `--redeploy-existing`, `--destroy-existing`, `--skip-provision` (QEMU), `--skip-domains`, `--skip-cloudflare-dkim`, `--skip-mailboxes`, `--skip-aliases`, `--prune` |
-| `maintain` | `--skip-upgrade`, `--skip-domains`, `--skip-cloudflare-dkim`, `--skip-mailboxes`, `--skip-aliases`, `--prune`, `--rotate-mailbox-passwords`, `--skip-baseline`, `--skip-clamav`, … |
+| `maintain` | `--skip-upgrade`, `--skip-domains`, `--skip-cloudflare-dkim`, `--skip-mailboxes`, `--skip-aliases`, `--prune`, `--rotate-mailbox-passwords`, `--skip-baseline`, `--skip-clamav`, `--only remove-domain --domain <name>`, `--dry-run` (only with `--only remove-domain`) |
 | `query` | `--live` (reports domain/mailbox/alias drift vs config) |
 | `teardown` | `--dry-run`, `--yes`, `--skip-compose-down` |
+
+### Targeted domain removal
+
+`--only remove-domain --domain <name>` talks only to the Mailcow REST API. It does not upgrade the stack, run the guest baseline, reconcile other domains, publish DNS, or change mailboxes.
+
+The name is lowercased and must be one exact valid domain. Wildcards, empty names, and partial matches are rejected: `example.invalid` never matches `mail.example.invalid`.
+
+Before any write, maintain refuses if the domain is still declared in this clump config, if it is the server hostname domain (`mailcow.hostname` or a parent of it), or if any of these exist for that exact domain, active or not: mailboxes, aliases (including catch-all), alias domains pointing to or from it, resources, sync jobs, domain admins that manage only this domain, or a relay/transport setting tied to it. A failed or unexpected API response is a refusal, not an empty list. Mailcow list endpoints often return `{}` when empty; that is treated as empty. An error object is not.
+
+Mailcow does not create default aliases such as `postmaster@` when a domain is added. Any alias that is present, including a catch-all, blocks removal and is listed.
+
+On a live run the domain is deleted first and read back. Only then is the DKIM key deleted and read back. If the domain is already gone but the key remains, only the key is deleted. If both are gone, nothing changes. If domain deletion fails, the key is left alone. Mailcow can return HTTP 200 with an error body, so the body is checked.
+
+`--dry-run` with this mode writes nothing. It shows each check, the DKIM selector, and exactly what would be deleted. A full `maintain --dry-run` without `--only remove-domain` refuses to start, because the previous maintain path ignored `--dry-run` and would have changed the live stack.
+
+The DKIM private key cannot be recovered after deletion. Dry-run and live output say so. The private key and API key are never printed.
+
+This mode does not remove leftover DNS records, certificates, or reverse-proxy names.
 
 ## DNS
 
