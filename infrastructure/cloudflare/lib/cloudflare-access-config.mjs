@@ -208,11 +208,16 @@ export function normalizeAccessConfig(cfg) {
   if (!manages) {
     return {
       manages_access: false,
+      account_id: null,
       identity_providers: /** @type {ConfigAccessIdp[]} */ ([]),
       applications: /** @type {ConfigAccessApp[]} */ ([]),
     };
   }
   const access = isObject(cfg.access) ? cfg.access : {};
+  const account_id =
+    typeof access.account_id === "string" && access.account_id.trim()
+      ? access.account_id.trim()
+      : null;
   /** @type {ConfigAccessIdp[]} */
   const identity_providers = [];
   const idpRaw = Array.isArray(access.identity_providers) ? access.identity_providers : [];
@@ -244,7 +249,7 @@ export function normalizeAccessConfig(cfg) {
     seen.add(app.id);
     applications.push(app);
   }
-  return { manages_access: true, identity_providers, applications };
+  return { manages_access: true, account_id, identity_providers, applications };
 }
 
 /**

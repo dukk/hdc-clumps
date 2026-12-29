@@ -1,10 +1,7 @@
+import { resolveAccessAccount } from "./cloudflare-access-account.mjs";
 import { applyAccessSync, planAccessSync } from "./cloudflare-access-sync.mjs";
 import { collectCloudflareDnsState } from "./cloudflare-collect.mjs";
-import {
-  normalizeZoneName,
-  resolveCloudflareAccountId,
-  zonePassesFilter,
-} from "./cloudflare-config.mjs";
+import { normalizeZoneName, zonePassesFilter } from "./cloudflare-config.mjs";
 import {
   applyCatchAllSync,
   applyEmailRoutingRuleSync,
@@ -284,17 +281,19 @@ export async function runCloudflareMaintain(opts) {
   }
 
   if (runAccess && config.manages_access) {
-    const accountId = resolveCloudflareAccountId(config.accountId, allZones);
     log(
       `planning Access sync (${config.access.applications.length} app(s), ${config.access.identity_providers.length} IdP(s))`
     );
     try {
-      if (!accountId) {
-        throw new Error(
-          "Cloudflare account id required for Access. Set cloudflare.account_id or HDC_CLOUDFLARE_ACCOUNT_ID."
-        );
-      }
-      log(`Access account id resolved`);
+      const resolved = resolveAccessAccount({
+        accessAccountId: config.access.account_id,
+        fallbackAccountId: config.accountId,
+        applications: config.access.applications,
+        zones: allZones,
+        zoneName: onlyZone,
+      });
+      const accountId = resolved.accountId;
+      log(`Access account id ${accountId} (${resolved.source})`);
       const [liveIdps, livePolicies, liveApps] = await Promise.all([
         api.listAccessIdentityProviders(accountId),
         api.listAccessPolicies(accountId),

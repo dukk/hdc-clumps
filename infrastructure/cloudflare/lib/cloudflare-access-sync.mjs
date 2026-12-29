@@ -186,7 +186,9 @@ export function planAccessSync(opts) {
   const idpIdByRef = new Map();
 
   for (const idp of opts.desiredIdps) {
-    const live = opts.liveIdps.find((l) => l.type === idp.type);
+    const live =
+      opts.liveIdps.find((l) => l.type === idp.type && l.name === idp.name) ??
+      opts.liveIdps.find((l) => l.type === idp.type);
     if (!live) {
       idpCreate.push({ key: idp.id, desired: idp });
     } else {

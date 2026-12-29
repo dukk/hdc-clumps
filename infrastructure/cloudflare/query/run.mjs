@@ -18,9 +18,9 @@ import { createCloudflareClient } from "hdc/package/cloudflare-api.mjs";
 import {
   normalizeCloudflareConfig,
   normalizeZoneName,
-  resolveCloudflareAccountId,
   zonePassesFilter,
 } from "hdc/package/cloudflare-config.mjs";
+import { resolveAccessAccount } from "hdc/package/cloudflare-access-account.mjs";
 import { planAccessSync } from "hdc/package/cloudflare-access-sync.mjs";
 import {
   buildDiscoveredZones,
@@ -283,18 +283,17 @@ async function main() {
   /** @type {Record<string, unknown> | null} */
   let accessSummary = null;
   if (config.manages_access) {
-    const accountId = resolveCloudflareAccountId(
-      config.accountId,
-      (liveFetch.liveZones ?? []).map((z) => ({ account_id: z.account_id }))
-    );
     try {
       const zonesForAccount = await api.listZones();
-      const resolved = accountId ?? resolveCloudflareAccountId(config.accountId, zonesForAccount);
-      if (!resolved) {
-        throw new Error(
-          "Cloudflare account id required for Access. Set cloudflare.account_id or HDC_CLOUDFLARE_ACCOUNT_ID."
-        );
-      }
+      const resolvedAccount = resolveAccessAccount({
+        accessAccountId: config.access.account_id,
+        fallbackAccountId: config.accountId,
+        applications: config.access.applications,
+        zones: zonesForAccount,
+        zoneName: zoneName ? normalizeZoneName(String(zoneName)) : null,
+      });
+      const resolved = resolvedAccount.accountId;
+      log(`Access account id ${resolved} (${resolvedAccount.source})`);
       log("fetching Access identity providers, policies, and applications");
       const [liveIdps, livePolicies, liveApps] = await Promise.all([
         api.listAccessIdentityProviders(resolved),

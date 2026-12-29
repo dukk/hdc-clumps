@@ -63,7 +63,14 @@ Omit `page_rules`, `email_routing_rules`, or `email_routing` entirely to leave l
 
 Omit top-level `access` to leave Zero Trust Access untouched. When `access` is present, maintain manages only apps and reusable policies whose names start with `hdc-managed:`. Dashboard-created apps are left alone. `--prune` deletes managed apps and policies that are no longer in config. `--zone` limits Access changes to applications whose hostname is in that zone. `--skip-access` skips the Access step. `--only access` runs only the Access sync: it does not plan or apply DNS, page rules, or email routing, and it does not take the post-apply DNS snapshot. `--dry-run` prints planned Access creates, updates, and deletes and makes no write calls.
 
-Access uses the account-level API. Account id comes from `cloudflare.account_id`, then `HDC_CLOUDFLARE_ACCOUNT_ID`, then the account id on a listed zone.
+Access uses the account-level API. Do not set top-level `cloudflare.account_id` just to pick the Access account: that field also filters `listZones` and would hide zones in other accounts. Resolve Access as follows:
+
+1. Optional `access.account_id` wins and does not filter zone listing.
+2. Otherwise, for each Access app domain and destination hostname, use the listed zone with the longest matching suffix (`projects.example.invalid` → `example.invalid`) and that zone's `account.id`.
+3. If zone listing cannot supply an account, fall back to top-level `cloudflare.account_id`, then `HDC_CLOUDFLARE_ACCOUNT_ID`.
+4. The first listed zone is never used as an Access fallback.
+
+Maintain fails before planning when Access hostnames map to more than one account, or when no listed zone matches a hostname and `access.account_id` is unset. The error names the hostname and the accounts involved. Plan output logs the resolved Access account id. An existing One-time PIN IdP is reused by type and name even when it is not `hdc-managed:`; Cloudflare allows only one `onetimepin` IdP per account.
 
 **Path precedence:** Cloudflare evaluates the most specific matching Access application, and that app does not inherit the parent app's policies ([Application paths](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/app-paths/)). Protect `projects.example.invalid` with an Allow policy, and add a second app for `projects.example.invalid/.well-known/acme-challenge/*` with a Bypass / everyone policy so Let's Encrypt HTTP-01 is never challenged. A path wildcard does not cover the parent path, so the bypass app also lists `projects.example.invalid/.well-known/acme-challenge`. Cloudflare also documents public path overrides on a single app; this clump uses the separate path app so the bypass is explicit in config.
 

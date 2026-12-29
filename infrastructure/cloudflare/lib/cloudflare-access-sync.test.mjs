@@ -121,6 +121,21 @@ describe("cloudflare access config", () => {
 });
 
 describe("planAccessSync", () => {
+  it("reuses an existing onetimepin IdP that is not hdc-managed", () => {
+    const parsed = normalizeAccessConfig({ access: projectsAccess });
+    const plan = planAccessSync({
+      desiredIdps: parsed.identity_providers,
+      desiredApps: parsed.applications,
+      liveIdps: [{ id: "42371634-842f-4bb8-902b-77bd8dbbbcd0", type: "onetimepin", name: "One-time PIN login" }],
+      livePolicies: [],
+      liveApps: [],
+    });
+    expect(plan.idpCreate).toHaveLength(0);
+    expect(plan.idpIdByRef.get("otp")).toBe("42371634-842f-4bb8-902b-77bd8dbbbcd0");
+    expect(plan.policyCreate).toHaveLength(2);
+    expect(plan.appCreate).toHaveLength(2);
+  });
+
   it("plans creates when nothing managed exists", () => {
     const parsed = normalizeAccessConfig({ access: projectsAccess });
     const plan = planAccessSync({
