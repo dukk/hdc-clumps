@@ -103,7 +103,18 @@ See hdc-private `clumps/services/uptime-kuma/plan.md` for Console setup and roll
 
 ## Common flags
 
-`--instance a|ext-a`, `--system-id uptime-kuma-ext-a`, `--skip-install`, `--skip-existing`, `--redeploy-existing`, `--skip-upgrade`, `--skip-monitors`, `--skip-notifications`, `--prune`, `--dry-run`, `--monitor <id>`, `--yes` (teardown/import).
+`--instance a|ext-a`, `--system-id uptime-kuma-ext-a`, `--skip-install`, `--skip-existing`, `--redeploy-existing`, `--skip-upgrade`, `--skip-monitors`, `--skip-notifications`, `--prune`, `--dry-run`, `--yes` (teardown/import).
+
+Named monitor removal (nothing else runs):
+
+```bash
+hdc run service uptime-kuma maintain -- --instance a --only prune --monitor typotests.com --monitor mail-old.example.invalid --dry-run
+hdc run service uptime-kuma maintain -- --instance a --only prune --monitor typotests.com --monitor mail-old.example.invalid
+hdc run service uptime-kuma maintain -- --instance ext-a --only prune --monitor typotests.com --monitor mail-old.example.invalid --dry-run
+hdc run service uptime-kuma maintain -- --instance ext-a --only prune --monitor typotests.com --monitor mail-old.example.invalid
+```
+
+`--instance a` selects `uptime-kuma-a`. `--instance ext-a` selects `uptime-kuma-ext-a` (OCI VM, SSH API, no Proxmox container). Names match exactly and case-sensitively. Duplicate live names need `--monitor-id`. `--only prune` without `--monitor` / `--monitor-id` fails, and `--monitor` without `--only prune` fails. A monitor still declared in config is refused. A group that still has children is refused. Deleting a monitor also deletes its history. Unknown flags fail before any guest or API call.
 
 `maintain daily` passes `--skip-monitors` for this package (guest upgrade only).
 

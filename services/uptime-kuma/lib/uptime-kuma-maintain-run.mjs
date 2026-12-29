@@ -1,7 +1,8 @@
 import { guestBaselineResultFields } from "hdc/package/guest-baseline-report.mjs";
 import { ensureGuestLinuxBaseline } from "hdc/package/guest-linux-baseline.mjs";
 import { provisionLogFromConsole } from "hdc/package/host-provisioner.mjs";
-import { parseArgvFlags } from "hdc/package/parse-argv-flags.mjs";
+import { parseUptimeKumaMaintainArgv } from "./uptime-kuma-maintain-argv.mjs";
+import { runNamedMonitorPrune } from "./uptime-kuma-named-prune.mjs";
 import { createConfigureExec } from "../../postfix-relay/lib/postfix-relay-configure.mjs";
 import { resolveUptimeKumaDeployments } from "./deployments.mjs";
 import { maintainUptimeKumaInCt, maintainUptimeKumaOverSsh } from "./uptime-kuma-maintain.mjs";
@@ -179,7 +180,23 @@ export async function maintainOneUptimeKuma(opts) {
  * @param {Record<string, unknown>} [opts.deps]
  */
 export async function runUptimeKumaMaintain(opts) {
-  const flags = parseArgvFlags(opts.argv);
+  let parsed;
+  try {
+    parsed = parseUptimeKumaMaintainArgv(opts.argv);
+  } catch (e) {
+    const message = String(/** @type {Error} */ (e).message || e);
+    opts.log(message);
+    return {
+      ok: false,
+      message,
+      instances: [],
+      monitor_sync: null,
+      status_page_sync: null,
+      flags: {},
+      dry_run: false,
+    };
+  }
+  const flags = parsed.flags;
   const dryRun = uptimeKumaDryRunRequested(flags);
   const deps = opts.deps ?? {};
   const resolveDeployments =
@@ -187,6 +204,35 @@ export async function runUptimeKumaMaintain(opts) {
       ? deps.resolveUptimeKumaDeployments
       : resolveUptimeKumaDeployments;
   const runSync = typeof deps.runUptimeKumaSync === "function" ? deps.runUptimeKumaSync : runUptimeKumaSync;
+  const namedPrune =
+    typeof deps.runNamedMonitorPrune === "function" ? deps.runNamedMonitorPrune : runNamedMonitorPrune;
+
+  if (parsed.namedPrune) {
+    opts.log(
+      `named prune: delete only the listed monitors${dryRun ? " (dry-run)" : ""}; skipping upgrade, guest baseline, notifications, tags, groups, status pages, and other monitor changes`,
+    );
+    const pruneResult = await namedPrune({
+      cfg: opts.cfg,
+      flags,
+      monitors: parsed.monitors,
+      monitorIds: parsed.monitorIds,
+      dryRun,
+      vaultAccess: opts.vaultAccess,
+      log: opts.log,
+      deps,
+    });
+    return {
+      ok: pruneResult.ok !== false,
+      count: Array.isArray(pruneResult.results) ? pruneResult.results.length : 0,
+      instances: [],
+      named_prune: pruneResult,
+      monitor_sync: null,
+      status_page_sync: null,
+      flags,
+      dry_run: dryRun,
+      message: pruneResult.message,
+    };
+  }
 
   if (dryRun) {
     opts.log("dry-run: no upgrade, restart, package, file, guest baseline, resource, monitor, notification, tag, group, or status page write");

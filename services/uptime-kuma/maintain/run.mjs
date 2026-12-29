@@ -3,7 +3,8 @@
  * Maintain Uptime Kuma (upgrade or restart) and reconcile monitors.
  *
  * Usage: hdc run service uptime-kuma maintain -- [--instance a | --system-id uptime-kuma-a]
- *        [--skip-upgrade] [--skip-clamav] [--skip-monitors] [--skip-status-pages] [--prune] [--dry-run] [--monitor <id>]
+ *        [--skip-upgrade] [--skip-clamav] [--skip-monitors] [--skip-status-pages] [--prune] [--dry-run]
+ *        [--only prune --monitor <name> [--monitor <name> ...]] [--monitor-id <id>]
  */
 import { basename, dirname, join } from "node:path";
 import { existsSync } from "node:fs";
@@ -15,7 +16,7 @@ import { repoRoot } from "hdc/cli/paths.mjs";
 import { runOperationReportTail } from "hdc/package/operation-report.mjs";
 import { loadClumpConfigFromClumpRoot } from "hdc/package/clump-run-config.mjs";
 import { runUptimeKumaMaintain, uptimeKumaDryRunRequested } from "../lib/uptime-kuma-maintain-run.mjs";
-import { parseArgvFlags } from "hdc/package/parse-argv-flags.mjs";
+import { parseUptimeKumaMaintainArgv } from "../lib/uptime-kuma-maintain-argv.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const target = basename(dirname(here));
@@ -41,6 +42,18 @@ function readCfg() {
 async function main() {
   errout.write(`[hdc] ${target} ${verb}: Uptime Kuma upgrade/restart + monitor sync (stderr log; JSON on stdout).\n`);
 
+  const argv = process.argv.slice(2);
+  let parsed;
+  try {
+    parsed = parseUptimeKumaMaintainArgv(argv);
+  } catch (e) {
+    const message = String(/** @type {Error} */ (e).message || e);
+    errout.write(`[hdc] ${target} ${verb}: ${message}\n`);
+    process.stdout.write(`${JSON.stringify({ ok: false, target, verb, message }, null, 2)}\n`);
+    process.exitCode = 1;
+    return;
+  }
+
   if (!existsSync(ensurePackageConfig().path)) {
     errout.write(`[hdc] ${target} ${verb}: missing clumps/services/uptime-kuma/config.json\n`);
     process.stdout.write(
@@ -51,8 +64,7 @@ async function main() {
   }
 
   const cfg = readCfg();
-  const argv = process.argv.slice(2);
-  const flags = parseArgvFlags(argv);
+  const flags = parsed.flags;
   const dryRun = uptimeKumaDryRunRequested(flags);
   const vaultAccess = createPackageVaultAccess();
   await vaultAccess.unlock({});
@@ -75,6 +87,7 @@ async function main() {
     instances: result.instances ?? [],
     monitor_sync: result.monitor_sync ?? null,
     status_page_sync: result.status_page_sync ?? null,
+    ...(result.named_prune ? { named_prune: result.named_prune } : {}),
     ...(result.message ? { message: result.message } : {}),
     ...(dryRun ? { dry_run: true } : {}),
   };
