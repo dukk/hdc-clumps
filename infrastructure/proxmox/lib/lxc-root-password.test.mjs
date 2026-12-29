@@ -160,4 +160,10 @@ describe("rotate state table", () => {
     expect(rotateStateCase({ vaultStatus: "found", vaultEqualsGuest: true, vaultEqualsExposed: true, resume: false }).action).toBe("generate");
     expect(rotateStateCase({ vaultStatus: "found", vaultEqualsGuest: false, vaultEqualsExposed: false, resume: true }).action).toBe("resume");
   });
+
+  it("for an unconfigured guest, missing vault generates and a differing vault applies the saved password", () => {
+    expect(rotateStateCase({ vaultStatus: "missing", vaultEqualsGuest: null, vaultEqualsExposed: false, resume: false, hasExposedConfig: false }).action).toBe("generate");
+    expect(rotateStateCase({ vaultStatus: "found", vaultEqualsGuest: false, vaultEqualsExposed: true, resume: false, hasExposedConfig: false }).action).toBe("resume");
+    expect(rotateStateCase({ vaultStatus: "found", vaultEqualsGuest: true, vaultEqualsExposed: false, resume: false, hasExposedConfig: false }).action).toBe("generate");
+  });
 });

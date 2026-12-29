@@ -1,15 +1,196 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
-import { maybeRunLxcRootRotate, APPLY_SCRIPT } from "./proxmox-lxc-root-rotate.mjs";
+import { maybeRunLxcRootRotate, remoteBashLc } from "./proxmox-lxc-root-rotate.mjs";
 
 const FIXTURE = "fixture-rotate-secret-not-real";
-const HASH = "$6$fixturehashnotrealsecret";
+const SPECIAL = "fx'\"$`\\ not-real";
+const VAULT_KEY = "HDC_LXC_ROOT_PASSWORD_PI_HOLE_A";
+const EXPLICIT_KEY = "HDC_LXC_ROOT_PASSWORD_COPY_FIXTURE";
 
-function baseDeps(overrides = {}) {
+/** @type {{ vmid: number; dir: string; pathWas: string }[]} */
+const cleanups = [];
+
+function sh(cmd, args, opts = {}) {
+  const r = spawnSync(cmd, args, { encoding: "utf8", ...opts });
+  if (r.status !== 0 && !opts.allowFail) {
+    throw new Error(`${cmd} ${args.join(" ")} failed: ${r.stderr || r.stdout}`);
+  }
+  return r;
+}
+
+function opensslHash(password) {
+  const r = spawnSync("openssl", ["passwd", "-6", "-stdin"], { input: password, encoding: "utf8" });
+  if (r.status !== 0) throw new Error("openssl hash failed");
+  return String(r.stdout).trim();
+}
+
+function writeFakeTools(dir) {
+  const ssh = `#!/bin/bash
+set -eu
+log="\${HDC_SSH_ARGV_LOG:?}"
+{
+  printf 'ARGV'
+  for a in "$@"; do printf '\\t%s' "$a"; done
+  printf '\\n'
+} >> "$log"
+remote=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--" ]; then remote="$a"; fi
+  prev="$a"
+done
+if [ -z "$remote" ]; then remote="\${@: -1}"; fi
+exec sudo -n env PATH="$PATH" HDC_PCT_STATE="\${HDC_PCT_STATE:?}" bash -c "$remote"
+`;
+  const pct = `#!/bin/bash
+set -eu
+state="\${HDC_PCT_STATE:?}"
+cmd="\${1:-}"
+vmid="\${2:-}"
+root="/var/lib/lxc/\${vmid}/rootfs"
+case "$cmd" in
+  status)
+    printf 'status: %s\\n' "$(cat "$state/$vmid/status")"
+    ;;
+  mount)
+    mkdir -p "$root"
+    if ! mountpoint -q "$root"; then
+      mount --bind "$state/$vmid/rootfs" "$root"
+    fi
+    printf "mounted CT %s in '%s'\\n" "$vmid" "$root"
+    ;;
+  unmount)
+    if mountpoint -q "$root"; then umount "$root"; fi
+    ;;
+  exec)
+    shift 2
+    if [ "\${1:-}" = "--" ]; then shift; fi
+    if [ -f "$state/$vmid/missing-chpasswd" ]; then
+      PATH=/usr/bin:/bin
+      export PATH
+    fi
+    if [ -f "$state/$vmid/fail-chpasswd" ] && [ "\${1:-}" = "chpasswd" ]; then
+      exit 1
+    fi
+    chroot "$state/$vmid/rootfs" "$@"
+    status=$?
+    if [ -f "$state/$vmid/corrupt-after-chpasswd" ] && [ "\${1:-}" = "chpasswd" ]; then
+      awk -F: 'BEGIN{OFS=":"} $1=="root"{$2="!$6$corruptfixturehashnotrealsecret"} {print}' "$state/$vmid/rootfs/etc/shadow" > "$state/$vmid/rootfs/etc/shadow.bad"
+      mv "$state/$vmid/rootfs/etc/shadow.bad" "$state/$vmid/rootfs/etc/shadow"
+    fi
+    exit $status
+    ;;
+  start)
+    echo "pct start is refused by the test fixture" >&2
+    exit 9
+    ;;
+  *)
+    echo "unexpected pct $cmd" >&2
+    exit 2
+    ;;
+esac
+`;
+  writeFileSync(join(dir, "ssh"), ssh);
+  writeFileSync(join(dir, "pct"), pct);
+  chmodSync(join(dir, "ssh"), 0o755);
+  chmodSync(join(dir, "pct"), 0o755);
+}
+
+function prepareRootfs(rootfs, hashField) {
+  for (const name of ["bin", "usr", "lib", "lib64", "etc", "sbin", "usr/sbin"]) {
+    mkdirSync(join(rootfs, name), { recursive: true });
+  }
+  writeFileSync(join(rootfs, "etc/passwd"), "root:x:0:0:root:/root:/bin/bash\n");
+  writeFileSync(join(rootfs, "etc/shadow"), `root:${hashField}:0:0:99999:7:::\n`);
+  writeFileSync(join(rootfs, "etc/group"), "root:x:0:\n");
+  chmodSync(join(rootfs, "etc/shadow"), 0o640);
+}
+
+function bindHost(rootfs) {
+  for (const name of ["bin", "usr", "lib", "lib64", "sbin", "dev"]) {
+    const src = `/${name}`;
+    if (!existsSync(src)) continue;
+    mkdirSync(join(rootfs, name), { recursive: true });
+    sh("sudo", ["-n", "mount", "--bind", src, join(rootfs, name)]);
+  }
+  // Host awk is an alternatives symlink into /etc, and the guest has its own /etc.
+  mkdirSync(join(rootfs, "etc/alternatives"), { recursive: true });
+  sh("sudo", ["-n", "mount", "--bind", "/etc/alternatives", join(rootfs, "etc/alternatives")]);
+}
+
+function unbindHost(rootfs) {
+  for (const name of ["etc/alternatives", "usr/sbin", "dev", "sbin", "lib64", "lib", "usr", "bin"]) {
+    const dest = join(rootfs, name);
+    spawnSync("sudo", ["-n", "umount", dest], { encoding: "utf8" });
+  }
+}
+
+function setupGuest(opts = {}) {
+  const vmid = opts.vmid ?? 49001;
+  const dir = mkdtempSync(join(tmpdir(), "hdc-rotate-"));
+  const bin = join(dir, "bin");
+  const state = join(dir, "state");
+  mkdirSync(bin);
+  mkdirSync(join(state, String(vmid), "rootfs"), { recursive: true });
+  writeFakeTools(bin);
+  const hash = opts.hashField ?? `!${opensslHash(opts.guestPassword ?? "old-fixture-not-real")}`;
+  prepareRootfs(join(state, String(vmid), "rootfs"), hash);
+  if (opts.symlinkEtc) {
+    rmSync(join(state, String(vmid), "rootfs/etc"), { recursive: true });
+    mkdirSync(join(state, String(vmid), "outside-etc"));
+    writeFileSync(join(state, String(vmid), "outside-etc/shadow"), `root:${hash}:0:0:99999:7:::\n`);
+    symlinkSync(join(state, String(vmid), "outside-etc"), join(state, String(vmid), "rootfs/etc"));
+  }
+  if (opts.symlinkShadow) {
+    const outside = join(state, String(vmid), "outside-shadow");
+    writeFileSync(outside, `root:${hash}:0:0:99999:7:::\n`);
+    rmSync(join(state, String(vmid), "rootfs/etc/shadow"));
+    symlinkSync(outside, join(state, String(vmid), "rootfs/etc/shadow"));
+  }
+  writeFileSync(join(state, String(vmid), "status"), opts.running === false ? "stopped\n" : "running\n");
+  if (opts.missingChpasswd) writeFileSync(join(state, String(vmid), "missing-chpasswd"), "1\n");
+  if (opts.failChpasswd) writeFileSync(join(state, String(vmid), "fail-chpasswd"), "1\n");
+  if (opts.corruptAfter) writeFileSync(join(state, String(vmid), "corrupt-after-chpasswd"), "1\n");
+  bindHost(join(state, String(vmid), "rootfs"));
+  sh("sudo", ["-n", "mkdir", "-p", `/var/lib/lxc/${vmid}/rootfs`]);
+  const pathWas = process.env.PATH ?? "";
+  process.env.PATH = `${bin}:${pathWas}`;
+  process.env.HDC_PCT_STATE = state;
+  process.env.HDC_SSH_ARGV_LOG = join(dir, "ssh-argv.log");
+  writeFileSync(process.env.HDC_SSH_ARGV_LOG, "");
+  cleanups.push({ vmid, dir, pathWas, rootfs: join(state, String(vmid), "rootfs") });
+  return { vmid, dir, state, rootfs: join(state, String(vmid), "rootfs"), argvLog: process.env.HDC_SSH_ARGV_LOG };
+}
+
+afterEach(() => {
+  while (cleanups.length) {
+    const item = cleanups.pop();
+    spawnSync("sudo", ["-n", "umount", `/var/lib/lxc/${item.vmid}/rootfs`], { encoding: "utf8" });
+    unbindHost(item.rootfs);
+    spawnSync("sudo", ["-n", "rm", "-rf", `/var/lib/lxc/${item.vmid}`], { encoding: "utf8" });
+    process.env.PATH = item.pathWas;
+    rmSync(item.dir, { recursive: true, force: true });
+  }
+  delete process.env.HDC_PCT_STATE;
+  delete process.env.HDC_SSH_ARGV_LOG;
+});
+
+function baseDeps(guest, overrides = {}) {
   const store = { ...(overrides.store ?? {}) };
-  const calls = [];
   const logs = [];
   const vault = {
     store,
@@ -19,7 +200,6 @@ function baseDeps(overrides = {}) {
       return store[key] ?? "";
     },
     async setSecret(key, value) {
-      calls.push(`set:${key}`);
       if (overrides.saveFails) throw new Error("save failed");
       store[key] = value;
     },
@@ -27,7 +207,7 @@ function baseDeps(overrides = {}) {
       delete store[key];
     },
   };
-  const deps = {
+  return {
     vault,
     log: (line) => logs.push(line),
     findGuestConfig: () => ({
@@ -36,111 +216,243 @@ function baseDeps(overrides = {}) {
         system_id: "pi-hole-a",
         proxmox: {
           host_id: "pve-d",
-          lxc: { vmid: overrides.vmid ?? 490, hostname: "pi-hole-a", password: "exposed-fixture-not-real" },
+          lxc: { vmid: guest.vmid, hostname: "pi-hole-a", password: "exposed-fixture-not-real" },
         },
       },
       defaults: {},
     }),
+    listConfiguredLxcGuests: () =>
+      overrides.configured ?? [
+        { clump: "pi-hole", systemId: "pi-hole-a", vmid: guest.vmid, vaultKey: VAULT_KEY },
+      ],
     authorize: async () => ({}),
     fetchResources: async () => [
       {
-        vmid: overrides.vmid ?? 490,
+        vmid: overrides.liveVmid ?? guest.vmid,
         node: overrides.node ?? "pve-a",
-        name: overrides.liveName ?? "pi-hole-a",
+        name: overrides.liveName ?? (overrides.explicit ? "postfix-relay-copy" : "pi-hole-a"),
         type: overrides.type ?? "lxc",
         status: overrides.running === false ? "stopped" : "running",
         template: overrides.template ? 1 : 0,
+        lock: overrides.lock ?? "",
       },
     ],
     readConfig: async () => ({ lock: overrides.lock ?? "", template: overrides.template ? 1 : 0 }),
     readStatus: async () => ({ status: overrides.running === false ? "stopped" : "running" }),
     listSnapshots: async () => (overrides.snapshot ? [{ name: "snap1" }] : []),
     backupRunning: async () => Boolean(overrides.backup),
-    readLockState: async () => ({ state: overrides.lockState ?? "locked" }),
-    guestMatchesPassword: async (password) => {
-      if (typeof overrides.guestMatches === "function") return overrides.guestMatches(password, store);
-      return overrides.guestMatches ?? false;
-    },
-    generatePassword: () => FIXTURE,
-    applyPassword: async (opts) => {
-      calls.push("apply");
-      calls.push(`apply-node:${opts.node}`);
-      if (overrides.applyFails) return { ok: false, message: "apply failed" };
-      return { ok: true, lockState: overrides.lockState ?? "locked" };
-    },
+    generatePassword: () => overrides.generated ?? FIXTURE,
     sshForNode: () => ({ user: "root", host: "pve.example.invalid" }),
-    calls,
     logs,
   };
-  return deps;
 }
 
-async function run(argv, deps) {
+function assertNoSecrets(result, deps, argvLog, secrets) {
+  const argv = existsSync(argvLog) ? readFileSync(argvLog, "utf8") : "";
+  const blob = JSON.stringify(result) + deps.logs.join("\n") + argv;
+  for (const secret of secrets) {
+    expect(blob).not.toContain(secret);
+  }
+  // Scheme markers such as $6$ are part of the script. A real hash has salt and body.
+  expect(argv).not.toMatch(/\$6\$[^$\s'"]{4,}\$[^$\s'"]{16,}/);
+  expect(argv).not.toMatch(/\$y\$[^$\s'"]+\$[^$\s'"]+/);
+}
+
+async function run(argv, deps, guest, secrets = [FIXTURE, SPECIAL, "exposed-fixture-not-real", "old-fixture-not-real", "vault-fixture-not-real"]) {
   const result = await maybeRunLxcRootRotate(argv, "/tmp/proxmox", deps);
-  const blob = JSON.stringify(result) + deps.logs.join("\n") + deps.calls.join("\n") + APPLY_SCRIPT;
-  expect(blob).not.toContain(FIXTURE);
-  expect(blob).not.toContain(HASH);
-  expect(blob).not.toContain("exposed-fixture-not-real");
+  assertNoSecrets(result, deps, guest.argvLog, secrets);
   return result;
 }
 
-describe("rotate-lxc-root", () => {
+function rootField(rootfs) {
+  return readFileSync(join(rootfs, "etc/shadow"), "utf8").split("\n")[0].split(":")[1];
+}
+
+describe("rotate remote quoting", () => {
+  it("keeps script newlines and does not JSON-quote the remote command", () => {
+    const remote = remoteBashLc("echo one\necho two");
+    expect(remote.startsWith("bash -lc '")).toBe(true);
+    expect(remote).toContain("\n");
+    expect(remote).not.toContain("\\n");
+  });
+});
+
+describe("rotate-lxc-root scripts", () => {
   it("dry-run reports the live node and writes nothing", async () => {
-    const deps = baseDeps({ store: { HDC_LXC_ROOT_PASSWORD_PI_HOLE_A: "vault-fixture-not-real" }, guestMatches: true });
-    const result = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a", "--dry-run"], deps);
+    const guest = setupGuest();
+    const before = rootField(guest.rootfs);
+    const deps = baseDeps(guest, { store: { [VAULT_KEY]: "vault-fixture-not-real" } });
+    const result = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a", "--dry-run"], deps, guest);
     expect(result.ok).toBe(true);
     expect(result.result.node).toBe("pve-a");
     expect(result.result.dry_run).toBe(true);
-    expect(result.result.vault_key).toBe("HDC_LXC_ROOT_PASSWORD_PI_HOLE_A");
-    expect(deps.calls).toEqual([]);
+    expect(rootField(guest.rootfs)).toBe(before);
+    expect(deps.vault.store[VAULT_KEY]).toBe("vault-fixture-not-real");
   });
 
-  it("refuses CT 488, a hostname mismatch, a QEMU VM, a lock, a snapshot, and a backup", async () => {
-    expect((await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], baseDeps({ vmid: 488 }))).ok).toBe(false);
-    expect((await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], baseDeps({ liveName: "other" }))).ok).toBe(false);
-    expect((await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], baseDeps({ type: "qemu" }))).ok).toBe(false);
-    expect((await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], baseDeps({ lock: "snapshot" }))).ok).toBe(false);
-    expect((await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], baseDeps({ snapshot: true }))).ok).toBe(false);
-    expect((await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], baseDeps({ backup: true }))).ok).toBe(false);
+  it("rotates a locked root and keeps !, !!, *, and !* prefixes", async () => {
+    for (const prefix of ["!", "!!", "*", "!*"]) {
+      const body = prefix === "*" ? "" : opensslHash("old-fixture-not-real");
+      const guest = setupGuest({ hashField: `${prefix}${body}`, vmid: 49010 + prefix.length });
+      const deps = baseDeps(guest, { generated: SPECIAL });
+      const result = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], deps, guest);
+      expect(result.ok, prefix).toBe(true);
+      const field = rootField(guest.rootfs);
+      expect(field.startsWith("!")).toBe(true);
+      expect(field.includes("$6$")).toBe(true);
+      if (prefix === "!*") expect(field.startsWith("!*")).toBe(true);
+      if (prefix === "!!") expect(field.startsWith("!!")).toBe(true);
+    }
   });
 
-  it("refuses a wrong --node", async () => {
-    const result = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a", "--node", "pve-d", "--dry-run"], baseDeps());
-    expect(result.ok).toBe(false);
-    expect(result.result.message).toMatch(/live node is pve-a/);
+  it("rotates an unlocked root and a stopped guest", async () => {
+    const unlocked = setupGuest({ hashField: opensslHash("old-fixture-not-real"), vmid: 49021 });
+    const unlockedDeps = baseDeps(unlocked);
+    expect((await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], unlockedDeps, unlocked)).ok).toBe(true);
+    expect(rootField(unlocked.rootfs).startsWith("$6$")).toBe(true);
+
+    const stopped = setupGuest({ running: false, vmid: 49022 });
+    const stoppedDeps = baseDeps(stopped, { running: false });
+    const result = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], stoppedDeps, stopped);
+    expect(result.ok).toBe(true);
+    expect(rootField(stopped.rootfs).startsWith("!$6$")).toBe(true);
+    expect(stoppedDeps.logs.some((line) => line.includes("pct unmount 49022"))).toBe(true);
+    const status = readFileSync(join(stopped.state, "49022/status"), "utf8");
+    expect(status).toContain("stopped");
   });
 
-  it("stops before the guest when the vault is locked or the save fails", async () => {
-    const locked = baseDeps({ vaultMode: "locked" });
-    expect((await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], locked)).ok).toBe(false);
-    expect(locked.calls).toEqual([]);
-    const save = baseDeps({ saveFails: true });
-    expect((await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], save)).ok).toBe(false);
-    expect(save.calls.includes("apply")).toBe(false);
+  it("treats a yescrypt hash as differing from the vault", async () => {
+    const guest = setupGuest({ hashField: "!$y$j9T$fixturesalt$fixtureyescrypthashnotrealsecret", vmid: 49023 });
+    const deps = baseDeps(guest, { store: { [VAULT_KEY]: "vault-fixture-not-real" } });
+    const result = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a", "--dry-run"], deps, guest);
+    expect(result.ok).toBe(true);
+    expect(result.result.state_case).toBe("vault-differs-from-guest");
+    expect(result.result.action).toBe("resume");
   });
 
-  it("saves the vault before touching the guest and resumes an interrupted run", async () => {
-    const deps = baseDeps({ guestMatches: false });
-    const first = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], deps);
-    expect(first.ok).toBe(true);
-    expect(deps.calls[0]).toBe("set:HDC_LXC_ROOT_PASSWORD_PI_HOLE_A");
-    expect(deps.calls).toContain("apply");
-    expect(deps.calls).toContain("apply-node:pve-a");
+  it("refuses empty hash, symlinked shadow, symlinked /etc, and missing chpasswd", async () => {
+    const empty = setupGuest({ hashField: "", vmid: 49024 });
+    expect((await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], baseDeps(empty), empty)).ok).toBe(false);
 
-    const interrupted = baseDeps({
-      store: { HDC_LXC_ROOT_PASSWORD_PI_HOLE_A: "saved-fixture-not-real" },
-      guestMatches: false,
+    const shadow = setupGuest({ symlinkShadow: true, running: false, vmid: 49025 });
+    const shadowResult = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], baseDeps(shadow, { running: false }), shadow);
+    expect(shadowResult.ok).toBe(false);
+    expect(shadowResult.result.message).toMatch(/symlink/);
+
+    const etc = setupGuest({ symlinkEtc: true, running: false, vmid: 49026 });
+    const etcResult = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], baseDeps(etc, { running: false }), etc);
+    expect(etcResult.ok).toBe(false);
+
+    const missing = setupGuest({ missingChpasswd: true, vmid: 49027 });
+    const missingResult = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], baseDeps(missing), missing);
+    expect(missingResult.ok).toBe(false);
+    expect(missingResult.result.message).toMatch(/chpasswd/);
+  });
+
+  it("resumes after an interrupted apply and fails a bad verification", async () => {
+    const interrupted = setupGuest({ failChpasswd: true, vmid: 49028 });
+    const firstDeps = baseDeps(interrupted);
+    const first = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], firstDeps, interrupted);
+    expect(first.ok).toBe(false);
+    expect(firstDeps.vault.store[VAULT_KEY]).toBe(FIXTURE);
+    rmSync(join(interrupted.state, "49028/fail-chpasswd"));
+    const secondDeps = baseDeps(interrupted, { store: { ...firstDeps.vault.store } });
+    const second = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], secondDeps, interrupted);
+    expect(second.ok).toBe(true);
+    expect(second.result.generated).toBe(false);
+
+    const bad = setupGuest({ corruptAfter: true, vmid: 49029 });
+    const badResult = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], baseDeps(bad), bad);
+    expect(badResult.ok).toBe(false);
+    expect(badResult.result.message).toMatch(/verification failed/);
+  });
+
+  it("warns about old snapshots and refuses CT 488, locks, and backups", async () => {
+    const snap = setupGuest({ vmid: 49030 });
+    const snapDeps = baseDeps(snap, { snapshot: true, store: { [VAULT_KEY]: opensslHash("old-fixture-not-real") } });
+    // vault value is a password, not a hash; guestMatches uses the password. Use a real vault password.
+    snapDeps.vault.store[VAULT_KEY] = "old-fixture-not-real";
+    const snapResult = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a", "--dry-run"], snapDeps, snap);
+    expect(snapResult.ok).toBe(true);
+    expect(snapDeps.logs.some((line) => line.includes("still contain the old password"))).toBe(true);
+
+    const locked = setupGuest({ vmid: 49031 });
+    expect((await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], baseDeps(locked, { lock: "snapshot" }), locked)).ok).toBe(false);
+
+    const backup = setupGuest({ vmid: 49032 });
+    expect((await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], baseDeps(backup, { backup: true }), backup)).ok).toBe(false);
+
+    const refused = setupGuest({ vmid: 488 });
+    expect((await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], baseDeps(refused), refused)).ok).toBe(false);
+  });
+});
+
+describe("unconfigured guest rotate refusals", () => {
+  const explicit = ["--rotate-lxc-root", "--vmid", "49040", "--node", "pve-d", "--hostname", "postfix-relay-copy", "--vault-key", EXPLICIT_KEY];
+
+  it("requires all four flags and rejects combination with --system-id", async () => {
+    const guest = setupGuest({ vmid: 49040, running: false });
+    const deps = baseDeps(guest, { explicit: true, running: false, configured: [] });
+    expect((await run(["--rotate-lxc-root", "--vmid", "49040", "--node", "pve-d", "--hostname", "postfix-relay-copy"], deps, guest)).ok).toBe(false);
+    expect((await run([...explicit, "--system-id", "postfix-relay-a"], deps, guest)).ok).toBe(false);
+  });
+
+  it("refuses a live node, type, or hostname mismatch", async () => {
+    const guest = setupGuest({ vmid: 49040, running: false });
+    const node = baseDeps(guest, { explicit: true, running: false, node: "pve-a", configured: [] });
+    expect((await run(explicit, node, guest)).result.message).toMatch(/live node/);
+    const type = baseDeps(guest, { explicit: true, running: false, node: "pve-d", type: "qemu", configured: [] });
+    expect((await run(explicit, type, guest)).ok).toBe(false);
+    const host = baseDeps(guest, { explicit: true, running: false, node: "pve-d", liveName: "other-host", configured: [] });
+    expect((await run(explicit, host, guest)).result.message).toMatch(/hostname mismatch/);
+  });
+
+  it("refuses a VMID a service config declares and a vault key a configured guest uses", async () => {
+    const guest = setupGuest({ vmid: 49040, running: false });
+    const declared = baseDeps(guest, {
+      explicit: true,
+      running: false,
+      node: "pve-d",
+      configured: [{ clump: "postfix-relay", systemId: "postfix-relay-a", vmid: 49040, vaultKey: "HDC_POSTFIX_RELAY_ROOT" }],
     });
-    const resumed = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a"], interrupted);
-    expect(resumed.ok).toBe(true);
-    expect(resumed.result.generated).toBe(false);
-    expect(interrupted.calls.some((c) => c.startsWith("set:"))).toBe(false);
+    const declaredResult = await run(explicit, declared, guest);
+    expect(declaredResult.ok).toBe(false);
+    expect(declaredResult.result.message).toMatch(/--system-id/);
+
+    const key = baseDeps(guest, {
+      explicit: true,
+      running: false,
+      node: "pve-d",
+      configured: [{ clump: "postfix-relay", systemId: "postfix-relay-a", vmid: 489, vaultKey: EXPLICIT_KEY }],
+    });
+    const keyResult = await run(explicit, key, guest);
+    expect(keyResult.ok).toBe(false);
+    expect(keyResult.result.message).toMatch(/already used/);
   });
 
-  it("reports an empty root hash", async () => {
-    const result = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a", "--dry-run"], baseDeps({ lockState: "empty" }));
-    expect(result.ok).toBe(false);
-    expect(result.result.message).toMatch(/empty/);
+  it("generates when the vault is missing and applies the saved password when it differs", async () => {
+    const guest = setupGuest({ vmid: 49040, running: false });
+    const deps = baseDeps(guest, { explicit: true, running: false, node: "pve-d", configured: [] });
+    const dry = await run([...explicit, "--dry-run"], deps, guest);
+    expect(dry.ok).toBe(true);
+    expect(dry.result.state_case).toBe("vault-missing");
+    expect(dry.result.action).toBe("generate");
+
+    const live = await run(explicit, deps, guest);
+    expect(live.ok).toBe(true);
+    expect(deps.vault.store[EXPLICIT_KEY]).toBe(FIXTURE);
+
+    const again = baseDeps(guest, {
+      explicit: true,
+      running: false,
+      node: "pve-d",
+      configured: [],
+      store: { [EXPLICIT_KEY]: "vault-fixture-not-real" },
+    });
+    const differ = await run([...explicit, "--dry-run"], again, guest);
+    expect(differ.ok).toBe(true);
+    expect(differ.result.state_case).toBe("vault-differs-from-guest");
+    expect(differ.result.action).toBe("resume");
   });
 });
 

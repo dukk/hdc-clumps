@@ -32,15 +32,20 @@ hdc help run infrastructure proxmox
 
 ### LXC root password rotate
 
-One guest per run. The live cluster node is used, even when config names a different host.
+One guest per run. The live cluster node is used, even when config names a different host. The guest is never started.
 
 ```bash
 hdc run infrastructure proxmox maintain -- --rotate-lxc-root --system-id <system-id> --dry-run
 hdc run infrastructure proxmox maintain -- --rotate-lxc-root --system-id <system-id>
 hdc run infrastructure proxmox maintain -- --rotate-lxc-root --system-id <system-id> --resume
+hdc run infrastructure proxmox maintain -- --rotate-lxc-root --vmid <id> --node <node> --hostname <live-hostname> --vault-key <KEY>
 ```
 
+The `--vmid` form is only for a guest that no service config declares. All four of `--vmid`, `--node`, `--hostname`, and `--vault-key` are required together, and they cannot be combined with `--system-id`. The live node, type, and hostname must match exactly. A VMID that a service config declares is refused; use `--system-id`. A vault key that a configured guest already uses is refused, so a copy cannot overwrite the live guest password.
+
 `--resume` never generates a new password. A normal run resumes automatically when the vault password does not match the guest, so an interrupted run does not mint a second password. When the vault password already matches the guest and is not the exposed config value, a normal run is an explicit rotate and generates a new password.
+
+Configured guest:
 
 | Vault | Guest | Action |
 | --- | --- | --- |
@@ -49,9 +54,21 @@ hdc run infrastructure proxmox maintain -- --rotate-lxc-root --system-id <system
 | differs from the guest | guest still has the old password | apply the saved vault password |
 | equals the guest, not exposed | already rotated | generate a new password, unless `--resume` |
 
+Unconfigured guest (`--vmid` form). There is no plain-text config value to compare:
+
+| Vault | Guest | Action |
+| --- | --- | --- |
+| missing | any | generate, save, then set |
+| differs from the guest | guest still has the old password | apply the saved vault password |
+| equals the guest | already rotated | generate a new password, unless `--resume` |
+
+A `$6$` hash is compared with the vault password. This tool writes only `$6$` hashes (`openssl passwd -6`). A different scheme, including yescrypt `$y$`, cannot have been written by this tool, so vault-equals-guest is treated as differs and the saved vault password is applied. An unreadable lock state or an unreadable guest hash stops the run before the vault is written.
+
+Old snapshots are left in place. The run warns that they still contain the old password. A snapshot, backup, or other lock that is in progress is refused. Just before the vault write and again before the guest write, the live node, running state, and lock are checked again.
+
 Default vault key: `HDC_LXC_ROOT_PASSWORD_<SYSTEM_ID>` with the system id uppercased and non-alphanumerics turned into underscores. `pi-hole-a` becomes `HDC_LXC_ROOT_PASSWORD_PI_HOLE_A`. An explicit `proxmox.lxc.password_vault_key` wins. postfix-relay requires that explicit key.
 
-Node commands: cluster resource lookup, LXC config/status/snapshot reads, `pct status`, `pct exec` with the password on stdin, and for a stopped guest `pct mount` then `pct unmount`. CT 488 is always refused.
+Remote scripts are sent as one single-quoted `bash -lc` payload. The password stays on stdin. A running guest is updated with `pct exec <vmid> -- chpasswd -e`, and a locked root keeps its lock prefix. A stopped guest is mounted once at `/var/lib/lxc/<vmid>/rootfs`; a symlinked `/etc` or `shadow` is refused. CT 488 is always refused. If a stopped-guest run is interrupted, recover with `pct unmount <vmid>`.
 
 ### Deploy / maintain capabilities
 

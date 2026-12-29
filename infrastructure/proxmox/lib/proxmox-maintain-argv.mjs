@@ -28,6 +28,8 @@ export const MAINTAIN_VALUE_FLAGS = Object.freeze([
   "target-host",
   "ipconfig0",
   "system-id",
+  "hostname",
+  "vault-key",
   "ciuser",
   "nameserver",
   "searchdomain",
