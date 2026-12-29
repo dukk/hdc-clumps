@@ -28,7 +28,10 @@
         "end": "192.0.2.200",
         "dns": ["192.0.2.53"]
       },
-      "mdns": true
+      "mdns": true,
+      "reservations": [
+        { "mac": "02:00:00:00:00:01", "ip": "192.0.2.20", "name": "example-host" }
+      ]
     }
   ],
   "firewall": {

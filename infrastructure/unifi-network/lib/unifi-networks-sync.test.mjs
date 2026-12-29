@@ -6,7 +6,6 @@ import {
   applyNetworkSync,
   networkPruneBlocked,
   planNetworkSync,
-  RESERVATION_WRITE_BLOCKED,
 } from "./unifi-networks.mjs";
 import { validateDeclaredNetworks, normalizeNetworkConfigList } from "./unifi-networks.mjs";
 import { resolveControllerAddress } from "./unifi-netaddr.mjs";
@@ -192,6 +191,8 @@ describe("declared network validation", () => {
         liveDetails: [liveNetwork(), otherNetwork(), defaultNetwork()],
         prune: false,
         allowReaddress: true,
+        reservationsReadable: true,
+        reservations: [],
         controllerAddress: "203.0.113.9",
       }),
     ).toThrow(/overlaps live network/);
@@ -280,6 +281,8 @@ describe("network plan and apply", () => {
         ],
         liveDetails: [liveNetwork(), defaultNetwork()],
         prune: false,
+        reservationsReadable: true,
+        reservations: [],
         controllerAddress: "203.0.113.9",
       }),
     ).toThrow(/--allow-readdress/);
@@ -403,22 +406,20 @@ describe("network plan and apply", () => {
     ).toMatch(/connected client/);
   });
 
-  it("refuses declared reservations, including an unknown MAC, and does not write clients", () => {
-    const api = createMockApi([liveNetwork()]);
-    expect(() =>
-      planNetworkSync({
-        declared: [
-          {
-            id: NET_A,
-            reservations: [{ mac: "02:00:00:00:00:99", ip: "192.0.2.40", name: "unseen-host" }],
-          },
-        ],
-        liveDetails: [liveNetwork()],
-        prune: false,
-        controllerAddress: "203.0.113.9",
-      }),
-    ).toThrow(RESERVATION_WRITE_BLOCKED);
-    expect(writes(api)).toEqual([]);
+  it("does not write reservations during network field sync", () => {
+    const plan = planNetworkSync({
+      declared: [
+        {
+          id: NET_A,
+          name: "lan-example",
+          reservations: [{ mac: "02:00:00:00:00:01", ip: "192.0.2.20" }],
+        },
+      ],
+      liveDetails: [liveNetwork()],
+      prune: false,
+      controllerAddress: "203.0.113.9",
+    });
+    expect(plan.unchanged).toHaveLength(1);
   });
 
   it("keeps alias writes limited to _id and name", async () => {

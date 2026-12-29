@@ -1,7 +1,7 @@
 /**
  * Declared UniFi network plan/apply/query.
  * Writes use official Integration API v1 network fields only.
- * Fixed-IP reservation field names are not confirmed, so reservations are validated and never written.
+ * Reservation writes are planned separately from classic rest/user.
  */
 
 import { cloneJson, diffDeclaredFields, formatFieldChanges, mergeDeclaredFields } from "./unifi-declared-diff.mjs";
@@ -35,8 +35,8 @@ export const NETWORK_QUERY_FIELDS = [
   "mdns",
 ];
 
-export const RESERVATION_WRITE_BLOCKED =
-  "Fixed-IP reservations cannot be written: Integration API v1 has no reservation endpoint, and classic rest/user field names for fixed IP are not confirmed by clump code, fixtures, or official docs.";
+export const RESERVATION_READ_BLOCKED =
+  "Fixed-IP reservations cannot be read, so network prune and subnet changes that could strand a reservation are refused.";
 
 const LEASE_FIELDS = new Set(["subnet", "gateway", "vlan_id", "dhcp_mode", "dhcp_start", "dhcp_end", "dhcp_dns"]);
 const READ_ONLY_NETWORK_KEYS = ["id", "default", "metadata"];
@@ -476,7 +476,7 @@ export function planNetworkSync(opts) {
   }
 
   const prune = Boolean(opts.prune) && !filters.length;
-  if (prune) {
+  if (prune && opts.reservationsReadable !== true) {
     throw new Error(
       "Refusing --prune for networks: fixed-IP reservations cannot be read, so a network that only has reservations could be deleted.",
     );
@@ -498,9 +498,6 @@ export function planNetworkSync(opts) {
   const matchedIds = new Set();
 
   for (const entry of declared) {
-    if (entry.reservations && entry.reservations.length) {
-      throw new Error(`Network ${entry.id || entry.name}: ${RESERVATION_WRITE_BLOCKED}`);
-    }
     const live = matchLiveNetwork(entry, opts.liveDetails);
     if (!live) {
       const created = defaultCreateNetwork(entry);
@@ -528,6 +525,22 @@ export function planNetworkSync(opts) {
     assertMergedNetwork(entry, before, after);
     const readdress = readdressChanges(before, after, entry);
     const outside = devicesLeavingSubnet(before, after, clients, opts.localAddresses ?? [], controllerAddress);
+    if (readdress.includes("subnet")) {
+      if (opts.reservationsReadable !== true) {
+        throw new Error(`Network ${before.id}: ${RESERVATION_READ_BLOCKED}`);
+      }
+      const nextCidr = parseCidr(after.subnet);
+      const leaving = (opts.reservations ?? []).filter((row) => row.officialNetworkId === before.id && (!nextCidr || !ipInCidr(row.ip, nextCidr)));
+      const stranded = leaving.filter((row) => {
+        const declared = (entry.reservations ?? []).find((item) => item.mac === row.mac);
+        return !declared || !nextCidr || !ipInCidr(declared.ip, nextCidr);
+      });
+      if (stranded.length) {
+        throw new Error(
+          `Network ${before.id}: reservations outside the new subnet must be redeclared inside it: ${stranded.map((row) => `${row.mac} ${row.ip}`).join(", ")}`,
+        );
+      }
+    }
     if (readdress.length) {
       assertControllerReaddressAllowed({
         networkId: before.id,
@@ -547,6 +560,13 @@ export function planNetworkSync(opts) {
       changes,
       readdress,
       outside,
+      reservationsOutside:
+        readdress.includes("subnet") && after.subnet
+          ? (opts.reservations ?? []).filter((row) => {
+              const nextCidr = parseCidr(after.subnet);
+              return row.officialNetworkId === before.id && (!nextCidr || !ipInCidr(row.ip, nextCidr));
+            })
+          : [],
       leaseRenew: changes.some((c) => LEASE_FIELDS.has(c.field)),
     };
     if (!changes.length) unchanged.push(item);
@@ -823,6 +843,9 @@ export function networkPruneBlocked(row, opts) {
       return { blocked: true, reason: "a connected client uses this network" };
     }
   }
+  if ((opts.reservations ?? []).some((row) => row.officialNetworkId === view.id)) {
+    return { blocked: true, reason: "an active fixed-IP reservation uses this network" };
+  }
   return { blocked: false, reason: "" };
 }
 
@@ -842,15 +865,15 @@ export function networkQueryRecord(live) {
     dhcp_end: view.dhcp_end,
     dhcp_dns: view.dhcp_dns,
     reservations: null,
-    reservations_note: RESERVATION_WRITE_BLOCKED,
     mdns: view.mdns,
   };
 }
 
 /**
  * @param {Record<string, unknown>} live
+ * @param {{ mac: string; ip: string; name: string; localDnsEnabled?: boolean; localDns?: string; mismatch?: string }[]} [reservations]
  */
-export function formatNetworkQueryBlock(live) {
+export function formatNetworkQueryBlock(live, reservations = []) {
   const rec = networkQueryRecord(live);
   const lines = [
     `— ${rec.name || "(unnamed)"}`,
@@ -861,10 +884,15 @@ export function formatNetworkQueryBlock(live) {
     `  dhcp_mode: ${rec.dhcp_mode ?? ""}`,
     `  dhcp_range: ${rec.dhcp_start ?? ""} – ${rec.dhcp_end ?? ""}`,
     `  dhcp_dns: ${Array.isArray(rec.dhcp_dns) ? rec.dhcp_dns.join(", ") : rec.dhcp_dns}`,
-    `  reservations: unavailable`,
+    `  reservations: ${reservations.length}`,
     `  mdns: ${rec.mdns === null ? "" : String(rec.mdns)}`,
-    "",
   ];
+  for (const row of reservations) {
+    const dns = row.localDnsEnabled || row.localDns ? "yes" : "no";
+    const mismatch = row.mismatch ? ` mismatch: ${row.mismatch}` : "";
+    lines.push(`  reservation ${row.mac} ${row.ip} ${row.name || "(unnamed)"} local_dns=${dns}${mismatch}`);
+  }
+  lines.push("");
   return lines.join("\n");
 }
 
@@ -897,7 +925,9 @@ export async function applyNetworkSync(api, plan, opts) {
       for (const dev of item.outside ?? []) {
         log(`  outside new subnet: ${dev.kind} ${dev.name} ${dev.ip}`);
       }
-      log("  reservations: unavailable, so fixed-IP addresses outside the new subnet cannot be listed");
+      for (const row of item.reservationsOutside ?? []) {
+        log(`  reservation outside new subnet: ${row.mac} ${row.ip}`);
+      }
     }
     try {
       if (dryRun) log(`dry-run: would update network ${id}`);

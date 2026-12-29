@@ -14,7 +14,9 @@ import { parseUnifiQueryArgv, UNIFI_QUERY_USAGE } from "hdc/package/unifi-argv.m
 import { fetchLiveSsidDetails, createLiveSsidApi } from "hdc/package/unifi-ssid-live.mjs";
 import { formatSsidQueryBlock, ssidQueryRecord } from "hdc/package/unifi-ssid.mjs";
 import { createLiveNetworkApi, fetchLiveNetworkDetails } from "hdc/package/unifi-networks-live.mjs";
-import { formatNetworkQueryBlock, networkQueryRecord } from "hdc/package/unifi-networks.mjs";
+import { formatNetworkQueryBlock, liveNetworkView, networkQueryRecord } from "hdc/package/unifi-networks.mjs";
+import { classicNatRuleCount } from "hdc/package/unifi-api.mjs";
+import { formatReservationLine, listReservations, mapClassicNetworks } from "hdc/package/unifi-reservations.mjs";
 import { createLiveFirewallApi, fetchFirewallOrdering } from "hdc/package/unifi-firewall-live.mjs";
 import { formatPolicyQueryBlock, formatZoneQueryBlock, policyView, zoneView } from "hdc/package/unifi-firewall.mjs";
 import {
@@ -1009,9 +1011,30 @@ async function main() {
     }
     networkDetails = networkDetails.filter((row) => networkFilters.includes(String(row.id ?? "")) || networkFilters.includes(String(row.name ?? "")));
   }
-  const network_details = networkDetails.map((row) => networkQueryRecord(row));
+  let reservationRows = [];
+  let reservationsNote = "";
+  try {
+    const classicNetworks = await networkApi.listClassicNetworks();
+    const classicUsers = await networkApi.listClassicUsers();
+    reservationRows = listReservations(classicUsers, mapClassicNetworks(classicNetworks));
+    logUser(`Reservations read: ${reservationRows.length} active`);
+  } catch (e) {
+    reservationsNote = e instanceof Error ? e.message : String(e);
+    logUser(`Reservations unreadable: ${reservationsNote}`);
+  }
+  const network_details = networkDetails.map((row) => {
+    const view = liveNetworkView(row);
+    const reservations = reservationRows.filter((item) => item.officialNetworkId === view.id);
+    return { ...networkQueryRecord(row), reservations, reservations_note: reservationsNote || null };
+  });
   errout.write(`\n[unifi-network] — Networks (${network_details.length}) —\n\n`);
-  for (const row of networkDetails) errout.write(formatNetworkQueryBlock(row));
+  for (const row of networkDetails) {
+    const view = liveNetworkView(row);
+    errout.write(formatNetworkQueryBlock(row, reservationRows.filter((item) => item.officialNetworkId === view.id)));
+  }
+  for (const row of reservationRows.filter((item) => item.mismatch)) {
+    errout.write(`[unifi-network] ${formatReservationLine(row)}\n`);
+  }
 
   const firewallApi = createLiveFirewallApi({
     base,
@@ -1044,7 +1067,16 @@ async function main() {
       errout.write(formatPolicyQueryBlock(policy));
     }
   }
-  errout.write("[unifi-network] NAT rules: not readable on Integration API v1 11.1.65\n");
+  let natRuleCount = null;
+  let natRulesNote = "NAT writes stay blocked: no rule sample for /proxy/network/v2/api/site/<site>/nat";
+  try {
+    logUser(`Listing NAT rules: GET …/v2/api/site/${classicSiteKey}/nat …`);
+    natRuleCount = await classicNatRuleCount(base, apiKey, classicSiteKey, rejectUnauthorized);
+    errout.write(`[unifi-network] NAT rules: ${natRuleCount} (writes blocked; no rule sample)\n`);
+  } catch (e) {
+    natRulesNote = e instanceof Error ? e.message : String(e);
+    errout.write(`[unifi-network] NAT rules: unreadable (${natRulesNote})\n`);
+  }
   const firewall_zones_detail = firewallZones.map((zone) => zoneView(zone));
   const firewall_policies_ordered = orderedPolicies.map((policy) => policyView(policy));
 
@@ -1073,8 +1105,8 @@ async function main() {
     network_details,
     firewall_zones_detail,
     firewall_policies_ordered,
-    nat_rules: null,
-    nat_rules_note: "NAT rules are not readable on UniFi Network Integration API 11.1.65",
+    nat_rule_count: natRuleCount,
+    nat_rules_note: natRulesNote,
     port_forward_sync: {
       summary: port_forward_sync.summary,
       error: port_forward_sync.error ?? null,

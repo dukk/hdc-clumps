@@ -93,7 +93,7 @@ export async function fetchLiveSsidDetails(api, log = () => {}) {
     const id = typeof ov.id === "string" ? ov.id : "";
     if (!id) continue;
     const detail = await api.getBroadcast(id);
-    details.push({ ...ov, ...detail });
+    details.push(detail);
   }
   return details;
 }

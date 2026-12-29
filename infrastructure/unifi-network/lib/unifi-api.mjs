@@ -490,6 +490,57 @@ export async function classicUserByMac(base, apiKey, siteId, mac, rejectUnauthor
 }
 
 /**
+ * Partial PUT of fixed-IP reservation fields on rest/user.
+ * @param {string} base
+ * @param {string} apiKey
+ * @param {string} siteId classic site key
+ * @param {Record<string, unknown>} payload
+ * @param {boolean} rejectUnauthorized
+ */
+export async function classicSetClientReservation(base, apiKey, siteId, payload, rejectUnauthorized) {
+  const id = strFieldUserId(payload);
+  return classicRestWrite(base, apiKey, siteId, "user", "PUT", payload, id, rejectUnauthorized);
+}
+
+/**
+ * @param {Record<string, unknown>} payload
+ */
+function strFieldUserId(payload) {
+  const id = typeof payload._id === "string" ? payload._id.trim() : "";
+  if (!id) throw new Error("classicSetClientReservation: missing user _id");
+  const keys = Object.keys(payload);
+  const allowed = new Set(["_id", "use_fixedip", "fixed_ip", "network_id"]);
+  if (keys.some((key) => !allowed.has(key))) {
+    throw new Error("classicSetClientReservation: payload has fields other than the reservation fields");
+  }
+  return id;
+}
+
+/**
+ * Read classic NAT rules. The list shape is counted only; rule fields are not interpreted.
+ * @param {string} base
+ * @param {string} apiKey
+ * @param {string} siteId
+ * @param {boolean} rejectUnauthorized
+ */
+export async function classicNatRuleCount(base, apiKey, siteId, rejectUnauthorized) {
+  const url = `${base}/proxy/network/v2/api/site/${encodeURIComponent(siteId)}/nat`;
+  const body = await requestJson({
+    url,
+    headers: {
+      Accept: "application/json",
+      "X-API-KEY": apiKey,
+    },
+    rejectUnauthorized,
+  });
+  if (Array.isArray(body)) return body.length;
+  if (body && typeof body === "object" && Array.isArray(/** @type {Record<string, unknown>} */ (body).data)) {
+    return /** @type {unknown[]} */ (/** @type {Record<string, unknown>} */ (body).data).length;
+  }
+  throw new Error("NAT list was not an array");
+}
+
+/**
  * Set UniFi client alias (display name).
  * @param {string} base
  * @param {string} apiKey

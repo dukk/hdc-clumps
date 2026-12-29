@@ -78,7 +78,7 @@ export function createLiveNetworkApi(ctx) {
       return integrationListAllWifiBroadcasts(ctx.base, ctx.apiKey, ctx.siteId, ctx.rejectUnauthorized);
     },
     async listClassicNetworks() {
-      if (!ctx.classicSiteKey) return [];
+      if (!ctx.classicSiteKey) throw new Error("classic site key is missing, so rest/networkconf cannot be read");
       const listed = await classicRestListWithFallback(
         ctx.base,
         ctx.apiKey,
@@ -89,7 +89,7 @@ export function createLiveNetworkApi(ctx) {
       return listed.rows;
     },
     async listClassicUsers() {
-      if (!ctx.classicSiteKey) return [];
+      if (!ctx.classicSiteKey) throw new Error("classic site key is missing, so rest/user cannot be read");
       const listed = await classicRestUsers(ctx.base, ctx.apiKey, ctx.classicSiteKey, ctx.rejectUnauthorized);
       return listed.rows;
     },

@@ -48,13 +48,13 @@ Replaces `port_forwards[]` in hdc-private `config.json` with the current control
 
 ## Networks
 
-Query lists every live network with the Integration API `id`, VLAN, subnet, gateway, DHCP mode, range, DNS servers, and mDNS membership. Fixed-IP reservations are not shown: Integration API v1 has no reservation read, and classic `rest/user` fixed-IP field names are not confirmed by this clump, fixtures, or official docs.
+Query lists every live network with the Integration API `id`, VLAN, subnet, gateway, DHCP mode, range, DNS servers, and mDNS membership. It also lists active fixed-IP reservations for that network: MAC, IP, name, whether a local DNS record is set, and a missing or mismatched `network_id`. A client is reserved only when `use_fixedip` is true. A leftover `fixed_ip` with `use_fixedip` false is ignored. The reservation network is the one whose subnet contains `fixed_ip`.
 
-Maintain matches `networks[]` by `id` (rename is in-place). Without `id`, the exact unique live name is used. A missing network is created only with `create: true`. Omitted fields keep live values. Writes are Integration API read-merge-write and keep unknown fields, including `dhcpGuarding` and IPv6. `--prune` does not delete networks: fixed-IP reservations cannot be read, so a network that only has reservations could otherwise be removed.
+Maintain matches `networks[]` by `id` (rename is in-place). Without `id`, the exact unique live name is used. A missing network is created only with `create: true`. Omitted fields keep live values. Writes are Integration API read-merge-write and keep unknown fields, including `dhcpGuarding` and IPv6. `--prune` can delete an undeclared network only when reservations were read and that network has no active reservation in its subnet, besides the existing default, controller, SSID, and client checks. If reservations cannot be read, network prune is still refused.
 
 Subnet, gateway, and VLAN changes require `--allow-readdress`. The controller address comes from optional `controller_address`, otherwise from a literal IPv4 `controller_base_url` host, otherwise from a DNS lookup of that hostname. If the address cannot be resolved or does not match exactly one live network, every subnet, gateway, or VLAN change is refused, including with `--allow-readdress`. A subnet, gateway, or VLAN change on the controller's own network is refused even with that flag. DHCP DNS, range, and mDNS changes do not need the flag. Dry-run lists known clients, the hdc host, and the controller when their current address is on the old subnet and outside the new one. Clients must renew the DHCP lease after subnet, gateway, VLAN, or DHCP changes.
 
-Declared `reservations[]` are validated (MAC, IP inside the subnet, no duplicate MAC or IP) and then refused before any write. A MAC the controller has never seen is not created. Client alias sync still PUTs only `_id` and `name` on `rest/user`, so alias updates cannot clear reservation fields.
+Declared `networks[].reservations` are `{ mac, ip, name? }`. Maintain writes them with a partial `rest/user` PUT of `_id`, `use_fixedip`, `fixed_ip`, and the target network `legacy_id` as `network_id`. It does not send `local_dns_record`, `name`, `note`, `blocked`, or override fields. After the write it reads the client back and fails if the reservation fields did not take, or if the local DNS record, name, note, or blocked state changed. Conflicts are checked before any write: another active reservation for that IP, the gateway address, or an IP outside the network. An IP held now by a different connected client is a dry-run warning. A chain is ordered so an IP is freed before another client takes it. A swap is refused. A MAC the controller has never seen stops before any write. If a reservation has a local DNS record and its IP changes, the dry run says so, because it is unknown whether the record follows. `--prune-reservations` clears undeclared reservations only on networks that declare a non-empty `reservations` list, sets `use_fixedip` to false, and never deletes the client record. `--only reservations` applies reservation changes only. A subnet change lists reservations that would fall outside the new subnet and refuses unless each is redeclared inside it. Client alias sync still PUTs only `_id` and `name`. Reservation writes run before alias sync, and a later alias write is checked so it does not clear the reservation.
 
 mDNS on this API version is the per-network boolean `mdnsForwardingEnabled`. Changing one declared network does not rewrite the others. The site-wide mDNS default is mentioned by the official schema and is not writable through a confirmed endpoint.
 
@@ -72,7 +72,10 @@ mDNS on this API version is the per-network boolean `mdnsForwardingEnabled`. Cha
       "end": "192.0.2.200",
       "dns": ["192.0.2.53"]
     },
-    "mdns": true
+    "mdns": true,
+    "reservations": [
+      { "mac": "02:00:00:00:00:01", "ip": "192.0.2.20", "name": "example-host" }
+    ]
   }
 ]
 ```
@@ -84,6 +87,10 @@ hdc run infrastructure unifi-network query -- --network aaaaaaaa-bbbb-4ccc-8ddd-
 hdc run infrastructure unifi-network maintain -- --dry-run --only networks --network aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee
 hdc run infrastructure unifi-network maintain -- --only networks --network aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee
 hdc run infrastructure unifi-network maintain -- --dry-run --only ssids,networks
+hdc run infrastructure unifi-network query --
+hdc run infrastructure unifi-network maintain -- --dry-run --only reservations
+hdc run infrastructure unifi-network maintain -- --only reservations
+hdc run infrastructure unifi-network maintain -- --dry-run --only reservations --prune-reservations
 ```
 
 `--only networks` skips SSID, port-forward, IP-block, and client-alias maintain. `--only ssids,networks` applies networks first, then SSIDs. `--network` is repeatable and fails if it matches nothing. A full maintain with `networks[]` present also syncs networks before SSIDs, then continues with port forwards and aliases.
@@ -100,7 +107,7 @@ The apply sequence is: validate everything, create zones with no networks, updat
 
 A block or reject toward the controller zone or a zone named `Gateway`, a block of DNS or DHCP ports 53, 67, or 68, or a zone move of the controller network, is a lockout risk. The dry run warns, and the write requires `--allow-lockout-risk`. If the controller zone cannot be identified, any block, reject, or zone membership change requires the same flag. The check does not prove that a path stays open.
 
-`firewall.nat_dns_redirect` is validated and then refused before any write. The official API has no DNS redirect endpoint, so two DNS servers and same-network return traffic cannot be confirmed. A needed sample is a redacted live DNS redirect rule, plus the official path if a later API adds one.
+`firewall.nat_dns_redirect` is validated and then refused before any write. Query may read `/proxy/network/v2/api/site/<site>/nat` and report the count. That path returned an empty list, and there is no rule sample, so NAT writes stay blocked.
 
 ```json
 "firewall": {
@@ -203,7 +210,7 @@ Use `any` only when a single public IP or intentionally binding to all WAN addre
 
 **query:** `--export-inventory`, `--import-port-forwards`, `--prune` (with export-inventory only), `--yes` (skip confirmation), `--ssid <id-or-name>` (repeatable), `--network <id-or-name>` (repeatable), `--help`
 
-**maintain:** `--dry-run`, `--prune` (delete live rules / undeclared SSIDs / undeclared user firewall policies and custom zones; network prune is refused until reservations can be read), `--rule <id>`, `--only ssids`, `--only networks`, `--only firewall`, `--only ssids,networks`, `--only networks,firewall,ssids`, `--ssid <id-or-name>` (repeatable), `--network <id-or-name>` (repeatable), `--allow-readdress`, `--allow-lockout-risk`, `--skip-client-aliases`, `--skip-port-forwards`, `--no-report`, `--report <path>`, `--help`
+**maintain:** `--dry-run`, `--prune` (delete live rules / undeclared SSIDs / undeclared networks with no active reservation / undeclared user firewall policies and custom zones), `--prune-reservations`, `--rule <id>`, `--only ssids`, `--only networks`, `--only firewall`, `--only reservations`, `--only ssids,networks`, `--only networks,firewall,ssids`, `--ssid <id-or-name>` (repeatable), `--network <id-or-name>` (repeatable), `--allow-readdress`, `--allow-lockout-risk`, `--skip-client-aliases`, `--skip-port-forwards`, `--no-report`, `--report <path>`, `--help`
 
 ## Related
 

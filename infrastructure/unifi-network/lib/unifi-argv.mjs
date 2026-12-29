@@ -25,6 +25,8 @@ export const UNIFI_MAINTAIN_USAGE = [
   "  --only ssids,networks   Apply networks first, then SSIDs",
   "  --only firewall         Apply declared firewall zones and policies only",
   "  --only networks,firewall,ssids  Apply networks, then firewall, then SSIDs",
+  "  --only reservations     Apply declared fixed-IP reservations only",
+  "  --prune-reservations    Clear undeclared reservations on networks with a non-empty reservations list",
   "  --allow-lockout-risk    Allow firewall changes that may block controller, DNS, or DHCP access",
   "  --ssid <id-or-name>     Limit SSID maintain to one id or exact name; repeatable",
   "  --network <id-or-name>  Limit network maintain to one id or exact name; repeatable",
@@ -70,6 +72,7 @@ const MAINTAIN_BOOL_FLAGS = new Set([
   "no-discord-notify",
   "allow-readdress",
   "allow-lockout-risk",
+  "prune-reservations",
   "help",
 ]);
 
@@ -152,11 +155,11 @@ export function parseUnifiMaintainArgv(argv) {
       .map((s) => s.trim())
       .filter(Boolean);
     if (!parts.length) {
-      parsed.errors.push("--only needs a section list (ssids, networks, firewall)");
+      parsed.errors.push("--only needs a section list (ssids, networks, firewall, reservations)");
     } else {
       for (const part of parts) {
-        if (part !== "ssids" && part !== "networks" && part !== "firewall") {
-          parsed.errors.push(`unknown section ${JSON.stringify(part)} (expected ssids, networks, firewall)`);
+        if (part !== "ssids" && part !== "networks" && part !== "firewall" && part !== "reservations") {
+          parsed.errors.push(`unknown section ${JSON.stringify(part)} (expected ssids, networks, firewall, reservations)`);
         }
       }
       only = new Set(parts);

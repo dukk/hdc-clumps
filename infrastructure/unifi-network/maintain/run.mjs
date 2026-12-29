@@ -27,11 +27,13 @@ import {
   localIpv4Addresses,
   ssidNetworkRefs,
 } from "hdc/package/unifi-networks-live.mjs";
-import { applyNetworkSync, planNetworkSync } from "hdc/package/unifi-networks.mjs";
+import { applyNetworkSync, liveNetworkView, planNetworkSync } from "hdc/package/unifi-networks.mjs";
+import { classicSetClientReservation } from "hdc/package/unifi-api.mjs";
+import { applyReservationSync, listReservations, mapClassicNetworks, planReservationSync } from "hdc/package/unifi-reservations.mjs";
 import { resolveControllerAddress } from "hdc/package/unifi-netaddr.mjs";
 import { createLiveFirewallApi, fetchFirewallOrdering } from "hdc/package/unifi-firewall-live.mjs";
 import { applyFirewallSync, assertNatWritable, planFirewallSync } from "hdc/package/unifi-firewall.mjs";
-import { networksContainingAddress, liveNetworkView } from "hdc/package/unifi-networks.mjs";
+import { networksContainingAddress } from "hdc/package/unifi-networks.mjs";
 import { createUnifiVaultAccess } from "hdc/package/vault-deps.mjs";
 import {
   createOperationReportContext,
@@ -108,6 +110,7 @@ async function main() {
   const flags = parseArgvFlags(argv);
   const ruleId = flagGet(flags, "rule");
   const prune = flags.prune === "1";
+  const pruneReservations = parsed.flags["prune-reservations"] === "1";
   const blockIp = flagGet(flags, "block");
   const unblockIp = flagGet(flags, "unblock");
   const pruneExpired = flags["prune-expired"] === "1";
@@ -165,10 +168,16 @@ async function main() {
     declaredFirewall.policyOrder.length > 0 ||
     Boolean(declaredFirewall.natDnsRedirect);
   const declaredNetworks = Array.isArray(ctx.config.networks) ? ctx.config.networks : [];
+  const reservationsDeclared = declaredNetworks.some((entry) => Array.isArray(entry.reservations));
+  const runReservations =
+    Boolean(only && only.has("reservations")) ||
+    pruneReservations ||
+    (!only && !networkFilters.length && !ssidFilters.length && reservationsDeclared);
   const runNetworks =
     Boolean(only && only.has("networks")) ||
     networkFilters.length > 0 ||
     (!only && !ssidFilters.length && declaredNetworks.length > 0);
+  const needReservationRead = runNetworks || runReservations || (prune && (!only || only.has("networks")));
   if ((Boolean(only && only.has("networks")) || networkFilters.length) && !declaredNetworks.length) {
     throw new Error("No networks[] entries in config");
   }
@@ -177,6 +186,28 @@ async function main() {
     Boolean(only && only.has("firewall")) ||
     (!only && !networkFilters.length && !ssidFilters.length && firewallDeclared);
   if (runFirewall) assertNatWritable(declaredFirewall);
+
+  /** @type {Record<string, unknown>[]} */
+  let classicUsersForReservations = [];
+  /** @type {Record<string, unknown>[]} */
+  let classicNetworksForReservations = [];
+  let reservationsReadable = false;
+  /** @type {ReturnType<typeof listReservations>} */
+  let liveReservations = [];
+  if (needReservationRead && !ipBlockMode && !ruleId) {
+    const networkApi = createLiveNetworkApi(ctx);
+    try {
+      classicNetworksForReservations = await networkApi.listClassicNetworks();
+      classicUsersForReservations = await networkApi.listClassicUsers();
+      liveReservations = listReservations(classicUsersForReservations, mapClassicNetworks(classicNetworksForReservations));
+      reservationsReadable = true;
+      log(`Reservations read: ${liveReservations.length} active`);
+    } catch (e) {
+      reservationsReadable = false;
+      log(`Reservations unreadable: ${e instanceof Error ? e.message : String(e)}`);
+      if (runReservations) throw e;
+    }
+  }
 
   if (runNetworks && !ipBlockMode && !ruleId) {
     log(
@@ -219,6 +250,8 @@ async function main() {
       prune: prune && !networkFilters.length,
       allowReaddress,
       networkFilters,
+      reservationsReadable,
+      reservations: liveReservations,
     });
     log(
       `Network plan: create=${plan.summary.create} update=${plan.summary.update} delete=${plan.summary.delete} unchanged=${plan.summary.unchanged}`,
@@ -241,6 +274,12 @@ async function main() {
     stdoutPayload.network_plan = plan.summary;
     stdoutPayload.network_results = networkResult.results;
     stdoutPayload.network_applied = networkResult.applied;
+    if (networkResult.ok && runReservations) {
+      classicNetworksForReservations = await networkApi.listClassicNetworks();
+      classicUsersForReservations = await networkApi.listClassicUsers();
+      liveReservations = listReservations(classicUsersForReservations, mapClassicNetworks(classicNetworksForReservations));
+      reservationsReadable = true;
+    }
     if (!networkResult.ok) {
       overallOk = false;
       pushWarning(reportCtx, "Network maintain stopped at the first failure");
@@ -262,6 +301,60 @@ async function main() {
     }
   } else if (Boolean(only && only.has("networks")) || networkFilters.length) {
     throw new Error("Network maintain cannot combine with --block/--unblock/--rule");
+  }
+
+  if (runReservations && !ipBlockMode && !ruleId) {
+    log(`Reservation maintain${only && only.has("reservations") ? " (--only reservations)" : ""}${pruneReservations ? " (prune-reservations)" : ""}`);
+    const reservationNetworkApi = createLiveNetworkApi(ctx);
+    const reservationLiveNetworks = (await fetchLiveNetworkDetails(reservationNetworkApi, log)).map((row) => liveNetworkView(row));
+    const reservationClients = knownClientAddresses(
+      await reservationNetworkApi.listClients(),
+      classicUsersForReservations,
+    );
+    const reservationPlan = planReservationSync({
+      declared: declaredNetworks,
+      users: classicUsersForReservations,
+      classicNetworks: classicNetworksForReservations,
+      clients: reservationClients,
+      liveNetworks: reservationLiveNetworks,
+      pruneReservations,
+      networkFilters,
+    });
+    for (const note of reservationPlan.notes) log(`NOTE: ${note}`);
+    const reservationApi = {
+      async putUser(body) {
+        return classicSetClientReservation(ctx.base, ctx.apiKey, ctx.classicSiteKey, body, ctx.rejectUnauthorized);
+      },
+      async listUsers() {
+        const networkApi = createLiveNetworkApi(ctx);
+        return networkApi.listClassicUsers();
+      },
+    };
+    const reservationResult = await applyReservationSync(reservationApi, reservationPlan, {
+      dryRun: reportCtx.dryRun,
+      log,
+    });
+    stdoutPayload.reservation_plan = reservationPlan.summary;
+    stdoutPayload.reservation_applied = reservationResult.applied;
+    if (!reservationResult.ok) {
+      log(reservationResult.error);
+      setOutcome(reportCtx, { ok: false, dryRun: reportCtx.dryRun, exitCode: 1 });
+      setStdoutPayload(reportCtx, stdoutPayload);
+      await runOperationReportTail({
+        ctx: reportCtx,
+        clumpRoot,
+        repoRoot: repoRoot(),
+        verb,
+        argv,
+        log,
+        ok: false,
+        payload: reportCtx.stdoutPayload,
+      });
+      process.exitCode = 1;
+      return;
+    }
+  } else if (Boolean(only && only.has("reservations")) || pruneReservations) {
+    throw new Error("Reservation maintain cannot combine with --block/--unblock/--rule");
   }
 
   if (Boolean(only && only.has("firewall")) && !firewallDeclared) {
@@ -637,6 +730,20 @@ async function main() {
     if (!aliasResult.ok) {
       overallOk = false;
       pushWarning(reportCtx, "One or more client alias renames failed");
+    }
+    if (!reportCtx.dryRun && Array.isArray(stdoutPayload.reservation_applied) && stdoutPayload.reservation_applied.length) {
+      const networkApi = createLiveNetworkApi(ctx);
+      const usersAfterAlias = await networkApi.listClassicUsers();
+      for (const label of stdoutPayload.reservation_applied) {
+        if (!String(label).startsWith("set reservation ")) continue;
+        const mac = String(label).split(" ").at(-1) ?? "";
+        const user = usersAfterAlias.find((row) => String(row.mac ?? "").toLowerCase() === mac);
+        if (!user || user.use_fixedip !== true) {
+          overallOk = false;
+          pushWarning(reportCtx, `Alias sync changed reservation state for ${mac}`);
+          log(`FAILED reservation ${mac} after alias sync`);
+        }
+      }
     }
     stdoutPayload.client_aliases = {
       summary: aliasPlan.summary,
