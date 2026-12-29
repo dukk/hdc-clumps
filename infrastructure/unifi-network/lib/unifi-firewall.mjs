@@ -147,6 +147,9 @@ function normalizePolicy(raw, index) {
     if (typeof row.allow_return_traffic !== "boolean") {
       throw new Error(`firewall.policies[${label}].allow_return_traffic must be a boolean`);
     }
+    if (policy.action === "block" || policy.action === "reject") {
+      throw new Error(`firewall.policies[${label}].allow_return_traffic is only valid on an allow rule`);
+    }
     policy.allow_return_traffic = row.allow_return_traffic;
   }
   if (row.source !== undefined) policy.source = normalizeEndpoint(row.source, `${label}.source`);
@@ -393,7 +396,22 @@ export function firewallPolicyWriteBody(live) {
   }
   if (body.source) body.source = endpointWriteBody(body.source);
   if (body.destination) body.destination = endpointWriteBody(body.destination);
+  if (body.action) body.action = actionWriteBody(body.action);
   return body;
+}
+
+/**
+ * ALLOW writes require allowReturnTraffic. BLOCK and REJECT accept only type.
+ * @param {unknown} action
+ */
+function actionWriteBody(action) {
+  if (!isObject(action)) return action;
+  const row = /** @type {Record<string, unknown>} */ (action);
+  const type = strField(row.type).toUpperCase();
+  if (type === "ALLOW") {
+    return { type: "ALLOW", allowReturnTraffic: row.allowReturnTraffic === true };
+  }
+  return { type };
 }
 
 /**
@@ -421,16 +439,25 @@ export function mergeDeclaredPolicy(live, declared, refs) {
   if (declared.name !== undefined) overlay.name = declared.name;
   if (declared.enabled !== undefined) overlay.enabled = declared.enabled;
   if (declared.logging !== undefined) overlay.loggingEnabled = declared.logging;
-  if (declared.connection_states !== undefined) overlay.connectionStateFilter = declared.connection_states;
+  if (declared.connection_states !== undefined && declared.connection_states !== null) {
+    overlay.connectionStateFilter = [...new Set(declared.connection_states)];
+  }
   if (declared.action !== undefined || declared.allow_return_traffic !== undefined) {
-    const current = isObject(live.action) ? /** @type {Record<string, unknown>} */ (cloneJson(live.action)) : { type: "ALLOW" };
-    const action = String(declared.action ?? current.type ?? "allow").toLowerCase();
+    const current = isObject(live.action) ? /** @type {Record<string, unknown>} */ (live.action) : { type: "ALLOW" };
+    const currentType = strField(current.type).toLowerCase() || "allow";
+    const action = String(declared.action ?? currentType).toLowerCase();
+    if (action !== "allow" && declared.allow_return_traffic !== undefined) {
+      throw new Error("allow_return_traffic is only valid on an allow rule");
+    }
     if (action === "allow") {
-      overlay.action = {
-        type: "ALLOW",
-        allowReturnTraffic:
-          declared.allow_return_traffic !== undefined ? declared.allow_return_traffic : current.allowReturnTraffic === true,
-      };
+      let allowReturn = declared.allow_return_traffic;
+      if (allowReturn === undefined) {
+        if (currentType === "allow" && typeof current.allowReturnTraffic === "boolean") allowReturn = current.allowReturnTraffic;
+        else {
+          throw new Error("Changing a policy to allow requires allow_return_traffic");
+        }
+      }
+      overlay.action = { type: "ALLOW", allowReturnTraffic: allowReturn };
     } else {
       overlay.action = { type: action.toUpperCase() };
     }
@@ -441,6 +468,7 @@ export function mergeDeclaredPolicy(live, declared, refs) {
     overlay.ipProtocolScope = protocolScope(declared, live.ipProtocolScope);
   }
   const merged = mergeDeclaredFields(live, overlay);
+  if (overlay.action) merged.action = overlay.action;
   if (declared.source !== undefined) merged.source = overlay.source;
   if (declared.destination !== undefined) merged.destination = overlay.destination;
   if (declared.protocol !== undefined || declared.ip_version !== undefined || declared.match_opposite !== undefined) {
@@ -662,11 +690,10 @@ function protocolScope(declared, liveScope) {
     if (protocol === "tcp_udp") {
       scope.protocolFilter = { type: "PRESET", preset: { name: "TCP_UDP" } };
     } else {
-      const names = { tcp: "TCP", udp: "UDP", icmp: "ICMP" };
       scope.protocolFilter = {
         type: "NAMED_PROTOCOL",
         matchOpposite,
-        protocol: { name: names[protocol] },
+        protocol: { name: protocolWriteName(protocol, ipVersion) },
       };
     }
   } else if (declared.protocol === null) {
@@ -679,6 +706,25 @@ function protocolScope(declared, liveScope) {
     }
   }
   return scope;
+}
+
+/**
+ * OpenAPI named-protocol maps: IPv4 uses ICMP, IPv6 uses ICMPV6, dual-stack has neither.
+ * Writes keep the uppercase names accepted by the live 11.1.65 controller.
+ * @param {string} protocol
+ * @param {string} ipVersion
+ */
+function protocolWriteName(protocol, ipVersion) {
+  if (protocol === "tcp") return "TCP";
+  if (protocol === "udp") return "UDP";
+  if (protocol === "icmp") {
+    if (ipVersion === "IPV6") return "ICMPV6";
+    if (ipVersion === "IPV4_AND_IPV6") {
+      throw new Error("protocol icmp is not valid for ip_version ipv4_and_ipv6");
+    }
+    return "ICMP";
+  }
+  throw new Error(`protocol ${JSON.stringify(protocol)} cannot be written`);
 }
 
 /**
@@ -887,15 +933,20 @@ export function planFirewallSync(opts) {
         declared,
         policyRefs,
       );
+      const body = firewallPolicyWriteBody(created);
+      assertFirewallPolicyWriteBody(body);
       policyCreates.push({
         declared,
-        body: firewallPolicyWriteBody(created),
+        body,
         enableAfterOrder: declared.action !== "allow" && declared.enabled !== false,
         view: policyView(created),
       });
       continue;
     }
     matchedPolicyIds.add(strField(live.id));
+    if (declared.allow_return_traffic !== undefined && policyView(live).action !== "allow" && declared.action !== "allow") {
+      throw new Error(`Policy ${strField(live.name) || strField(live.id)}: allow_return_traffic is only valid on an allow rule`);
+    }
     const merged = mergeDeclaredPolicy(live, declared, policyRefs);
     const changes = policyFieldChanges(live, merged, declared);
     if (isSystemFirewallItem(live)) {
@@ -905,11 +956,13 @@ export function planFirewallSync(opts) {
       policyUnchanged.push({ declared, live, merged, body: firewallPolicyWriteBody(live), changes: [] });
       continue;
     }
+    const body = firewallPolicyWriteBody(merged);
+    assertFirewallPolicyWriteBody(body);
     const item = {
       declared,
       live,
       merged,
-      body: firewallPolicyWriteBody(merged),
+      body,
       changes,
       widen: allowRuleWidened(live, merged, changes),
       omittedFilterWarnings: omittedFilterWarnings(live, declared),
@@ -1003,7 +1056,13 @@ function policyFieldChanges(live, merged, declared) {
   if (declared.name !== undefined) fields.push("name");
   if (declared.enabled !== undefined) fields.push("enabled");
   if (declared.action !== undefined) fields.push("action");
-  if (declared.allow_return_traffic !== undefined || declared.action !== undefined) fields.push("allow_return_traffic");
+  if (
+    (declared.allow_return_traffic !== undefined || declared.action !== undefined) &&
+    after.action === "allow" &&
+    before.action === "allow"
+  ) {
+    fields.push("allow_return_traffic");
+  }
   if (declared.logging !== undefined) fields.push("logging");
   if (declared.ip_version !== undefined) fields.push("ip_version");
   if (declared.protocol !== undefined || declared.match_opposite !== undefined) {
@@ -1035,7 +1094,7 @@ function policyCompareView(live) {
       protocol = preset.toUpperCase() === "TCP_UDP" ? "tcp_udp" : preset.toLowerCase();
     } else if (strField(filter.type) === "NAMED_PROTOCOL") {
       const name = isObject(filter.protocol) ? strField(/** @type {Record<string, unknown>} */ (filter.protocol).name) : "";
-      protocol = name.toLowerCase();
+      protocol = name.toLowerCase() === "icmpv6" ? "icmp" : name.toLowerCase();
       protocolMatch = filter.matchOpposite === true ? "true" : filter.matchOpposite === false ? "false" : "";
     } else {
       protocol = strField(filter.type).toLowerCase();
@@ -1576,6 +1635,9 @@ export async function applyFirewallSync(api, plan, opts) {
   };
 
   try {
+    for (const item of [...plan.policyCreates, ...plan.policyUpdates]) {
+      assertFirewallPolicyWriteBody(item.body);
+    }
     for (const item of plan.zoneCreates) {
       await run(`create zone ${item.declared.name}`, () => api.createZone(item.body));
     }
@@ -1587,6 +1649,7 @@ export async function applyFirewallSync(api, plan, opts) {
       for (const line of formatFieldChanges(item.changes)) log(line);
       if (item.widen) log("WARN widen: this change widens an enabled allow rule");
       await run(`update policy ${strField(item.live.id)}`, async () => {
+        assertFirewallPolicyWriteBody(item.body);
         await api.updatePolicy(strField(item.live.id), item.body);
         const back = await api.getPolicy(strField(item.live.id));
         assertPolicyReadback(item.live, back, item.declared, await api.listZones(), plan.networks ?? []);
@@ -1600,7 +1663,9 @@ export async function applyFirewallSync(api, plan, opts) {
         log(line);
       }
       await run(`create allow policy ${item.declared.name}`, async () => {
-        const created = await api.createPolicy(await resolvePendingZones(api, item.body));
+        const payload = await resolvePendingZones(api, item.body);
+        assertFirewallPolicyWriteBody(payload);
+        const created = await api.createPolicy(payload);
         let id = strField(created && typeof created === "object" ? created.id : "");
         if (!id) {
           const hits = (await api.listPolicies()).filter(
@@ -1615,7 +1680,9 @@ export async function applyFirewallSync(api, plan, opts) {
     }
     for (const item of plan.policyCreates.filter((p) => p.declared.action !== "allow")) {
       await run(`create disabled ${item.declared.action} policy ${item.declared.name}`, async () => {
-        const created = await api.createPolicy({ ...(await resolvePendingZones(api, item.body)), enabled: false });
+        const payload = { ...(await resolvePendingZones(api, item.body)), enabled: false };
+        assertFirewallPolicyWriteBody(payload);
+        const created = await api.createPolicy(payload);
         const id = strField(created && typeof created === "object" ? created.id : "");
         if (!id) throw new Error(`created policy ${item.declared.name} returned no id`);
         const back = await api.getPolicy(id);
@@ -1645,7 +1712,9 @@ export async function applyFirewallSync(api, plan, opts) {
       await run(`enable policy ${item.declared.name}`, async () => {
         const live = (await api.listPolicies()).find((p) => isUserFirewallPolicy(p) && strField(p.name) === item.declared.name);
         if (!live) throw new Error(`created policy ${item.declared.name} was not found for enable`);
-        await api.updatePolicy(strField(live.id), { ...firewallPolicyWriteBody(live), enabled: true });
+        const enableBody = { ...firewallPolicyWriteBody(live), enabled: true };
+        assertFirewallPolicyWriteBody(enableBody);
+        await api.updatePolicy(strField(live.id), enableBody);
         const back = await api.getPolicy(strField(live.id));
         assertPolicyReadback(live, back, { ...item.declared, enabled: true }, await api.listZones(), plan.networks ?? []);
       });
@@ -1731,7 +1800,11 @@ function assertPolicyReadback(before, after, declared, zones = [], networks = []
   if (declared.name !== undefined && view.name !== declared.name) throw new Error("readback mismatch: name");
   if (declared.enabled !== undefined && view.enabled !== declared.enabled) throw new Error("readback mismatch: enabled");
   if (declared.action !== undefined && view.action !== declared.action) throw new Error("readback mismatch: action");
-  if (declared.allow_return_traffic !== undefined && view.allow_return_traffic !== declared.allow_return_traffic) {
+  if (
+    declared.allow_return_traffic !== undefined &&
+    view.action === "allow" &&
+    view.allow_return_traffic !== declared.allow_return_traffic
+  ) {
     throw new Error("readback mismatch: allow_return_traffic");
   }
   if (declared.logging !== undefined && view.logging !== declared.logging) throw new Error("readback mismatch: logging");
@@ -1783,6 +1856,260 @@ function assertEndpointReadback(side, liveEndpoint, declared, refs) {
   const expected = endpointBody(declared, refs, liveEndpoint);
   if (canonicalEndpointFilter(live) !== canonicalEndpointFilter(expected)) {
     throw new Error(`readback mismatch: ${side} filter`);
+  }
+}
+
+const POLICY_WRITE_KEY_SET = new Set(POLICY_WRITE_KEYS);
+const CONNECTION_STATES = new Set(["NEW", "INVALID", "ESTABLISHED", "RELATED"]);
+const IPV4_PROTOCOLS = new Set(["TCP", "UDP", "ICMP"]);
+const IPV6_PROTOCOLS = new Set(["TCP", "UDP", "ICMPV6"]);
+const DUAL_PROTOCOLS = new Set(["TCP", "UDP"]);
+
+/**
+ * Reject a policy write body the UniFi 11.1.65 create/update schema would refuse.
+ * Unknown properties are rejected per action, filter, port, IP, protocol, and scope variant.
+ * @param {unknown} body
+ */
+export function assertFirewallPolicyWriteBody(body) {
+  if (!isObject(body)) throw new Error("Firewall policy write body must be an object");
+  const row = /** @type {Record<string, unknown>} */ (body);
+  for (const key of Object.keys(row)) {
+    if (!POLICY_WRITE_KEY_SET.has(key)) throw new Error(`Unknown request body property '$.${key}'`);
+  }
+  for (const key of ["action", "destination", "enabled", "ipProtocolScope", "loggingEnabled", "name", "source"]) {
+    if (row[key] === undefined) throw new Error(`Firewall policy write body is missing ${key}`);
+  }
+  assertActionBody(row.action);
+  assertEndpointWrite(row.source, "source");
+  assertEndpointWrite(row.destination, "destination");
+  assertIpScope(row.ipProtocolScope);
+  if (row.connectionStateFilter !== undefined) assertConnectionStates(row.connectionStateFilter);
+  if (typeof row.enabled !== "boolean") throw new Error("Firewall policy enabled must be a boolean");
+  if (typeof row.loggingEnabled !== "boolean") throw new Error("Firewall policy loggingEnabled must be a boolean");
+  if (!strField(row.name)) throw new Error("Firewall policy name must be a non-empty string");
+}
+
+/**
+ * @param {Record<string, unknown>} row
+ * @param {Set<string>} allowed
+ * @param {string} label
+ */
+function rejectUnknown(row, allowed, label) {
+  for (const key of Object.keys(row)) {
+    if (!allowed.has(key)) throw new Error(`Unknown request body property '$.${label}.${key}'`);
+  }
+}
+
+/**
+ * @param {unknown} action
+ */
+function assertActionBody(action) {
+  if (!isObject(action)) throw new Error("Firewall policy action must be an object");
+  const row = /** @type {Record<string, unknown>} */ (action);
+  const type = strField(row.type).toUpperCase();
+  if (type === "ALLOW") {
+    rejectUnknown(row, new Set(["type", "allowReturnTraffic"]), "action");
+    if (typeof row.allowReturnTraffic !== "boolean") {
+      throw new Error("ALLOW requires allowReturnTraffic");
+    }
+    return;
+  }
+  if (type === "BLOCK" || type === "REJECT") {
+    rejectUnknown(row, new Set(["type"]), "action");
+    return;
+  }
+  throw new Error(`Firewall policy action type ${JSON.stringify(row.type)} is not understood`);
+}
+
+/**
+ * @param {unknown} endpoint
+ * @param {string} side
+ */
+function assertEndpointWrite(endpoint, side) {
+  if (!isObject(endpoint)) throw new Error(`Firewall policy ${side} must be an object`);
+  const row = /** @type {Record<string, unknown>} */ (endpoint);
+  rejectUnknown(row, new Set(["zoneId", "trafficFilter"]), side);
+  const zoneId = strField(row.zoneId);
+  if (!zoneId) throw new Error(`Firewall policy ${side}.zoneId is required`);
+  if (row.trafficFilter !== undefined) assertTrafficFilterWrite(row.trafficFilter, side);
+}
+
+/**
+ * @param {unknown} filter
+ * @param {string} side
+ */
+function assertTrafficFilterWrite(filter, side) {
+  if (!isObject(filter)) throw new Error(`Firewall policy ${side} traffic filter must be an object`);
+  const row = /** @type {Record<string, unknown>} */ (filter);
+  const type = strField(row.type);
+  if (type === "PORT") {
+    rejectUnknown(row, new Set(["type", "portFilter"]), `${side}.trafficFilter`);
+    assertPortFilterWrite(row.portFilter, `${side}.trafficFilter.portFilter`);
+    return;
+  }
+  if (type === "IP_ADDRESS") {
+    const allowed = side === "source"
+      ? new Set(["type", "ipAddressFilter", "portFilter", "macAddressFilter"])
+      : new Set(["type", "ipAddressFilter", "portFilter"]);
+    rejectUnknown(row, allowed, `${side}.trafficFilter`);
+    assertIpFilterWrite(row.ipAddressFilter, `${side}.trafficFilter.ipAddressFilter`);
+    if (row.portFilter !== undefined) assertPortFilterWrite(row.portFilter, `${side}.trafficFilter.portFilter`);
+    return;
+  }
+  if (type === "NETWORK") {
+    const allowed = side === "source"
+      ? new Set(["type", "networkFilter", "portFilter", "macAddressFilter"])
+      : new Set(["type", "networkFilter", "portFilter"]);
+    rejectUnknown(row, allowed, `${side}.trafficFilter`);
+    assertNetworkFilterWrite(row.networkFilter, `${side}.trafficFilter.networkFilter`);
+    if (row.portFilter !== undefined) assertPortFilterWrite(row.portFilter, `${side}.trafficFilter.portFilter`);
+    return;
+  }
+  throw new Error(`Firewall policy ${side} traffic filter type ${JSON.stringify(type)} is not a supported write shape`);
+}
+
+/**
+ * @param {unknown} filter
+ * @param {string} label
+ */
+function assertPortFilterWrite(filter, label) {
+  if (!isObject(filter)) throw new Error(`${label} must be an object`);
+  const row = /** @type {Record<string, unknown>} */ (filter);
+  if (strField(row.type) !== "PORTS") throw new Error(`${label} type must be PORTS`);
+  rejectUnknown(row, new Set(["type", "matchOpposite", "items"]), label);
+  if (typeof row.matchOpposite !== "boolean") throw new Error(`${label}.matchOpposite is required`);
+  if (!Array.isArray(row.items) || !row.items.length) throw new Error(`${label}.items must be a non-empty array`);
+  for (const item of row.items) assertPortItemWrite(item, label);
+}
+
+/**
+ * @param {unknown} item
+ * @param {string} label
+ */
+function assertPortItemWrite(item, label) {
+  if (!isObject(item)) throw new Error(`${label} item must be an object`);
+  const row = /** @type {Record<string, unknown>} */ (item);
+  const type = strField(row.type);
+  if (type === "PORT_NUMBER") {
+    rejectUnknown(row, new Set(["type", "value"]), `${label}.items`);
+    if (!Number.isInteger(row.value)) throw new Error(`${label} PORT_NUMBER value must be an integer`);
+    return;
+  }
+  if (type === "PORT_NUMBER_RANGE") {
+    rejectUnknown(row, new Set(["type", "start", "stop"]), `${label}.items`);
+    if (!Number.isInteger(row.start) || !Number.isInteger(row.stop)) {
+      throw new Error(`${label} PORT_NUMBER_RANGE start and stop must be integers`);
+    }
+    return;
+  }
+  throw new Error(`${label} port item type ${JSON.stringify(type)} is not understood`);
+}
+
+/**
+ * @param {unknown} filter
+ * @param {string} label
+ */
+function assertIpFilterWrite(filter, label) {
+  if (!isObject(filter)) throw new Error(`${label} must be an object`);
+  const row = /** @type {Record<string, unknown>} */ (filter);
+  if (strField(row.type) !== "IP_ADDRESSES") throw new Error(`${label} type must be IP_ADDRESSES`);
+  rejectUnknown(row, new Set(["type", "matchOpposite", "items"]), label);
+  if (typeof row.matchOpposite !== "boolean") throw new Error(`${label}.matchOpposite is required`);
+  if (!Array.isArray(row.items) || !row.items.length) throw new Error(`${label}.items must be a non-empty array`);
+  for (const item of row.items) assertIpItemWrite(item, label);
+}
+
+/**
+ * @param {unknown} item
+ * @param {string} label
+ */
+function assertIpItemWrite(item, label) {
+  if (!isObject(item)) throw new Error(`${label} item must be an object`);
+  const row = /** @type {Record<string, unknown>} */ (item);
+  const type = strField(row.type);
+  if (type === "IP_ADDRESS" || type === "SUBNET") {
+    rejectUnknown(row, new Set(["type", "value"]), `${label}.items`);
+    if (!strField(row.value)) throw new Error(`${label} ${type} value is required`);
+    return;
+  }
+  if (type === "IP_ADDRESS_RANGE") {
+    rejectUnknown(row, new Set(["type", "start", "stop"]), `${label}.items`);
+    if (!strField(row.start) || !strField(row.stop)) throw new Error(`${label} IP_ADDRESS_RANGE start and stop are required`);
+    return;
+  }
+  throw new Error(`${label} IP item type ${JSON.stringify(type)} is not understood`);
+}
+
+/**
+ * @param {unknown} filter
+ * @param {string} label
+ */
+function assertNetworkFilterWrite(filter, label) {
+  if (!isObject(filter)) throw new Error(`${label} must be an object`);
+  const row = /** @type {Record<string, unknown>} */ (filter);
+  rejectUnknown(row, new Set(["matchOpposite", "networkIds"]), label);
+  if (typeof row.matchOpposite !== "boolean") throw new Error(`${label}.matchOpposite is required`);
+  if (!Array.isArray(row.networkIds) || !row.networkIds.length) throw new Error(`${label}.networkIds must be a non-empty array`);
+}
+
+/**
+ * @param {unknown} scope
+ */
+function assertIpScope(scope) {
+  if (!isObject(scope)) throw new Error("Firewall policy ipProtocolScope must be an object");
+  const row = /** @type {Record<string, unknown>} */ (scope);
+  rejectUnknown(row, new Set(["ipVersion", "protocolFilter"]), "ipProtocolScope");
+  const version = strField(row.ipVersion);
+  if (version !== "IPV4" && version !== "IPV6" && version !== "IPV4_AND_IPV6") {
+    throw new Error(`Firewall policy ipVersion ${JSON.stringify(row.ipVersion)} is not understood`);
+  }
+  if (row.protocolFilter !== undefined) assertProtocolFilterWrite(row.protocolFilter, version);
+}
+
+/**
+ * @param {unknown} filter
+ * @param {string} version
+ */
+function assertProtocolFilterWrite(filter, version) {
+  if (!isObject(filter)) throw new Error("Firewall policy protocolFilter must be an object");
+  const row = /** @type {Record<string, unknown>} */ (filter);
+  const type = strField(row.type);
+  if (type === "PRESET") {
+    rejectUnknown(row, new Set(["type", "preset"]), "ipProtocolScope.protocolFilter");
+    if (!isObject(row.preset)) throw new Error("Firewall policy protocol preset must be an object");
+    const preset = /** @type {Record<string, unknown>} */ (row.preset);
+    rejectUnknown(preset, new Set(["name"]), "ipProtocolScope.protocolFilter.preset");
+    if (strField(preset.name) !== "TCP_UDP") throw new Error("Firewall policy protocol preset must be TCP_UDP");
+    return;
+  }
+  if (type === "NAMED_PROTOCOL") {
+    rejectUnknown(row, new Set(["type", "matchOpposite", "protocol"]), "ipProtocolScope.protocolFilter");
+    if (typeof row.matchOpposite !== "boolean") throw new Error("Firewall policy protocol matchOpposite is required");
+    if (!isObject(row.protocol)) throw new Error("Firewall policy protocol must be an object");
+    const protocol = /** @type {Record<string, unknown>} */ (row.protocol);
+    const name = strField(protocol.name).toUpperCase();
+    const allowed = version === "IPV6" ? IPV6_PROTOCOLS : version === "IPV4_AND_IPV6" ? DUAL_PROTOCOLS : IPV4_PROTOCOLS;
+    const protocolKeys = name === "ICMP" || name === "ICMPV6" ? new Set(["name", "typenameFilter"]) : new Set(["name"]);
+    rejectUnknown(protocol, protocolKeys, "ipProtocolScope.protocolFilter.protocol");
+    if (!allowed.has(name)) {
+      throw new Error(`Protocol ${JSON.stringify(protocol.name)} is not valid for ipVersion ${version}`);
+    }
+    return;
+  }
+  throw new Error(`Firewall policy protocol filter type ${JSON.stringify(type)} is not understood`);
+}
+
+/**
+ * @param {unknown} states
+ */
+function assertConnectionStates(states) {
+  if (!Array.isArray(states) || !states.length) throw new Error("connectionStateFilter must be a non-empty array");
+  const seen = new Set();
+  for (const state of states) {
+    const value = strField(state);
+    if (!CONNECTION_STATES.has(value)) throw new Error(`connectionStateFilter has unknown state ${JSON.stringify(state)}`);
+    if (seen.has(value)) throw new Error("connectionStateFilter items must be unique");
+    seen.add(value);
   }
 }
 

@@ -4,6 +4,7 @@ import { parseUnifiMaintainArgv } from "./unifi-argv.mjs";
 import { normalizeFirewallConfig } from "./unifi-firewall.mjs";
 import {
   applyFirewallSync,
+  assertFirewallPolicyWriteBody,
   assertNatWritable,
   planFirewallSync,
   reorderPreservingUndeclared,
@@ -120,6 +121,7 @@ function createMockApi(initial) {
       zones.delete(id);
     },
     async createPolicy(payload) {
+      assertFirewallPolicyWriteBody(payload);
       calls.push({ method: "createPolicy", payload: structuredClone(payload) });
       if (this.failOn === "createPolicy" && calls.filter((c) => c.method === "createPolicy").length > 1) {
         throw new Error("create failed");
@@ -129,6 +131,7 @@ function createMockApi(initial) {
       return policies.get(id);
     },
     async updatePolicy(id, payload) {
+      assertFirewallPolicyWriteBody(payload);
       calls.push({ method: "updatePolicy", id, payload: structuredClone(payload) });
       policies.set(id, { ...policies.get(id), ...structuredClone(payload), id });
     },

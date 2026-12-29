@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { integrationPaginatedGetComplete } from "./unifi-api.mjs";
 import {
   applyFirewallSync,
+  assertFirewallPolicyWriteBody,
   firewallPolicyWriteBody,
   normalizeFirewallConfig,
   planFirewallSync,
@@ -15,6 +16,7 @@ const ZONE_VPN = "22222222-2222-4222-8222-222222222223";
 const ZONE_EXTERNAL = "22222222-2222-4222-8222-222222222224";
 const ZONE_DMZ = "22222222-2222-4222-8222-222222222225";
 const ZONE_LAB = "33333333-3333-4333-8333-333333333333";
+const ZONE_HOTSPOT = "33333333-3333-4333-8333-333333333334";
 const NET_CTRL = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const NET_LAB = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
 const NET_HDC = "cccccccc-dddd-4eee-8fff-000000000001";
@@ -41,6 +43,7 @@ function zones() {
     zone({ id: ZONE_EXTERNAL, name: "External", networkIds: [], metadata: { origin: "SYSTEM_DEFINED", configurable: false } }),
     zone({ id: ZONE_DMZ, name: "Dmz", networkIds: [], metadata: { origin: "SYSTEM_DEFINED", configurable: true } }),
     zone({ id: ZONE_LAB, name: "Lab", networkIds: [NET_LAB, NET_HDC], metadata: { origin: "USER_DEFINED" } }),
+    zone({ id: ZONE_HOTSPOT, name: "Hotspot", networkIds: [], metadata: { origin: "SYSTEM_DEFINED", configurable: true } }),
   ];
 }
 
@@ -202,9 +205,7 @@ function createStrictApi(initial) {
   const ordering = structuredClone(initial.ordering ?? {});
   let next = 1;
   const rejectBody = (payload) => {
-    for (const key of Object.keys(payload)) {
-      if (!WRITE_KEYS.has(key)) throw new Error(`unknown or read-only field ${key}`);
-    }
+    assertFirewallPolicyWriteBody(payload);
   };
   return {
     calls,
@@ -750,7 +751,7 @@ describe("firewall samples", () => {
 
     for (const patch of [
       { enabled: true },
-      { action: "block" },
+      { action: "block", allow_return_traffic: undefined },
       { allow_return_traffic: true },
       { logging: true },
       { ip_version: "ipv6" },
@@ -873,4 +874,167 @@ describe("firewall samples", () => {
     await applyFirewallSync(api, second, { dryRun: false, log: () => {} });
     expect(writes(api)).toHaveLength(writesAfterFirst);
   });
+
+  it("plans nothing for the probe after the source IP and UDP edits", () => {
+    const live = editedProbeFixture();
+    const planned = plan({
+      firewall: { policies: [editedProbeConfig()], policy_order: ["hdc-firewall-probe"] },
+      policies: [live],
+      ordering: { [`${ZONE_INTERNAL}|${ZONE_INTERNAL}`]: { beforeSystemDefined: [live.id], afterSystemDefined: [] } },
+    });
+    expect(planned.policyUpdates).toHaveLength(0);
+    expect(planned.policyCreates).toHaveLength(0);
+  });
+
+  it("writes a block body without allowReturnTraffic and refuses that field on block or reject", async () => {
+    expect(() =>
+      normalizeFirewallConfig({
+        policies: [{
+          name: "hdc-firewall-probe-block",
+          action: "block",
+          allow_return_traffic: false,
+          source: { zone: "Internal" },
+          destination: { zone: "Hotspot" },
+        }],
+      }),
+    ).toThrow(/only valid on an allow rule/);
+    const planned = plan({
+      firewall: {
+        policies: [{
+          name: "hdc-firewall-probe-block",
+          enabled: false,
+          action: "block",
+          source: { zone: "Internal" },
+          destination: { zone: "Hotspot", ports: [{ start: 14330, stop: 14335 }] },
+          protocol: "tcp",
+          ip_version: "ipv4",
+          logging: false,
+          create: true,
+        }],
+      },
+    });
+    expect(planned.policyCreates[0].body.action).toEqual({ type: "BLOCK" });
+    expect(planned.policyCreates[0].body.action.allowReturnTraffic).toBeUndefined();
+    const api = createStrictApi({ zones: zones(), policies: [], ordering: {} });
+    const dry = await applyFirewallSync(api, planned, { dryRun: true, log: () => {} });
+    expect(dry.ok).toBe(true);
+    expect(writes(api)).toEqual([]);
+
+    const liveBlock = probeFixture();
+    liveBlock.action = { type: "BLOCK" };
+    expect(() =>
+      plan({
+        firewall: { policies: [{ name: "hdc-firewall-probe", allow_return_traffic: true }] },
+        policies: [liveBlock],
+        ordering: { [`${ZONE_INTERNAL}|${ZONE_INTERNAL}`]: { beforeSystemDefined: [liveBlock.id], afterSystemDefined: [] } },
+      }),
+    ).toThrow(/only valid on an allow rule/);
+    expect(() =>
+      plan({
+        firewall: { policies: [{ name: "hdc-firewall-probe", action: "allow" }] },
+        policies: [liveBlock],
+        ordering: { [`${ZONE_INTERNAL}|${ZONE_INTERNAL}`]: { beforeSystemDefined: [liveBlock.id], afterSystemDefined: [] } },
+      }),
+    ).toThrow(/requires allow_return_traffic/);
+
+    const toBlock = plan({
+      firewall: { policies: [{ ...probeConfig(), action: "block", allow_return_traffic: undefined }] },
+      policies: [probeFixture()],
+      ordering: { [`${ZONE_INTERNAL}|${ZONE_INTERNAL}`]: { beforeSystemDefined: [probeFixture().id], afterSystemDefined: [] } },
+    });
+    expect(toBlock.policyUpdates[0].body.action).toEqual({ type: "BLOCK" });
+
+    const bad = structuredClone(planned);
+    bad.policyCreates[0].body.action.allowReturnTraffic = false;
+    const dryBad = await applyFirewallSync(createStrictApi({ zones: zones(), policies: [] }), bad, { dryRun: true, log: () => {} });
+    expect(dryBad.ok).toBe(false);
+    expect(dryBad.error).toMatch(/allowReturnTraffic/);
+  });
+
+  it("accepts every supported create and update shape and rejects read-only write fields", async () => {
+    const shapes = [
+      { name: "single-port", action: "allow", allow_return_traffic: false, source: { zone: "Lab" }, destination: { zone: "Internal", port: 443 }, protocol: "tcp", ip_version: "ipv4", create: true },
+      { name: "single-ip", action: "allow", allow_return_traffic: false, source: { zone: "Lab", ip: "192.0.2.10" }, destination: { zone: "Internal" }, protocol: "udp", ip_version: "ipv4", create: true },
+      { name: "subnet", action: "allow", allow_return_traffic: false, source: { zone: "Lab", subnet: "198.51.100.0/24" }, destination: { zone: "Internal" }, protocol: "tcp", create: true },
+      { name: "network", action: "allow", allow_return_traffic: false, source: { zone: "Lab", network: "lan-example" }, destination: { zone: "Gateway" }, protocol: "tcp_udp", create: true },
+      { name: "states", action: "reject", source: { zone: "Lab" }, destination: { zone: "Internal" }, connection_states: ["NEW", "RELATED"], protocol: "tcp", create: true },
+      { name: "ipv6", action: "allow", allow_return_traffic: false, source: { zone: "Lab" }, destination: { zone: "Internal" }, protocol: "icmp", ip_version: "ipv6", create: true },
+      { name: "dual", action: "allow", allow_return_traffic: false, source: { zone: "Lab" }, destination: { zone: "Internal" }, protocol: "tcp", ip_version: "ipv4_and_ipv6", create: true },
+    ];
+    for (const shape of shapes) {
+      const planned = plan({ firewall: { policies: [shape] } });
+      expect(() => assertFirewallPolicyWriteBody(planned.policyCreates[0].body), shape.name).not.toThrow();
+      if (shape.name === "ipv6") {
+        expect(planned.policyCreates[0].body.ipProtocolScope.protocolFilter.protocol.name).toBe("ICMPV6");
+      }
+    }
+    expect(() =>
+      plan({
+        firewall: {
+          policies: [{
+            name: "dual-icmp",
+            action: "allow",
+            source: { zone: "Lab" },
+            destination: { zone: "Internal" },
+            protocol: "icmp",
+            ip_version: "ipv4_and_ipv6",
+            create: true,
+          }],
+        },
+      }),
+    ).toThrow(/ipv4_and_ipv6/);
+
+    const live = probeFixture();
+    const cleared = plan({
+      firewall: { policies: [{ ...probeConfig(), protocol: null }] },
+      policies: [live],
+      ordering: { [`${ZONE_INTERNAL}|${ZONE_INTERNAL}`]: { beforeSystemDefined: [live.id], afterSystemDefined: [] } },
+    });
+    expect(cleared.policyUpdates[0].body.ipProtocolScope.protocolFilter).toBeUndefined();
+    assertFirewallPolicyWriteBody(cleared.policyUpdates[0].body);
+    expect(() => assertFirewallPolicyWriteBody({ ...cleared.policyUpdates[0].body, id: live.id })).toThrow(/Unknown request body property '\$\.id'/);
+    expect(() => assertFirewallPolicyWriteBody({ ...cleared.policyUpdates[0].body, index: 1 })).toThrow(/index/);
+    expect(() => assertFirewallPolicyWriteBody({ ...cleared.policyUpdates[0].body, metadata: { origin: "USER_DEFINED" } })).toThrow(/metadata/);
+
+    const api = createStrictApi({
+      zones: zones(),
+      policies: [systemPolicy()],
+      ordering: {},
+    });
+    for (const shape of shapes.filter((row) => row.action === "allow")) {
+      const planned = plan({
+        firewall: { policies: [shape] },
+        policies: await api.listPolicies(),
+        ordering: api.ordering,
+        zones: await api.listZones(),
+      });
+      const result = await applyFirewallSync(api, planned, { dryRun: false, log: () => {} });
+      expect(result.ok, shape.name + " " + result.error).toBe(true);
+    }
+  });
 });
+
+function editedProbeFixture() {
+  const live = probeFixture();
+  live.source = {
+    zoneId: ZONE_INTERNAL,
+    trafficFilter: {
+      type: "IP_ADDRESS",
+      ipAddressFilter: {
+        type: "IP_ADDRESSES",
+        matchOpposite: false,
+        items: [{ type: "IP_ADDRESS", value: "192.0.2.10" }],
+      },
+    },
+  };
+  live.ipProtocolScope.protocolFilter.protocol.name = "UDP";
+  return live;
+}
+
+function editedProbeConfig() {
+  return {
+    ...probeConfig(),
+    source: { zone: "Internal", ip: "192.0.2.10" },
+    protocol: "udp",
+  };
+}
