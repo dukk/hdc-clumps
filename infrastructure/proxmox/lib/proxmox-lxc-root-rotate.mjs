@@ -293,11 +293,11 @@ print("locked" if still_locked else "unlocked")
  * @param {string} [stdinText]
  */
 const MATCH_SCRIPT = `python3 -c '
-import crypt, sys
+import crypt, os, sys
 password = sys.stdin.read()
 if password.endswith("\\n"):
     password = password[:-1]
-line = next((l for l in open("/etc/shadow") if l.startswith("root:")), "")
+line = next((l for l in open(os.environ.get("HDC_SHADOW_PATH", "/etc/shadow")) if l.startswith("root:")), "")
 h = line.split(":")[1] if line else ""
 if h == "":
     print("empty")
@@ -319,6 +319,34 @@ function guestPasswordMatches(ssh, vmid, password) {
   if (word === "match") return true;
   if (word === "differ") return false;
   return null;
+}
+
+/**
+ * Read a stopped guest hash by mounting, then always unmount. Does not start the guest.
+ * @param {{ user: string; host: string }} ssh
+ * @param {number} vmid
+ * @param {string} password
+ * @param {(line: string) => void} log
+ */
+function stoppedGuestPasswordMatches(ssh, vmid, password, log) {
+  const status = sshWithStdin(ssh, `pct status ${vmid}`);
+  if (!String(status.stdout).includes("stopped")) return null;
+  const mount = sshWithStdin(ssh, `pct mount ${vmid}`);
+  if (mount.status !== 0) return null;
+  const mountRoot = String(mount.stdout).trim().split(/\s+/).pop();
+  try {
+    const script = `HDC_SHADOW_PATH=${shellQuote(`${mountRoot}/etc/shadow`)} ${MATCH_SCRIPT}`;
+    const r = sshWithStdin(ssh, script, password);
+    const word = String(r.stdout ?? "").trim();
+    if (word === "match") return true;
+    if (word === "differ") return false;
+    return null;
+  } finally {
+    const unmount = sshWithStdin(ssh, `pct unmount ${vmid}`);
+    if (unmount.status !== 0) {
+      log(`UNMOUNT FAILED for CT ${vmid}. Recovery: pct unmount ${vmid}`);
+    }
+  }
 }
 
 /**
@@ -473,6 +501,8 @@ export async function maybeRunLxcRootRotate(argv, clumpRoot, deps = {}) {
       vaultEqualsGuest = await deps.guestMatchesPassword(vaultRead.value);
     } else if (running) {
       vaultEqualsGuest = guestPasswordMatches(ssh, identity.vmid, vaultRead.value);
+    } else if (!dryRun) {
+      vaultEqualsGuest = stoppedGuestPasswordMatches(ssh, identity.vmid, vaultRead.value, log);
     }
   }
 
