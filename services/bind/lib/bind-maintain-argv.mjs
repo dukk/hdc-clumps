@@ -3,7 +3,7 @@
  * Unknown flags fail before any host call. Full maintain --dry-run is refused.
  */
 
-export const BIND_MAINTAIN_ONLY_VALUES = Object.freeze(["record"]);
+export const BIND_MAINTAIN_ONLY_VALUES = Object.freeze(["record", "tsig"]);
 
 const VALUE_FLAGS = new Set([
   "instance",
@@ -13,6 +13,7 @@ const VALUE_FLAGS = new Set([
   "only",
   "zone",
   "name",
+  "phase",
   "clamav-profile",
   "clamav_profile",
 ]);
@@ -20,6 +21,8 @@ const VALUE_FLAGS = new Set([
 const BOOLEAN_FLAGS = new Set([
   "dry-run",
   "dry_run",
+  "acme-updated",
+  "acme_updated",
   "skip-guest-agent",
   "skip_guest_agent",
   "skip-apt",
@@ -72,7 +75,10 @@ export const BIND_MAINTAIN_USAGE = [
   "                               Update one DNS owner on the live primary.",
   "                               Skips options, dnscrypt, other zones, log purge,",
   "                               guest agent, disk resize, guest setup, and passwords.",
-  "  --dry-run                    With --only record, print the owner diff and write nothing.",
+  "  --only tsig [--phase prepare|retire] [--acme-updated]",
+  "                               Rotate the BIND TSIG key. Default phase is prepare.",
+  "                               retire requires --acme-updated.",
+  "  --dry-run                    With --only record or --only tsig, print the plan and write nothing.",
   "                               Without --only, maintain exits before any host call.",
   "  --instance <letter>          Limit full maintain to one instance",
   "  --skip-guest-agent           Skip QEMU guest agent ensure",
@@ -86,7 +92,7 @@ export const BIND_MAINTAIN_USAGE = [
 ].join("\n");
 
 export const FULL_MAINTAIN_DRY_RUN_REFUSAL =
-  "--dry-run writes nothing only with --only record --zone <zone> --name <owner>. A full maintain rewrites every zone, named options, and dnscrypt-proxy, then runs guest setup that resets passwords.";
+  "--dry-run writes nothing only with --only record --zone <zone> --name <owner>, or with --only tsig. A full maintain rewrites every zone, named options, and dnscrypt-proxy, then runs guest setup that resets passwords.";
 
 /**
  * @param {string[]} argv
@@ -139,12 +145,15 @@ export function parseBindMaintainArgv(argv) {
   const dryRun = flags["dry-run"] !== undefined || flags.dry_run !== undefined;
   const onlyRaw = flags.only;
   let onlyRecord = false;
+  let onlyTsig = false;
   if (onlyRaw !== undefined) {
     const only = String(onlyRaw).trim().toLowerCase();
     if (!BIND_MAINTAIN_ONLY_VALUES.includes(only)) {
-      errors.push(`unsupported --only value ${JSON.stringify(onlyRaw)} (supported: record)`);
-    } else {
+      errors.push(`unsupported --only value ${JSON.stringify(onlyRaw)} (supported: record, tsig)`);
+    } else if (only === "record") {
       onlyRecord = true;
+    } else {
+      onlyTsig = true;
     }
   }
 
@@ -155,7 +164,23 @@ export function parseBindMaintainArgv(argv) {
     errors.push("--zone and --name require --only record");
   }
 
-  if (dryRun && !onlyRecord && errors.length === 0) {
+  const phaseRaw = flags.phase ? String(flags.phase).trim().toLowerCase() : "prepare";
+  const acmeUpdated = flags["acme-updated"] !== undefined || flags.acme_updated !== undefined;
+  if (onlyTsig) {
+    if (phaseRaw !== "prepare" && phaseRaw !== "retire") {
+      errors.push(`unsupported --phase ${JSON.stringify(flags.phase)} (supported: prepare, retire)`);
+    }
+    if (phaseRaw === "retire" && !acmeUpdated) {
+      errors.push("--only tsig --phase retire requires --acme-updated");
+    }
+    if (phaseRaw !== "retire" && acmeUpdated) {
+      errors.push("--acme-updated is only valid with --only tsig --phase retire");
+    }
+  } else if (flags.phase !== undefined || acmeUpdated) {
+    errors.push("--phase and --acme-updated require --only tsig");
+  }
+
+  if (dryRun && !onlyRecord && !onlyTsig && errors.length === 0) {
     errors.push(FULL_MAINTAIN_DRY_RUN_REFUSAL);
   }
 
@@ -166,6 +191,9 @@ export function parseBindMaintainArgv(argv) {
     help,
     dryRun,
     onlyRecord,
+    onlyTsig,
+    tsigPhase: onlyTsig ? phaseRaw : "",
+    acmeUpdated,
     zone: flags.zone ? String(flags.zone).trim() : "",
     name: flags.name ? String(flags.name).trim() : "",
   };

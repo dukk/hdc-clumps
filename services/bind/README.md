@@ -6,7 +6,7 @@ Authoritative DNS on Proxmox QEMU VMs: primary/secondary pair, zone files from `
 
 - **Config:** [`config.example.json`](config.example.json) → `config.json` (root lists `zones[]` via `{ "$hdc.include": "zones/<id>.json" }`; one zone object per file under `zones/`; `deployments[].proxmox.qemu.ip` for static cloud-init CIDR; no per-deployment `vmid`). Inline `zones[]` in a single file remains supported. Large `records[]` may use nested includes inside a zone file.
 - **Inventory:** [`inventory/manual/systems/vm-bind-a.json`](../../../inventory/manual/systems/vm-bind-a.json), [`vm-bind-b.json`](../../../inventory/manual/systems/vm-bind-b.json)
-- **TSIG:** Deploy auto-generates `bind.tsig_secret` in `config.json` (and syncs `HDC_BIND_TSIG_KEY` in the vault) when missing. Rotate with `--regenerate-tsig`. Manual: `dnssec-keygen -a HMAC-SHA256 -b 256 -n HOST .`
+- **TSIG:** The vault key `HDC_BIND_TSIG_KEY` (or `bind.tsig_vault_key`) is the source of truth. Deploy does not write the secret to `config.json`. A leftover `bind.tsig_secret` only warns, and is used only when the vault is empty. `--regenerate-tsig` is refused. Rotate with `--only tsig`.
 - **Forwarders (plain):** `bind.forwarders` defaults to `1.1.1.1` and `1.0.0.1` when `forward_upstream` is absent or `mode` is `plain`.
 - **Forwarders (ODoH):** Set `bind.forward_upstream.mode` to `odoh` to install **dnscrypt-proxy** on each BIND VM and forward recursive queries to Cloudflare via Oblivious DoH (RFC 9230, experimental). BIND uses `127.0.0.1:5300` locally; configure `server` (default `odoh-cloudflare`), `relay` (default `odohrelay-crypto-sx`), and `listen` in config.
 - **Cloudflare fallback:** On a forward zone, set `cloudflare_fallback` to merge records from `clumps/infrastructure/cloudflare/config.json` at deploy/maintain time. Local `records[]` override Cloudflare on conflict. Default `exclude_types: ["NS"]`. Refresh Cloudflare config after public DNS edits, then run `bind maintain`.
@@ -24,7 +24,7 @@ Authoritative DNS on Proxmox QEMU VMs: primary/secondary pair, zone files from `
 | Verb | Purpose |
 |------|---------|
 | `deploy` | Clone Ubuntu VMs, auto-allocate VMID, cloud-init static IP, install BIND (primary before secondary) |
-| `maintain` | Grow root disk when `rootfs_gb` exceeds live size; re-push dnscrypt-proxy (when ODoH) and `named.conf.options` on all nodes; re-render zones on primary; verify SOA serial; install log-purge cron; guest Linux baseline (local admin from `HDC_ADMIN_USER` + ClamAV; `--skip-admin-user`, `--skip-clamav`). `--only record` updates one owner on the live zone and skips those steps. |
+| `maintain` | Grow root disk when `rootfs_gb` exceeds live size; re-push dnscrypt-proxy (when ODoH) and `named.conf.options` on all nodes; re-render zones on primary; verify SOA serial; install log-purge cron; guest Linux baseline (local admin from `HDC_ADMIN_USER` + ClamAV; `--skip-admin-user`, `--skip-clamav`). `--only record` updates one owner on the live zone and skips those steps. `--only tsig` rotates the TSIG key and skips those steps. |
 | `query` | `named` status; per-zone `dig SOA` |
 
 ```bash
@@ -32,7 +32,24 @@ hdc run service bind deploy -- --destroy-existing
 hdc run service bind maintain --
 hdc run service bind maintain -- --only record --zone example.invalid --name projects --dry-run
 hdc run service bind maintain -- --only record --zone example.invalid --name projects
+hdc run service bind maintain -- --only tsig --dry-run
+hdc run service bind maintain -- --only tsig
+hdc run service bind maintain -- --only tsig --phase retire --acme-updated
 ```
+
+## TSIG rotation
+
+`--only tsig` changes only `/etc/bind/hdc/tsig.key` and `/etc/bind/hdc/local.conf` on the primary and secondary. It does not rewrite zones, named options, dnscrypt-proxy, or guest passwords.
+
+BIND cannot keep two secrets under one key name. Phase one (`--only tsig`) saves a new secret to vault `HDC_BIND_TSIG_KEY_NEXT` before either server uses it, adds key `hdc-bind-xfer-next`, leaves `hdc-bind-xfer` on the old secret, and points the secondary transfer at the new key. ACME clients that still use `hdc-bind-xfer` and the old secret keep working.
+
+Between the phases, update every DNS-01 credential file. Do not run nginx-waf maintain for this. On each nginx and nginx-waf node, edit `/etc/letsencrypt/hdc-dns-rfc2136.ini` and any `/etc/letsencrypt/hdc-dns-rfc2136-<zone>.ini` so `dns_rfc2136_name` is `hdc-bind-xfer-next` and `dns_rfc2136_secret` is the value of vault `HDC_BIND_TSIG_KEY_NEXT`. Keep the file mode. nginx and nginx-waf maintain read the current vault key and the configured name `hdc-bind-xfer`, so running them between the phases would write the old secret back.
+
+Phase two (`--only tsig --phase retire --acme-updated`) refuses to run without `--acme-updated`. It puts the new secret on both key names, points transfers back at `hdc-bind-xfer`, confirms a transfer signed with the old secret is refused, then stores the new secret in `HDC_BIND_TSIG_KEY`. `hdc-bind-xfer-next` stays as an alias with the new secret so the updated ACME files keep working. A later nginx or nginx-waf maintain, chosen by the operator, can rewrite those files to `hdc-bind-xfer`.
+
+`--dry-run` with `--only tsig` lists the files that would change and writes nothing on any host or in the vault. A rerun reuses a pending vault secret. Key file bytes go over SSH stdin, not the remote command line. On failure both servers are restored from the first backup, reloaded, and the error names each server's state.
+
+Do not run `bind deploy` while `hdc-bind-xfer-next` is still on the servers. Deploy rewrites `tsig.key` to the single canonical key.
 
 ## Single-record maintain
 
@@ -52,7 +69,7 @@ NS below the apex is unreliable on these servers: they recurse with global forwa
 
 ## Common flags
 
-`--instance a|b`, `--destroy-existing`, `--skip-provision`, `--skip-install`, `--regenerate-tsig`, `--skip-disk-resize`, `--skip-log-purge`, `--skip-admin-user`, `--skip-clamav`, `--skip-guest-agent`, `--skip-apt`, `--only record --zone <zone> --name <owner>`, `--dry-run` (only with `--only record`), `--no-report`.
+`--instance a|b`, `--destroy-existing`, `--skip-provision`, `--skip-install`, `--skip-disk-resize`, `--skip-log-purge`, `--skip-admin-user`, `--skip-clamav`, `--skip-guest-agent`, `--skip-apt`, `--only record --zone <zone> --name <owner>`, `--only tsig [--phase prepare|retire] [--acme-updated]`, `--dry-run` (only with `--only record` or `--only tsig`), `--no-report`. `--regenerate-tsig` is refused.
 
 ## After deploy
 

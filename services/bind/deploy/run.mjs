@@ -4,7 +4,7 @@ import { resolveGuestSshUser } from "hdc/package/guest-ssh-resolve.mjs";
  * Deploy BIND primary/secondary on Proxmox QEMU (rebuild) or configure-only on SSH hosts.
  *
  * Usage: hdc run service bind deploy -- [--instance a|b] [--destroy-existing] [--skip-provision] [--reboot]
- *   [--regenerate-tsig]  Generate a new TSIG secret and save to config.json + vault
+ *   [--regenerate-tsig]  Refused. Rotate with maintain --only tsig.
  */
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";

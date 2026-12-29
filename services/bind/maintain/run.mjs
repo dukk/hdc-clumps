@@ -17,6 +17,12 @@ import {
 } from "hdc/package/bind-maintain-argv.mjs";
 import { runBindRecordMaintain } from "hdc/package/bind-record-maintain.mjs";
 import {
+  proveSignedTransfer,
+  runBindTsigRotate,
+  uploadOverSshStdin,
+} from "hdc/package/bind-tsig-rotate.mjs";
+import { createBindVaultAccess } from "hdc/package/vault-deps.mjs";
+import {
   bindGlobalSettings,
   normalizeBindConfig,
   resolveBindDeployments,
@@ -92,6 +98,11 @@ async function main() {
 
   if (parsedArgv.onlyRecord) {
     await runRecordOnlyMaintain(parsedArgv);
+    return;
+  }
+
+  if (parsedArgv.onlyTsig) {
+    await runTsigOnlyMaintain(parsedArgv);
     return;
   }
 
@@ -447,6 +458,95 @@ async function runRecordOnlyMaintain(parsedArgv) {
     process.stdout.write(
       `${JSON.stringify({ ok: false, target, verb, message: msg, primary_updated: err.primaryUpdated === true }, null, 2)}\n`,
     );
+    process.exitCode = 1;
+  }
+}
+
+/**
+ * @param {ReturnType<typeof parseBindMaintainArgv>} parsedArgv
+ */
+async function runTsigOnlyMaintain(parsedArgv) {
+  errout.write(
+    `[hdc] ${target} ${verb}: rotate BIND TSIG key phase ${parsedArgv.tsigPhase}` +
+      `${parsedArgv.dryRun ? " (dry-run, no writes)" : ""} (stderr log; JSON on stdout).\n`,
+  );
+  const cfg = ensurePackageConfig().data;
+  errout.write(`[hdc] ${target} ${verb}: config source ${ensurePackageConfig().source}\n`);
+  const normalized = normalizeBindConfig(cfg);
+  const global = bindGlobalSettings(normalized);
+  const deployments = resolveBindDeployments(cfg, parsedArgv.flags);
+  const primary = deployments.find((d) => d.role === "primary");
+  const secondary = deployments.find((d) => d.role === "secondary");
+  if (!primary || !secondary) throw new Error("TSIG rotation needs both a primary and a secondary deployment");
+  if (!global.zoneIds.length) throw new Error("TSIG rotation needs at least one zone to prove a signed transfer");
+
+  const { user: pUser, host: pHost } = sshTarget(primary, global.primaryIp);
+  const { user: sUser, host: sHost } = sshTarget(secondary, global.secondaryIp);
+  errout.write(`[hdc] ${target} ${verb}: primary SSH ${pUser}@${pHost} (from config)\n`);
+  errout.write(`[hdc] ${target} ${verb}: secondary SSH ${sUser}@${sHost} (from config)\n`);
+
+  const primaryExec = createConfigureExec("ssh", { user: pUser, host: pHost });
+  const secondaryExec = createConfigureExec("ssh", { user: sUser, host: sHost });
+  const bind = cfg.bind && typeof cfg.bind === "object" && !Array.isArray(cfg.bind) ? cfg.bind : {};
+  const configSecret = typeof bind.tsig_secret === "string" ? bind.tsig_secret : "";
+  const zone = global.zoneIds[0];
+  const vault = createBindVaultAccess();
+
+  const servers = {
+    primary: {
+      label: primary.systemId,
+      role: "primary",
+      exec: primaryExec,
+      upload: (remotePath, content) => uploadOverSshStdin({ user: pUser, host: pHost }, remotePath, content),
+    },
+    secondary: {
+      label: secondary.systemId,
+      role: "secondary",
+      exec: secondaryExec,
+      upload: (remotePath, content) => uploadOverSshStdin({ user: sUser, host: sHost }, remotePath, content),
+    },
+  };
+
+  try {
+    const result = await runBindTsigRotate({
+      phase: parsedArgv.tsigPhase,
+      acmeUpdated: parsedArgv.acmeUpdated,
+      dryRun: parsedArgv.dryRun,
+      vault,
+      vaultKey: global.tsigVaultKey,
+      configSecret,
+      servers,
+      log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+      transfer: (keyName, secret) =>
+        proveSignedTransfer({
+          exec: secondaryExec,
+          upload: servers.secondary.upload,
+          keyFile: "/tmp/hdc-tsig-proof.key",
+          primaryHost: global.primaryIp,
+          zone,
+          keyName,
+          secret,
+        }),
+    });
+    const payload = { ok: true, target, verb, ...result };
+    if (!parsedArgv.dryRun) {
+      runOperationReportTail({
+        clumpRoot,
+        repoRoot: root,
+        verb,
+        argv: process.argv.slice(2),
+        payload,
+        ok: true,
+        log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+        extraSections: bindReportExtraSections,
+      });
+    }
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    process.exitCode = 0;
+  } catch (e) {
+    const msg = String(/** @type {Error} */ (e).message || e);
+    errout.write(`[hdc] ${target} ${verb}: ${msg}\n`);
+    process.stdout.write(`${JSON.stringify({ ok: false, target, verb, message: msg }, null, 2)}\n`);
     process.exitCode = 1;
   }
 }
