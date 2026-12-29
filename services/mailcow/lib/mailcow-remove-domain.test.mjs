@@ -11,6 +11,7 @@ import {
 const API_KEY = "sentinel-mailcow-api-key-do-not-log";
 const DKIM_PRIV = "sentinel-dkim-private-key-do-not-log";
 const RELAY_PASS = "sentinel-relay-password-do-not-log";
+const RELAY_USER = "sentinel-relay-username-do-not-log";
 const DOMAIN = "dead.example.invalid";
 const OTHER = "live.example.invalid";
 
@@ -46,8 +47,12 @@ function baseState(overrides = {}) {
       {
         id: 1,
         hostname: "[smtp.example.invalid]:587",
+        username: RELAY_USER,
         password: RELAY_PASS,
-        used_by_domains: OTHER,
+        password_short: "sen...",
+        active: 1,
+        used_by_domains: "",
+        used_by_mailboxes: "",
       },
     ],
     transports: [],
@@ -118,7 +123,16 @@ function createMockClient(state) {
         if (!failed) {
           const names = Array.isArray(opts.body) ? opts.body : [];
           state.domains = state.domains.filter((d) => !names.includes(d.domain_name));
+          for (const relay of state.relayhosts) {
+            const used = String(relay.used_by_domains ?? "")
+              .split(",")
+              .map((item) => item.trim())
+              .filter((item) => item && !names.includes(item));
+            relay.used_by_domains = used.join(", ");
+          }
+          if (typeof state.afterDomainDelete === "function") state.afterDomainDelete(state);
         }
+        if (state.failAfterDomainDelete) state.failPath = state.failAfterDomainDelete;
         return body;
       }
       if (path === "/api/v1/delete/dkim" && method === "POST") {
@@ -164,7 +178,7 @@ async function run(state, extra = {}) {
     mailcowCfg: extra.mailcowCfg ?? cfg(),
     hostname: extra.hostname ?? "mail.example.invalid",
     dryRun: Boolean(extra.dryRun),
-    secrets: [API_KEY, DKIM_PRIV, RELAY_PASS],
+    secrets: [API_KEY, DKIM_PRIV, RELAY_PASS, RELAY_USER],
     log: (line) => logs.push(line),
   });
   return { result, logs, calls: mock.calls, state: mock.state };
@@ -245,6 +259,9 @@ describe("removeMailcowDomain", () => {
     expect(outputBlob(result, logs)).not.toContain(API_KEY);
     expect(outputBlob(result, logs)).not.toContain(DKIM_PRIV);
     expect(outputBlob(result, logs)).not.toContain(RELAY_PASS);
+    expect(outputBlob(result, logs)).not.toContain(RELAY_USER);
+    expect(result.other_domains).toEqual(["live.example.invalid", "mail.dead.example.invalid"]);
+    expect(logs.join("\n")).toContain("other mailcow domains: live.example.invalid, mail.dead.example.invalid");
     expect(result.message).toContain(DKIM_UNRECOVERABLE);
   });
 
@@ -303,28 +320,20 @@ describe("removeMailcowDomain", () => {
       match: /domain admins/,
     },
     {
-      name: "domain relayhost",
-      patch: {
-        domains: [
-          { domain_name: DOMAIN, active: 1, relayhost: "1" },
-          { domain_name: OTHER, active: 1, relayhost: "0" },
-        ],
-      },
-      match: /relay/,
-    },
-    {
-      name: "relayhost used_by_domains",
+      name: "relayhost listed for this domain without a matching assignment",
       patch: {
         relayhosts: [
           {
             id: 1,
             hostname: "[smtp.example.invalid]:587",
+            username: RELAY_USER,
             password: RELAY_PASS,
-            used_by_domains: `${OTHER}, ${DOMAIN}`,
+            used_by_domains: DOMAIN,
+            used_by_mailboxes: "",
           },
         ],
       },
-      match: /relay/,
+      match: /sender-dependent transport/,
     },
     {
       name: "transports",
@@ -342,6 +351,7 @@ describe("removeMailcowDomain", () => {
       expect(outputBlob(result, logs)).not.toContain(API_KEY);
       expect(outputBlob(result, logs)).not.toContain(DKIM_PRIV);
       expect(outputBlob(result, logs)).not.toContain(RELAY_PASS);
+      expect(outputBlob(result, logs)).not.toContain(RELAY_USER);
     });
   }
 
@@ -426,6 +436,7 @@ describe("removeMailcowDomain", () => {
     expect(result.dkim_selector).toBe("dkim");
     expect(result.would_delete).toEqual([`domain ${DOMAIN}`, `DKIM key for ${DOMAIN} (selector dkim)`]);
     expect(writes(calls)).toEqual([]);
+    expect(calls.every((call) => call.method === "GET")).toBe(true);
     expect(result.message).toContain(DKIM_UNRECOVERABLE);
     expect(outputBlob(result, logs)).not.toContain(DKIM_PRIV);
   });
@@ -435,5 +446,197 @@ describe("removeMailcowDomain", () => {
     expect(result.ok).toBe(false);
     expect(outputBlob(result, logs)).not.toContain(API_KEY);
     expect(outputBlob(result, logs)).not.toContain(DKIM_PRIV);
+  });
+
+  function relayOnlyState(extra = {}) {
+    return baseState({
+      domains: [
+        { domain_name: DOMAIN, active: 0, relayhost: "1" },
+        { domain_name: OTHER, active: 1, relayhost: "1" },
+        { domain_name: "mail.dead.example.invalid", active: 1, relayhost: "0" },
+      ],
+      relayhosts: [
+        {
+          id: 1,
+          hostname: "[smtp.example.invalid]:587",
+          username: RELAY_USER,
+          password: RELAY_PASS,
+          password_short: "sen...",
+          active: 1,
+          used_by_domains: `${DOMAIN}, ${OTHER}`,
+          used_by_mailboxes: "",
+        },
+      ],
+      ...extra,
+    });
+  }
+
+  it("allows removal when the only relay tie is this domain's relayhost", async () => {
+    const { result, calls, logs, state } = await run(relayOnlyState(), { dryRun: true });
+    expect(result.ok).toBe(true);
+    expect(writes(calls)).toEqual([]);
+    expect(calls.every((call) => call.method === "GET")).toBe(true);
+    expect(logs.join("\n")).toContain("relayhost 1 is assigned to this domain and will be kept");
+    expect(logs.join("\n")).toContain("Leftover mail files cannot be checked through the API");
+    expect(result.other_domains).toEqual(["live.example.invalid", "mail.dead.example.invalid"]);
+    expect(outputBlob(result, logs)).not.toContain(RELAY_PASS);
+    expect(outputBlob(result, logs)).not.toContain(RELAY_USER);
+    expect(JSON.stringify(result)).not.toContain("[smtp.example.invalid]");
+
+    const live = await run(relayOnlyState());
+    expect(live.result.ok).toBe(true);
+    expect(live.state.relayhosts).toHaveLength(1);
+    expect(live.state.relayhosts[0].id).toBe(1);
+    expect(live.state.domains.find((row) => row.domain_name === OTHER)?.relayhost).toBe("1");
+    expect(writes(live.calls).map((call) => call.path)).toEqual([
+      "/api/v1/delete/domain",
+      "/api/v1/delete/dkim",
+    ]);
+    expect(outputBlob(live.result, live.logs)).not.toContain(RELAY_PASS);
+    expect(outputBlob(live.result, live.logs)).not.toContain(RELAY_USER);
+    expect(state.relayhosts[0].password).toBe(RELAY_PASS);
+  });
+
+  const relayPlus = [
+    {
+      name: "mailboxes",
+      patch: { mailboxes: [{ username: `user@${DOMAIN}`, domain: DOMAIN, active: 0 }] },
+      match: /mailboxes/,
+    },
+    {
+      name: "aliases",
+      patch: { aliases: [{ address: `info@${DOMAIN}`, domain: DOMAIN, active: 0 }] },
+      match: /aliases/,
+    },
+    {
+      name: "alias domains",
+      patch: { aliasDomains: [{ alias_domain: "alias.example.invalid", target_domain: DOMAIN, active: 1 }] },
+      match: /alias domains/,
+    },
+    {
+      name: "resources",
+      patch: { resources: [{ name: `Room@${DOMAIN}`, domain: DOMAIN, active: 0 }] },
+      match: /resources/,
+    },
+    {
+      name: "sync jobs",
+      patch: { syncjobs: [{ id: 9, user2: `user@${DOMAIN}`, active: 0 }] },
+      match: /sync jobs/,
+    },
+    {
+      name: "transports",
+      patch: { transports: [{ id: 4, destination: DOMAIN, active: 1, password: RELAY_PASS }] },
+      match: /transports/,
+    },
+  ];
+
+  for (const tie of relayPlus) {
+    it(`refuses relayhost plus ${tie.name} with zero writes`, async () => {
+      const { result, calls, logs } = await run(relayOnlyState(tie.patch));
+      expect(result.ok).toBe(false);
+      expect(result.message).toMatch(tie.match);
+      expect(writes(calls)).toEqual([]);
+      expect(outputBlob(result, logs)).not.toContain(RELAY_PASS);
+      expect(outputBlob(result, logs)).not.toContain(RELAY_USER);
+    });
+  }
+
+  it("refuses a sender-dependent transport assigned to a mailbox", async () => {
+    const { result, calls, logs } = await run(
+      relayOnlyState({
+        relayhosts: [
+          {
+            id: 1,
+            hostname: "[smtp.example.invalid]:587",
+            username: RELAY_USER,
+            password: RELAY_PASS,
+            password_short: "sen...",
+            active: 1,
+            used_by_domains: `${DOMAIN}, ${OTHER}`,
+            used_by_mailboxes: `user@${DOMAIN}`,
+          },
+        ],
+      }),
+    );
+    expect(result.ok).toBe(false);
+    expect(result.message).toMatch(/assigned to mailbox/);
+    expect(writes(calls)).toEqual([]);
+    expect(outputBlob(result, logs)).not.toContain(RELAY_PASS);
+    expect(outputBlob(result, logs)).not.toContain(RELAY_USER);
+  });
+
+  it("fails if the relayhost is missing after the domain delete", async () => {
+    const { result, calls, logs } = await run(
+      relayOnlyState({
+        afterDomainDelete: (state) => {
+          state.relayhosts = [];
+        },
+      }),
+    );
+    expect(result.ok).toBe(false);
+    expect(result.changed).toBe(true);
+    expect(result.message).toMatch(/relayhost 1 is missing/);
+    expect(result.message).toMatch(/delete already happened/);
+    expect(writes(calls).map((call) => call.path)).toEqual(["/api/v1/delete/domain"]);
+    expect(outputBlob(result, logs)).not.toContain(RELAY_PASS);
+  });
+
+  it("fails if another domain's relayhost assignment changed", async () => {
+    const { result, calls } = await run(
+      relayOnlyState({
+        afterDomainDelete: (state) => {
+          const other = state.domains.find((row) => row.domain_name === OTHER);
+          if (other) other.relayhost = "0";
+        },
+      }),
+    );
+    expect(result.ok).toBe(false);
+    expect(result.message).toMatch(/live\.example\.invalid relayhost assignment changed/);
+    expect(result.message).toMatch(/delete already happened/);
+    expect(writes(calls).map((call) => call.path)).toEqual(["/api/v1/delete/domain"]);
+  });
+
+  it("fails if the relayhost read-back fails after delete", async () => {
+    const { result, calls, logs } = await run(
+      relayOnlyState({ failAfterDomainDelete: "/api/v1/get/relayhost/all" }),
+    );
+    expect(result.ok).toBe(false);
+    expect(result.message).toMatch(/relayhost read-back failed/);
+    expect(result.message).toMatch(/delete already happened/);
+    expect(writes(calls).map((call) => call.path)).toEqual(["/api/v1/delete/domain"]);
+    expect(outputBlob(result, logs)).not.toContain(API_KEY);
+    expect(outputBlob(result, logs)).not.toContain(RELAY_PASS);
+  });
+
+  it("is a clean no-op when the domain is already absent", async () => {
+    const state = relayOnlyState({
+      domains: [
+        { domain_name: OTHER, active: 1, relayhost: "1" },
+        { domain_name: "mail.dead.example.invalid", active: 1, relayhost: "0" },
+      ],
+      dkim: {},
+      relayhosts: [
+        {
+          id: 1,
+          hostname: "[smtp.example.invalid]:587",
+          username: RELAY_USER,
+          password: RELAY_PASS,
+          password_short: "sen...",
+          active: 1,
+          used_by_domains: OTHER,
+          used_by_mailboxes: "",
+        },
+      ],
+    });
+    const first = await run(state);
+    expect(first.result.ok).toBe(true);
+    expect(first.result.changed).toBe(false);
+    expect(writes(first.calls)).toEqual([]);
+    const second = await run(first.state);
+    expect(second.result.ok).toBe(true);
+    expect(second.result.changed).toBe(false);
+    expect(second.result.message).toMatch(/already gone/);
+    expect(writes(second.calls)).toEqual([]);
+    expect(second.result.other_domains).toEqual(["live.example.invalid", "mail.dead.example.invalid"]);
   });
 });

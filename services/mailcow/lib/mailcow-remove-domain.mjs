@@ -16,6 +16,9 @@ const SECRET_KEY_RE = /privkey|private|password|passwd|secret|token|api[_-]?key|
 export const DKIM_UNRECOVERABLE =
   "The DKIM private key cannot be recovered after deletion.";
 
+export const LEFTOVER_MAIL_UNCHECKED =
+  "Leftover mail files cannot be checked through the API; this check relies on the mailbox count.";
+
 /**
  * @param {unknown} value
  * @returns {unknown}
@@ -250,12 +253,209 @@ function selectedDomainsOf(row) {
 }
 
 /**
+ * Domain and mailbox relayhost "0" or empty means no sender-dependent transport.
  * @param {unknown} value
+ * @returns {{ ok: true, id: string | null } | { ok: false, error: string }}
  */
-function relayhostAssigned(value) {
-  if (value === undefined || value === null) return false;
+export function parseRelayhostId(value) {
+  if (value === undefined || value === null) return { ok: true, id: null };
   const text = String(value).trim();
-  return text !== "" && text !== "0";
+  if (text === "" || text === "0") return { ok: true, id: null };
+  if (!/^[1-9][0-9]*$/.test(text)) {
+    return { ok: false, error: "relayhost id has an unexpected shape" };
+  }
+  return { ok: true, id: text };
+}
+
+/**
+ * @param {unknown} value
+ * @param {string} label
+ * @returns {{ ok: true, names: string[] } | { ok: false, error: string }}
+ */
+function parseCsvNames(value, label) {
+  if (value === undefined || value === null || value === "") return { ok: true, names: [] };
+  if (typeof value !== "string") return { ok: false, error: `${label} has an unexpected shape` };
+  return {
+    ok: true,
+    names: value
+      .split(",")
+      .map((item) => item.trim().toLowerCase())
+      .filter(Boolean),
+  };
+}
+
+/**
+ * @param {Record<string, unknown>} row
+ */
+function mailboxRelayhostValue(row) {
+  if (row.relayhost !== undefined) return row.relayhost;
+  if (isObject(row.attributes) && row.attributes.relayhost !== undefined) return row.attributes.relayhost;
+  return "0";
+}
+
+/**
+ * Snapshot kept in memory only. Never log or return the raw relayhost rows.
+ * @param {Record<string, unknown>[]} domainRows
+ * @param {Record<string, unknown>[]} relayRows
+ * @param {string} domain
+ */
+function snapshotRelayState(domainRows, relayRows, domain) {
+  /** @type {Record<string, string | null>} */
+  const assignments = {};
+  for (const row of domainRows) {
+    const name = typeof row.domain_name === "string" ? row.domain_name.trim().toLowerCase() : "";
+    if (!name || name === domain) continue;
+    const parsed = parseRelayhostId(row.relayhost);
+    if (!parsed.ok) return { ok: false, error: `domain ${name} relayhost assignment has an unexpected shape` };
+    assignments[name] = parsed.id;
+  }
+  /** @type {Record<string, { id: string, hostname: string, active: string, username: string, password: string, password_short: string, used_by_mailboxes: string }>} */
+  const relayhosts = {};
+  /** @type {Record<string, string[]>} */
+  const usedByDomains = {};
+  for (const row of relayRows) {
+    const parsed = parseRelayhostId(row.id);
+    if (!parsed.ok || !parsed.id) return { ok: false, error: "relayhost entry has an unexpected id" };
+    const used = usedDomainSet(row.used_by_domains ?? "");
+    if (!used) return { ok: false, error: "relayhost used_by_domains has an unexpected shape" };
+    relayhosts[parsed.id] = {
+      id: parsed.id,
+      hostname: String(row.hostname ?? ""),
+      active: String(row.active ?? ""),
+      username: String(row.username ?? ""),
+      password: String(row.password ?? ""),
+      password_short: String(row.password_short ?? ""),
+      used_by_mailboxes: String(row.used_by_mailboxes ?? ""),
+    };
+    usedByDomains[parsed.id] = used;
+  }
+  return { ok: true, assignments, relayhosts, usedByDomains };
+}
+
+/**
+ * @param {unknown} value
+ * @returns {string[] | null}
+ */
+function usedDomainSet(value) {
+  const parsed = parseCsvNames(value, "relayhost used_by_domains");
+  if (!parsed.ok) return null;
+  return [...new Set(parsed.names)].sort();
+}
+
+/**
+ * @param {{ assignments: Record<string, string | null>, relayhosts: Record<string, Record<string, string>>, usedByDomains: Record<string, string[]> }} before
+ * @param {Record<string, unknown>[]} domainRows
+ * @param {Record<string, unknown>[]} relayRows
+ * @param {string} domain
+ */
+function compareRelayState(before, domainRows, relayRows, domain) {
+  const after = snapshotRelayState(domainRows, relayRows, domain);
+  if (!after.ok) return after;
+  for (const name of Object.keys(before.assignments).sort()) {
+    if (!(name in after.assignments)) {
+      return { ok: false, error: `other domain ${name} is missing` };
+    }
+    if (after.assignments[name] !== before.assignments[name]) {
+      return { ok: false, error: `domain ${name} relayhost assignment changed` };
+    }
+  }
+  for (const name of Object.keys(after.assignments)) {
+    if (!(name in before.assignments)) {
+      return { ok: false, error: `other domain ${name} appeared` };
+    }
+  }
+  for (const id of Object.keys(before.relayhosts)) {
+    const prev = before.relayhosts[id];
+    const next = after.relayhosts[id];
+    if (!next) return { ok: false, error: `relayhost ${id} is missing` };
+    for (const field of ["hostname", "active", "username", "password", "password_short", "used_by_mailboxes"]) {
+      if (prev[field] !== next[field]) {
+        return { ok: false, error: `relayhost ${id} changed: ${field}` };
+      }
+    }
+    const row = relayRows.find((item) => String(item.id ?? "").trim() === id);
+    const used = row ? usedDomainSet(row.used_by_domains) : null;
+    if (!used) return { ok: false, error: `relayhost ${id} used_by_domains has an unexpected shape` };
+    const expected = before.usedByDomains[id].filter((name) => name !== domain);
+    if (used.join("\n") !== expected.join("\n")) {
+      return { ok: false, error: `relayhost ${id} changed: used_by_domains` };
+    }
+  }
+  for (const id of Object.keys(after.relayhosts)) {
+    if (!(id in before.relayhosts)) return { ok: false, error: `relayhost ${id} appeared` };
+  }
+  return { ok: true };
+}
+
+/**
+ * The domain row's relayhost and the relayhost row's used_by_domains are the same assignment.
+ * mailcow builds used_by_domains from `domain.relayhost`.
+ * @param {{
+ *   domain: string,
+ *   liveDomain: Record<string, unknown> | null,
+ *   domainRow: Record<string, unknown> | null,
+ *   relayRows: Record<string, unknown>[],
+ *   mailboxRows: Record<string, unknown>[],
+ * }} input
+ * @returns {{ ok: true, keptId: string | null, blockers: string[] } | { ok: false, error: string }}
+ */
+function classifyDomainRelay(input) {
+  /** @type {string[]} */
+  const blockers = [];
+  const listId = input.liveDomain ? parseRelayhostId(input.liveDomain.relayhost) : { ok: true, id: null };
+  const getId = input.domainRow ? parseRelayhostId(input.domainRow.relayhost) : { ok: true, id: null };
+  if (!listId.ok || !getId.ok) return { ok: false, error: "domain relayhost assignment has an unexpected shape" };
+  if (input.liveDomain && input.domainRow && listId.id !== getId.id) {
+    return { ok: false, error: "domain list and domain get disagree on the relayhost assignment" };
+  }
+  const assignedId = listId.id ?? getId.id;
+
+  /** @type {Map<string, { usedDomains: string[], usedMailboxes: string[] }>} */
+  const relays = new Map();
+  for (const row of input.relayRows) {
+    const id = parseRelayhostId(row.id);
+    if (!id.ok || !id.id) return { ok: false, error: "relayhost entry has an unexpected id" };
+    const usedDomains = parseCsvNames(row.used_by_domains ?? "", "relayhost used_by_domains");
+    const usedMailboxes = parseCsvNames(row.used_by_mailboxes ?? "", "relayhost used_by_mailboxes");
+    if (!usedDomains.ok) return usedDomains;
+    if (!usedMailboxes.ok) return usedMailboxes;
+    relays.set(id.id, { usedDomains: usedDomains.names, usedMailboxes: usedMailboxes.names });
+  }
+
+  if (assignedId && !relays.has(assignedId)) {
+    return { ok: false, error: `domain relayhost ${assignedId} is not in the relayhost list` };
+  }
+
+  for (const [id, relay] of relays) {
+    if (relay.usedDomains.includes(input.domain) && id !== assignedId) {
+      blockers.push(`sender-dependent transport ${id} lists this domain`);
+    }
+    const mailboxTies = relay.usedMailboxes.filter((address) => addressDomainEquals(address, input.domain));
+    if (mailboxTies.length) {
+      blockers.push(`relayhost ${id} is assigned to mailbox ${mailboxTies.join(", ")}`);
+    }
+  }
+
+  if (assignedId) {
+    const relay = relays.get(assignedId);
+    if (!relay || !relay.usedDomains.includes(input.domain)) {
+      return { ok: false, error: `relayhost ${assignedId} does not list this domain` };
+    }
+  }
+
+  for (const row of input.mailboxRows) {
+    const onDomain = domainNameEquals(row.domain, input.domain) || addressDomainEquals(row.username, input.domain);
+    if (!onDomain) continue;
+    const mailboxRelay = parseRelayhostId(mailboxRelayhostValue(row));
+    if (!mailboxRelay.ok) {
+      return { ok: false, error: "mailbox relayhost assignment has an unexpected shape" };
+    }
+    if (mailboxRelay.id) {
+      blockers.push(`relayhost ${mailboxRelay.id} is assigned to mailbox ${String(row.username ?? "")}`);
+    }
+  }
+
+  return { ok: true, keptId: assignedId, blockers };
 }
 
 /**
@@ -299,6 +499,7 @@ export async function removeMailcowDomain(opts) {
 
   log(`remove-domain ${domain}${dryRun ? " (dry-run)" : ""}`);
   log(DKIM_UNRECOVERABLE);
+  log(LEFTOVER_MAIL_UNCHECKED);
 
   if (domainDeclaredInConfig(opts.mailcowCfg, domain)) {
     return failResult(
@@ -324,6 +525,24 @@ export async function removeMailcowDomain(opts) {
   if (!domainsListed.ok) return failResult(domainsListed.error, { dryRun, domain, checks, secrets, log });
   const liveDomain = domainsListed.rows.find((row) => domainNameEquals(row.domain_name, domain)) ?? null;
   checks.domain_present = Boolean(liveDomain);
+  /** @type {string[]} */
+  const otherDomains = [];
+  for (const row of domainsListed.rows) {
+    if (typeof row.domain_name !== "string" || !row.domain_name.trim()) {
+      return failResult("domain list returned a row without a domain name", {
+        dryRun,
+        domain,
+        checks,
+        secrets,
+        log,
+      });
+    }
+    const name = row.domain_name.trim().toLowerCase();
+    if (name !== domain) otherDomains.push(name);
+  }
+  otherDomains.sort();
+  checks.other_domains = otherDomains;
+  log(`other mailcow domains: ${otherDomains.length ? otherDomains.join(", ") : "(none)"}`);
 
   const domainGet = await readDomain(opts.client, domain);
   if (!domainGet.ok) return failResult(domainGet.error, { dryRun, domain, checks, secrets, log });
@@ -406,33 +625,32 @@ export async function removeMailcowDomain(opts) {
   }
 
   const relayhosts = await readList(opts.client, "/api/v1/get/relayhost/all", "relayhosts");
-  if (!relayhosts.ok) return failResult(relayhosts.error, { dryRun, domain, checks, secrets, log });
-  const relayHits = [];
-  if (liveDomain && relayhostAssigned(liveDomain.relayhost)) {
-    relayHits.push(`domain relayhost ${String(liveDomain.relayhost)}`);
+  if (!relayhosts.ok) return failResult(relayhosts.error, { dryRun, domain, checks, otherDomains, secrets, log });
+  const relayClass = classifyDomainRelay({
+    domain,
+    liveDomain,
+    domainRow: domainGet.row,
+    relayRows: relayhosts.rows,
+    mailboxRows: mailboxes.rows,
+  });
+  if (!relayClass.ok) {
+    return failResult(relayClass.error, { dryRun, domain, checks, otherDomains, secrets, log });
   }
-  if (domainGet.row && relayhostAssigned(domainGet.row.relayhost) && !relayHits.length) {
-    relayHits.push(`domain relayhost ${String(domainGet.row.relayhost)}`);
+  checks.relayhost_assigned = relayClass.keptId;
+  checks.relay = relayClass.blockers;
+  if (relayClass.keptId) {
+    log(`relayhost ${relayClass.keptId} is assigned to this domain and will be kept`);
   }
-  for (const row of relayhosts.rows) {
-    const used = typeof row.used_by_domains === "string" ? row.used_by_domains : "";
-    const names = used
-      .split(",")
-      .map((item) => item.trim().toLowerCase())
-      .filter(Boolean);
-    if (names.includes(domain)) relayHits.push(`relayhost ${String(row.id ?? row.hostname ?? "")}`);
-  }
-  checks.relay = relayHits;
-  if (relayHits.length) blockers.push(`relay settings: ${relayHits.join(", ")}`);
+  if (relayClass.blockers.length) blockers.push(...relayClass.blockers);
 
   const transports = await readList(opts.client, "/api/v1/get/transport/all", "transports");
-  if (!transports.ok) return failResult(transports.error, { dryRun, domain, checks, secrets, log });
+  if (!transports.ok) return failResult(transports.error, { dryRun, domain, checks, otherDomains, secrets, log });
   const transportHits = transports.rows.filter((row) => domainNameEquals(row.destination, domain));
   checks.transports = transportHits.map((row) => String(row.id ?? row.destination ?? ""));
   if (transportHits.length) blockers.push(`transports: ${checks.transports.join(", ")}`);
 
   const dkim = await readDkim(opts.client, domain);
-  if (!dkim.ok) return failResult(dkim.error, { dryRun, domain, checks, secrets, log });
+  if (!dkim.ok) return failResult(dkim.error, { dryRun, domain, checks, otherDomains, secrets, log });
   checks.dkim_present = dkim.present;
   checks.dkim_selector = dkim.selector;
 
@@ -442,6 +660,7 @@ export async function removeMailcowDomain(opts) {
       domain,
       checks,
       blockers,
+      otherDomains,
       secrets,
       log,
     });
@@ -463,10 +682,12 @@ export async function removeMailcowDomain(opts) {
       domain,
       changed: false,
       checks,
+      other_domains: otherDomains,
       dkim_selector: dkim.selector,
       would_delete: [],
       deleted: [],
       message,
+      leftover_mail_unchecked: LEFTOVER_MAIL_UNCHECKED,
       dkim_private_key_unrecoverable: true,
     };
   }
@@ -480,12 +701,19 @@ export async function removeMailcowDomain(opts) {
       domain,
       changed: false,
       checks,
+      other_domains: otherDomains,
       dkim_selector: dkim.selector,
       would_delete: wouldDelete,
       deleted: [],
       message,
+      leftover_mail_unchecked: LEFTOVER_MAIL_UNCHECKED,
       dkim_private_key_unrecoverable: true,
     };
+  }
+
+  const snapshot = snapshotRelayState(domainsListed.rows, relayhosts.rows, domain);
+  if (!snapshot.ok) {
+    return failResult(snapshot.error, { dryRun, domain, checks, otherDomains, secrets, log });
   }
 
   /** @type {string[]} */
@@ -517,10 +745,13 @@ export async function removeMailcowDomain(opts) {
     }
     const afterDomain = await readDomain(opts.client, domain);
     if (!afterDomain.ok) {
-      return failResult(`domain read-back failed: ${afterDomain.error}`, {
+      return failResult(`domain read-back failed: ${afterDomain.error}; the domain delete already happened`, {
         dryRun,
         domain,
         checks,
+        otherDomains,
+        deleted,
+        changed: true,
         secrets,
         log,
       });
@@ -530,11 +761,25 @@ export async function removeMailcowDomain(opts) {
         dryRun,
         domain,
         checks,
+        otherDomains,
         secrets,
         log,
       });
     }
     deleted.push(`domain ${domain}`);
+    const relayCheck = await verifyRelayState(opts.client, snapshot, domain);
+    if (!relayCheck.ok) {
+      return failResult(`${relayCheck.error}; the domain delete already happened`, {
+        dryRun,
+        domain,
+        checks,
+        otherDomains,
+        deleted,
+        changed: true,
+        secrets,
+        log,
+      });
+    }
   }
 
   const dkimAfterDomain = await readDkim(opts.client, domain);
@@ -597,6 +842,21 @@ export async function removeMailcowDomain(opts) {
       });
     }
     deleted.push(`DKIM key for ${domain}`);
+    if (!domainPresent) {
+      const relayCheck = await verifyRelayState(opts.client, snapshot, domain);
+      if (!relayCheck.ok) {
+        return failResult(`${relayCheck.error}; the DKIM delete already happened`, {
+          dryRun,
+          domain,
+          checks,
+          otherDomains,
+          deleted,
+          changed: true,
+          secrets,
+          log,
+        });
+      }
+    }
   } else if (domainPresent) {
     log(`DKIM key for ${domain} was already gone after domain delete`);
   }
@@ -609,12 +869,27 @@ export async function removeMailcowDomain(opts) {
     domain,
     changed: deleted.length > 0,
     checks,
+    other_domains: otherDomains,
     dkim_selector: dkim.selector,
     would_delete: wouldDelete,
     deleted,
     message,
+    leftover_mail_unchecked: LEFTOVER_MAIL_UNCHECKED,
     dkim_private_key_unrecoverable: true,
   };
+}
+
+/**
+ * @param {{ request: (path: string, opts?: { method?: string, body?: unknown }) => Promise<unknown> }} client
+ * @param {{ assignments: Record<string, string | null>, relayhosts: Record<string, Record<string, string>>, usedByDomains: Record<string, string[]> }} snapshot
+ * @param {string} domain
+ */
+async function verifyRelayState(client, snapshot, domain) {
+  const domains = await readList(client, "/api/v1/get/domain/all", "domains");
+  if (!domains.ok) return { ok: false, error: `domain read-back failed: ${domains.error}` };
+  const relays = await readList(client, "/api/v1/get/relayhost/all", "relayhosts");
+  if (!relays.ok) return { ok: false, error: `relayhost read-back failed: ${relays.error}` };
+  return compareRelayState(snapshot, domains.rows, relays.rows, domain);
 }
 
 /**
@@ -673,6 +948,8 @@ function safeError(e, secrets) {
  *   checks?: Record<string, unknown>,
  *   blockers?: string[],
  *   deleted?: string[],
+ *   changed?: boolean,
+ *   otherDomains?: string[],
  *   secrets: string[],
  *   log: (line: string) => void,
  * }} ctx
@@ -684,12 +961,14 @@ function failResult(message, ctx) {
     ok: false,
     dry_run: ctx.dryRun,
     domain: ctx.domain ?? null,
-    changed: false,
+    changed: Boolean(ctx.changed),
     checks: ctx.checks ?? {},
+    other_domains: ctx.otherDomains ?? [],
     blockers: ctx.blockers ?? [],
     deleted: ctx.deleted ?? [],
     would_delete: [],
     message: safe,
+    leftover_mail_unchecked: LEFTOVER_MAIL_UNCHECKED,
     dkim_private_key_unrecoverable: true,
   };
 }

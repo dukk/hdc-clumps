@@ -77,13 +77,17 @@ hdc run service mailcow teardown -- --dry-run
 
 The name is lowercased and must be one exact valid domain. Wildcards, empty names, and partial matches are rejected: `example.invalid` never matches `mail.example.invalid`.
 
-Before any write, maintain refuses if the domain is still declared in this clump config, if it is the server hostname domain (`mailcow.hostname` or a parent of it), or if any of these exist for that exact domain, active or not: mailboxes, aliases (including catch-all), alias domains pointing to or from it, resources, sync jobs, domain admins that manage only this domain, or a relay/transport setting tied to it. A failed or unexpected API response is a refusal, not an empty list. Mailcow list endpoints often return `{}` when empty; that is treated as empty. An error object is not.
+Before any write, maintain refuses if the domain is still declared in this clump config, if it is the server hostname domain (`mailcow.hostname` or a parent of it), or if any of these exist for that exact domain, active or not: mailboxes, aliases (including catch-all), alias domains pointing to or from it, resources, sync jobs, domain admins that manage only this domain, a sender-dependent transport tied to a mailbox, or a transport map for the domain. A failed or unexpected API response is a refusal, not an empty list. Mailcow list endpoints often return `{}` when empty; that is treated as empty. An error object is not.
+
+The domain's own `relayhost` assignment does not block removal. Mailcow builds each relayhost's `used_by_domains` from `SELECT domain FROM domain WHERE relayhost = id`, so that list is the same assignment seen from the other side. The relayhost entry is kept and is never edited or deleted. Dry-run and live output say `relayhost <id> is assigned to this domain and will be kept`. Relayhost usernames, passwords, and raw relayhost objects are not printed. Before a live delete, maintain snapshots the relayhost entries and every other domain's relayhost assignment, then reads them back. It exits non-zero if a relayhost is missing or changed, if another domain is missing, or if another domain's assignment changed. The kept relayhost may lose only the removed domain from `used_by_domains`. A failed read-back is a failure and says that the delete already happened.
+
+The dry run and the live run print the other mailcow domain names, sorted. The API reports domain message counts only for existing mailboxes, so leftover mail files cannot be checked through the API; the check relies on the mailbox count.
 
 Mailcow does not create default aliases such as `postmaster@` when a domain is added. Any alias that is present, including a catch-all, blocks removal and is listed.
 
 On a live run the domain is deleted first and read back. Only then is the DKIM key deleted and read back. If the domain is already gone but the key remains, only the key is deleted. If both are gone, nothing changes. If domain deletion fails, the key is left alone. Mailcow can return HTTP 200 with an error body, so the body is checked.
 
-`--dry-run` with this mode writes nothing. It shows each check, the DKIM selector, and exactly what would be deleted. A full `maintain --dry-run` without `--only remove-domain` refuses to start, because the previous maintain path ignored `--dry-run` and would have changed the live stack.
+`--dry-run` with this mode writes nothing. It shows each check, the other domain names, the kept relayhost, the DKIM selector, and exactly what would be deleted. A second live run after the domain and key are gone changes nothing. A full `maintain --dry-run` without `--only remove-domain` refuses to start, because the previous maintain path ignored `--dry-run` and would have changed the live stack.
 
 The DKIM private key cannot be recovered after deletion. Dry-run and live output say so. The private key and API key are never printed.
 
