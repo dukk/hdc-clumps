@@ -3,7 +3,7 @@
  * One nginx-waf host times out. Secrets stay in temp files, not in argv.
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -432,7 +432,9 @@ describe("bind skip acme host", () => {
     for (const dry of [true, false]) {
       const world = await makeWorld();
       const args = ["--", "--only", "tsig", "--phase", "acme", "--skip-acme-host", OFF_ID];
+      const reportPath = join(world.dir, "acme-report.md");
       if (dry) args.push("--dry-run", "--no-report");
+      else args.push("--report", reportPath);
       const result = runMaintain(world, args);
       expect(result.stderr).not.toContain(OLD);
       expect(result.stdout).not.toContain(NEXT);
@@ -444,9 +446,7 @@ describe("bind skip acme host", () => {
       expect(writesTo(world, OFF_HOST)).toEqual([]);
       expect(sshLog(world).filter((row) => row.host === OFF_HOST).every((row) => row.remote === "true")).toBe(true);
       if (!dry) {
-        const reportDir = "/tmp/agent/repos/hdc-clumps/services/bind/reports";
-        const reports = readdirSync(reportDir).filter((name) => name.endsWith(".md")).sort();
-        const report = readFileSync(join(reportDir, reports[reports.length - 1]), "utf8");
+        const report = readFileSync(reportPath, "utf8");
         expect(report).toContain("skipped_acme_hosts");
         expect(report).toContain(OFF_ID);
         expect(report).not.toContain(NEXT);
@@ -473,12 +473,20 @@ describe("bind skip acme host", () => {
     for (const dry of [true, false]) {
       const world = await makeWorld({ phase: "retire" });
       const args = ["--", "--only", "tsig", "--phase", "retire", "--acme-updated", "--skip-acme-host", OFF_ID];
+      const reportPath = join(world.dir, "retire-report.md");
       if (dry) args.push("--dry-run", "--no-report");
+      else args.push("--report", reportPath);
       const result = runMaintain(world, args);
       expect(result.status, result.stderr).toBe(0);
       expect(parseStdout(result).skipped_acme_hosts).toEqual([OFF_ID]);
       expect(writesTo(world, OFF_HOST)).toEqual([]);
       expect(result.stdout).not.toContain(NEXT);
+      if (!dry) {
+        const report = readFileSync(reportPath, "utf8");
+        expect(report).toContain("skipped_acme_hosts");
+        expect(report).toContain(OFF_ID);
+        expect(report).not.toContain(NEXT);
+      }
     }
   }, 30000);
 
