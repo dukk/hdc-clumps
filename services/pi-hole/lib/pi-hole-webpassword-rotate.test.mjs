@@ -1,18 +1,23 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, statSync, readdirSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import {
+  classifyPiHoleLogin,
+  deletePendingSecret,
   generatePiHoleWebPassword,
+  homepageKeyNames,
   homepagePreflightScript,
-  homepageUpdateScript,
+  homepageRecreateScript,
   homepageVerifyScript,
+  homepageWriteScript,
   piHolePreflightScript,
   piHoleSetPasswordScript,
+  probePiHolePassword,
   rotatePiHoleWebPassword,
 } from "./pi-hole-webpassword-rotate.mjs";
 import { parsePiHoleMaintainArgv } from "./pi-hole-argv.mjs";
@@ -31,23 +36,23 @@ afterEach(async () => {
   delete process.env.HDC_ROTATE_BIN;
 });
 
-function piholeCfg() {
+function piholeCfg(systemIds = ["pi-hole-a", "pi-hole-b"]) {
+  const vmids = { "pi-hole-a": 110, "pi-hole-b": 112 };
+  const ips = { "pi-hole-a": "192.0.2.4", "pi-hole-b": "192.0.2.5" };
+  const hosts = { "pi-hole-a": "pve-b", "pi-hole-b": "pve-c" };
   return {
     schema_version: 2,
     defaults: {
       mode: "proxmox-lxc",
       pihole: { webpassword: "unused-plain" },
     },
-    deployments: [
-      {
-        system_id: "pi-hole-a",
-        proxmox: { host_id: "pve-b", lxc: { vmid: 110, hostname: "pi-hole-a", ip_config: "192.0.2.4/24,gw=192.0.2.1" } },
+    deployments: systemIds.map((systemId) => ({
+      system_id: systemId,
+      proxmox: {
+        host_id: hosts[systemId] ?? "pve-b",
+        lxc: { vmid: vmids[systemId] ?? 110, hostname: systemId, ip_config: `${ips[systemId] ?? "192.0.2.4"}/24,gw=192.0.2.1` },
       },
-      {
-        system_id: "pi-hole-b",
-        proxmox: { host_id: "pve-c", lxc: { vmid: 112, hostname: "pi-hole-b", ip_config: "192.0.2.5/24,gw=192.0.2.1" } },
-      },
-    ],
+    })),
   };
 }
 
@@ -79,15 +84,30 @@ function homepageCfg() {
 
 /**
  * @param {string} passwordFile
+ * @param {{ totp?: boolean, envVar?: boolean, readOnly?: boolean, rateLimitOnce?: boolean, patchFail?: boolean }} [flags]
  */
-function startApi(passwordFile) {
+function startApi(passwordFile, flags = {}) {
   const sessions = new Set();
+  let rateLimited = false;
   const server = createServer((req, res) => {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
       const body = Buffer.concat(chunks).toString("utf8");
-      if (req.method === "POST" && req.url === "/api/auth") {
+      const url = req.url || "";
+      if (req.method === "GET" && url === "/api/auth") {
+        const password = readFileSync(passwordFile, "utf8");
+        res.writeHead(password ? 401 : 200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ session: { valid: !password, totp: Boolean(flags.totp), sid: null } }));
+        return;
+      }
+      if (req.method === "POST" && url === "/api/auth") {
+        if (flags.rateLimitOnce && !rateLimited) {
+          rateLimited = true;
+          res.writeHead(429, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { key: "rate_limiting", message: "Rate-limiting login attempts" } }));
+          return;
+        }
         let password = "";
         try {
           password = JSON.parse(body).password ?? "";
@@ -95,22 +115,71 @@ function startApi(passwordFile) {
           password = "";
         }
         const current = readFileSync(passwordFile, "utf8");
+        if (flags.totp && password && password === current) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { key: "bad_request", message: "No 2FA token found in JSON payload" } }));
+          return;
+        }
         if (password && password === current) {
           const sid = `sid-${sessions.size + 1}-${Math.random().toString(16).slice(2)}`;
           sessions.add(sid);
           res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ session: { valid: true, sid } }));
+          res.end(JSON.stringify({ session: { valid: true, totp: Boolean(flags.totp), sid, message: "password correct" } }));
           return;
         }
         res.writeHead(401, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ session: { valid: false } }));
+        res.end(JSON.stringify({ session: { valid: false, totp: Boolean(flags.totp), sid: null } }));
         return;
       }
-      if (req.method === "DELETE" && req.url === "/api/auth") {
+      if (req.method === "DELETE" && url === "/api/auth") {
         const sid = String(req.headers["x-ftl-sid"] || "");
         sessions.delete(sid);
         res.writeHead(204);
         res.end();
+        return;
+      }
+      const sid = String(req.headers["x-ftl-sid"] || "");
+      if (!sessions.has(sid)) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { key: "unauthorized" } }));
+        return;
+      }
+      if (req.method === "GET" && url.startsWith("/api/config/webserver/api/password")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ config: { webserver: { api: { password: { flags: { env_var: Boolean(flags.envVar) } } } } } }));
+        return;
+      }
+      if (req.method === "GET" && url.startsWith("/api/config/misc/readOnly")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ config: { misc: { readOnly: { value: Boolean(flags.readOnly) } } } }));
+        return;
+      }
+      if (req.method === "PATCH" && url === "/api/config") {
+        if (flags.patchFail) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { key: "internal_error" } }));
+          return;
+        }
+        if (flags.envVar) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "Config items set via environment variables cannot be changed via the API" } }));
+          return;
+        }
+        let next = "";
+        try {
+          next = JSON.parse(body).config.webserver.api.password ?? "";
+        } catch {
+          next = "";
+        }
+        if (!next) {
+          res.writeHead(400);
+          res.end();
+          return;
+        }
+        writeFileSync(passwordFile, next);
+        sessions.clear();
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ config: {} }));
         return;
       }
       res.writeHead(404);
@@ -142,6 +211,7 @@ function vaultWith(initial, overrides = {}) {
     store,
     writes,
     async getSecret(key, opts) {
+      if (overrides.readFails) throw new Error("vault read failed");
       if (Object.prototype.hasOwnProperty.call(store, key)) return store[key];
       if (opts?.optional) return "";
       throw new Error(`missing ${key}`);
@@ -154,6 +224,7 @@ function vaultWith(initial, overrides = {}) {
     },
     async deleteSecret(key, options) {
       writes.push(`delete:${key}`);
+      if (overrides.deleteFails) return { vaultwarden: false, local: true };
       const had = Object.prototype.hasOwnProperty.call(store, key);
       delete store[key];
       if (options?.includeLocal) return { vaultwarden: had, local: had };
@@ -167,22 +238,29 @@ function vaultWith(initial, overrides = {}) {
 async function makeLab(opts = {}) {
   const root = mkdtempSync(join(tmpdir(), "pihole-rotate-"));
   const bin = join(root, "bin");
+  const real = join(root, "real");
   mkdirSync(bin);
+  mkdirSync(real);
   const state = {
     a: join(root, "pw-a"),
     b: join(root, "pw-b"),
     homepage: join(root, "homepage"),
+    containerEnv: join(root, "container.env"),
     argvLog: join(root, "ssh-argv.log"),
+    procLog: join(root, "proc-argv.log"),
     dockerLog: join(root, "docker.log"),
   };
-  writeFileSync(state.a, OLD);
-  writeFileSync(state.b, OLD);
+  writeFileSync(state.a, opts.passwordA ?? OLD);
+  writeFileSync(state.b, opts.passwordB ?? OLD);
   mkdirSync(state.homepage);
+  const keyA = opts.duplicateKey
+    ? [`HOMEPAGE_VAR_PIHOLE_A_KEY=${opts.homepageKey ?? OLD}`, `HOMEPAGE_VAR_PIHOLE_A_KEY=${opts.homepageKey ?? OLD}`]
+    : [`HOMEPAGE_VAR_PIHOLE_A_KEY=${opts.homepageKey ?? OLD}`];
   writeFileSync(
     join(state.homepage, ".env"),
     [
       "HOMEPAGE_VAR_PIHOLE_A_URL=http://192.0.2.4",
-      `HOMEPAGE_VAR_PIHOLE_A_KEY=${opts.homepageKey ?? OLD}`,
+      ...keyA,
       "HOMEPAGE_VAR_PIHOLE_B_URL=http://192.0.2.5",
       `HOMEPAGE_VAR_PIHOLE_B_KEY=${opts.homepageKey ?? OLD}`,
       "OTHER=keep",
@@ -190,52 +268,69 @@ async function makeLab(opts = {}) {
     ].join("\n"),
     { mode: 0o640 },
   );
-  writeFileSync(join(state.homepage, "compose.yaml"), "services:\n  homepage:\n    image: homepage\n");
+  writeFileSync(
+    state.containerEnv,
+    [`HOMEPAGE_VAR_PIHOLE_A_KEY=${opts.containerKey ?? OLD}`, `HOMEPAGE_VAR_PIHOLE_B_KEY=${opts.containerKey ?? OLD}`, ""].join("\n"),
+  );
+  if (!opts.noCompose) {
+    writeFileSync(join(state.homepage, "compose.yaml"), "services:\n  homepage:\n    image: homepage\n");
+  }
+
+  const recorder = (name, realPath) => `#!/bin/bash
+printf '%s' "${name}" >> "$HDC_FAKE_PROC_LOG"
+for arg in "$@"; do printf ' %s' "$arg" >> "$HDC_FAKE_PROC_LOG"; done
+printf '\\n' >> "$HDC_FAKE_PROC_LOG"
+exec ${realPath} "$@"
+`;
+  writeFileSync(join(bin, "curl"), recorder("curl", "/usr/bin/curl"));
+  chmodSync(join(bin, "curl"), 0o755);
 
   writeFileSync(
-    join(bin, "pihole"),
+    join(real, "pihole"),
     `#!/bin/bash
-# SetWebPassword stand-in for the v6 CLI check
-set -euo pipefail
 if [ "\${1:-}" = "-v" ]; then
-  echo "Pi-hole version is v6.0"
-  exit 0
-fi
-if [ "\${1:-}" = "setpassword" ]; then
-  if [ "$#" -gt 1 ]; then
-    echo "password was passed on argv" >&2
-    exit 9
-  fi
-  if [ "\${HDC_FAKE_SET_FAIL:-}" = "1" ]; then
-    exit 1
-  fi
-  if [ "\${HDC_FAKE_SET_SLEEP:-}" = "1" ]; then
-    sleep 30
-  fi
-  IFS= read -r -s PW
-  IFS= read -r -s CONFIRM
-  if [ "$PW" != "$CONFIRM" ]; then
-    exit 1
-  fi
-  printf "%s" "$PW" > "$HDC_FAKE_PW_FILE"
+  echo "Pi-hole version is \${HDC_FAKE_CORE:-v6.9.1}"
   exit 0
 fi
 echo "unexpected pihole args" >&2
 exit 2
 `,
   );
+  chmodSync(join(real, "pihole"), 0o755);
+  writeFileSync(join(bin, "pihole"), recorder("pihole", join(real, "pihole")));
   chmodSync(join(bin, "pihole"), 0o755);
 
   writeFileSync(
-    join(bin, "docker"),
+    join(real, "docker"),
     `#!/bin/bash
 echo "docker $*" >> "$HDC_FAKE_DOCKER_LOG"
-if [ "\${HDC_FAKE_DOCKER_FAIL:-}" = "1" ]; then
+if [ "\${HDC_FAKE_DOCKER_FAIL:-}" = "1" ] && [ "\${1:-}" = "compose" ]; then
   exit 1
+fi
+if [ "\${1:-}" = "compose" ]; then
+  grep '^HOMEPAGE_VAR_PIHOLE_.*_KEY=' "$HDC_FAKE_HOMEPAGE/.env" > "$HDC_FAKE_CONTAINER_ENV"
+  exit 0
+fi
+if [ "\${1:-}" = "inspect" ]; then
+  fmt=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "-f" ]; then fmt="$arg"; fi
+    prev="$arg"
+  done
+  case "$fmt" in
+    *State.Running*) echo true ;;
+    *Health*) echo healthy ;;
+    *Config.Env*) cat "$HDC_FAKE_CONTAINER_ENV" ;;
+    *) echo "" ;;
+  esac
+  exit 0
 fi
 exit 0
 `,
   );
+  chmodSync(join(real, "docker"), 0o755);
+  writeFileSync(join(bin, "docker"), recorder("docker", join(real, "docker")));
   chmodSync(join(bin, "docker"), 0o755);
 
   writeFileSync(
@@ -260,43 +355,58 @@ if (!quoted.startsWith("'") || !quoted.endsWith("'")) {
 }
 const script = quoted.slice(1, -1).replace(/'\\\\''/g, "'");
 const stdin = readFileSync(0);
-const env = { ...process.env, HDC_ROTATE_BIN: process.env.HDC_ROTATE_BIN };
-if (vmid === "110") env.HDC_FAKE_PW_FILE = process.env.HDC_FAKE_PW_A;
+const env = { ...process.env, HDC_ROTATE_BIN: process.env.HDC_ROTATE_BIN, PATH: process.env.HDC_ROTATE_BIN + ":" + process.env.PATH };
+if (vmid === "110") {
+  env.HDC_FAKE_PW_FILE = process.env.HDC_FAKE_PW_A;
+  env.HDC_ROTATE_API = process.env.HDC_FAKE_API_A;
+}
 if (vmid === "112") {
   env.HDC_FAKE_PW_FILE = process.env.HDC_FAKE_PW_B;
-  if (process.env.HDC_FAKE_FAIL_B === "1") env.HDC_FAKE_SET_FAIL = "1";
+  env.HDC_ROTATE_API = process.env.HDC_FAKE_API_B;
   if (process.env.HDC_FAKE_SLEEP_B === "1") env.HDC_FAKE_SET_SLEEP = "1";
 }
 if (vmid === "120") {
   env.HDC_FAKE_DOCKER_LOG = process.env.HDC_FAKE_DOCKER_LOG;
+  env.HDC_FAKE_HOMEPAGE = process.env.HDC_FAKE_HOMEPAGE;
+  env.HDC_FAKE_CONTAINER_ENV = process.env.HDC_FAKE_CONTAINER_ENV;
   if (process.env.HDC_FAKE_DOCKER_FAIL === "1") env.HDC_FAKE_DOCKER_FAIL = "1";
 }
 const rewritten = script.replaceAll("/opt/homepage", process.env.HDC_FAKE_HOMEPAGE);
+if (process.env.HDC_FAKE_SLEEP_B === "1" && vmid === "112" && rewritten.includes("PATCH")) {
+  spawnSync("sleep", ["30"]);
+}
 const result = spawnSync("bash", ["-lc", rewritten], { input: stdin, env, encoding: "utf8" });
 process.stdout.write(result.stdout || "");
 process.stderr.write(result.stderr || "");
+if (process.env.HDC_FAKE_SSH_255_B === "1" && vmid === "112" && rewritten.includes("PATCH")) process.exit(255);
 process.exit(result.status ?? 1);
 `,
   );
   chmodSync(join(bin, "ssh"), 0o755);
 
-  const apiA = await startApi(state.a);
-  const apiB = await startApi(state.b);
+  const apiA = await startApi(state.a, opts.apiA ?? {});
+  const apiB = await startApi(state.b, opts.apiB ?? {});
 
   const prevPath = process.env.PATH;
   process.env.PATH = `${bin}:${prevPath}`;
   process.env.HDC_ROTATE_BIN = bin;
   process.env.HDC_FAKE_ARGV_LOG = state.argvLog;
+  process.env.HDC_FAKE_PROC_LOG = state.procLog;
   process.env.HDC_FAKE_PW_A = state.a;
   process.env.HDC_FAKE_PW_B = state.b;
   process.env.HDC_FAKE_HOMEPAGE = state.homepage;
+  process.env.HDC_FAKE_CONTAINER_ENV = state.containerEnv;
   process.env.HDC_FAKE_DOCKER_LOG = state.dockerLog;
+  process.env.HDC_FAKE_API_A = apiA.url;
+  process.env.HDC_FAKE_API_B = apiB.url;
   writeFileSync(state.argvLog, "");
+  writeFileSync(state.procLog, "");
   cleanups.push(() => {
     process.env.PATH = prevPath;
-    delete process.env.HDC_FAKE_FAIL_B;
     delete process.env.HDC_FAKE_SLEEP_B;
     delete process.env.HDC_FAKE_DOCKER_FAIL;
+    delete process.env.HDC_FAKE_SSH_255_B;
+    delete process.env.HDC_FAKE_CORE;
   });
 
   return { root, bin, state, apiA, apiB };
@@ -307,14 +417,16 @@ function runRotate(lab, vault, extra = {}) {
   return rotatePiHoleWebPassword({
     dryRun: false,
     flags: {},
-    piholeCfg: piholeCfg(),
+    piholeCfg: extra.piholeCfg ?? piholeCfg(),
     homepageCfg: homepageCfg(),
     vault,
     log: (line) => logs.push(line),
     generatePassword: () => NEXT,
     resolveSsh: (hostId) => ({ user: "root", host: `${hostId}.example.invalid` }),
     apiBaseFor: (target) => (target.systemId === "pi-hole-a" ? lab.apiA.url : lab.apiB.url),
-    timeoutMs: extra.timeoutMs ?? 15_000,
+    timeoutMs: extra.timeoutMs ?? 20_000,
+    probeGapMs: 0,
+    uncertainPollMs: extra.uncertainPollMs ?? 2500,
     ...extra,
   }).then((result) => ({ result, logs }));
 }
@@ -323,6 +435,10 @@ function assertNoSecret(text, secrets) {
   for (const secret of secrets) {
     expect(text.includes(secret)).toBe(false);
   }
+}
+
+function backups(lab) {
+  return readdirSync(lab.state.homepage).filter((name) => name.startsWith(".env.hdc-pihole-webpassword-"));
 }
 
 describe("pi-hole webpassword rotation", () => {
@@ -340,6 +456,24 @@ describe("pi-hole webpassword rotation", () => {
     expect(password.length).toBeGreaterThanOrEqual(24);
   });
 
+  it("treats only 401 with session.valid false as a refused password", () => {
+    expect(classifyPiHoleLogin(401, { session: { valid: false } })).toBe("refused");
+    expect(classifyPiHoleLogin(400, { error: { message: "No 2FA token found in JSON payload" } })).toBe("unknown");
+    expect(classifyPiHoleLogin(429, { error: { key: "rate_limiting" } })).toBe("rate_limited");
+    expect(classifyPiHoleLogin(200, { session: { valid: true, sid: "abc" } })).toBe("works");
+  });
+
+  it("fails when a system id cannot be mapped to a homepage widget key", () => {
+    expect(() => homepageKeyNames([{ systemId: "pi-hole-a" }, { systemId: "dns-b" }])).toThrow(/pi-hole-<letter>/);
+    expect(() => homepageKeyNames([])).toThrow(/no Pi-hole/);
+  });
+
+  it("retries a 429 login and then accepts the password", async () => {
+    const lab = await makeLab({ apiA: { rateLimitOnce: true } });
+    const state = await probePiHolePassword(lab.apiA.url, OLD, fetch, { gapMs: 0, retries: 2 });
+    expect(state).toBe("works");
+  });
+
   it("runs the generated guest scripts and rotates both Pi-holes", async () => {
     const lab = await makeLab();
     const vault = vaultWith({ HDC_PIHOLE_WEBPASSWORD: OLD });
@@ -353,20 +487,25 @@ describe("pi-hole webpassword rotation", () => {
     expect(envText).toContain(`HOMEPAGE_VAR_PIHOLE_A_KEY=${NEXT}`);
     expect(envText).toContain("OTHER=keep");
     expect(statSync(join(lab.state.homepage, ".env")).mode & 0o777).toBe(0o640);
-    expect(readFileSync(lab.state.dockerLog, "utf8")).toMatch(/compose restart homepage|restart homepage/);
+    expect(readFileSync(lab.state.containerEnv, "utf8")).toContain(`HOMEPAGE_VAR_PIHOLE_A_KEY=${NEXT}`);
+    const dockerLog = readFileSync(lab.state.dockerLog, "utf8");
+    expect(dockerLog).toMatch(/compose up -d --no-deps --force-recreate homepage/);
+    expect(dockerLog).not.toMatch(/compose restart|docker restart/);
+    expect(backups(lab)).toEqual([]);
     expect(lab.apiA.openSessions()).toBe(0);
     expect(lab.apiB.openSessions()).toBe(0);
-    const argv = readFileSync(lab.state.argvLog, "utf8");
+    const argv = readFileSync(lab.state.argvLog, "utf8") + readFileSync(lab.state.procLog, "utf8");
     assertNoSecret(argv, [OLD, NEXT]);
     assertNoSecret(logs.join("\n"), [OLD, NEXT]);
     assertNoSecret(JSON.stringify(result), [OLD, NEXT]);
+    expect(readFileSync(lab.state.procLog, "utf8")).toMatch(/^curl -K -$/m);
+    expect(readFileSync(lab.state.procLog, "utf8")).not.toMatch(/setpassword/);
     expect(argv).toContain("UserKnownHostsFile=");
     expect(argv).toContain("BatchMode=yes");
   });
 
   it("reports the second Pi-hole failure without changing the vault main key", async () => {
-    const lab = await makeLab();
-    process.env.HDC_FAKE_FAIL_B = "1";
+    const lab = await makeLab({ apiB: { patchFail: true } });
     const vault = vaultWith({ HDC_PIHOLE_WEBPASSWORD: OLD });
     const { result, logs } = await runRotate(lab, vault);
     expect(result.ok).toBe(false);
@@ -382,13 +521,24 @@ describe("pi-hole webpassword rotation", () => {
     assertNoSecret(JSON.stringify(result) + logs.join("\n"), [OLD, NEXT]);
   });
 
+  it("stops in preflight when the password is locked by an environment variable", async () => {
+    const lab = await makeLab({ apiB: { envVar: true } });
+    const vault = vaultWith({ HDC_PIHOLE_WEBPASSWORD: OLD });
+    const { result } = await runRotate(lab, vault);
+    expect(result.ok).toBe(false);
+    expect(result.message).toMatch(/environment variable/);
+    expect(readFileSync(lab.state.a, "utf8")).toBe(OLD);
+    expect(vault.writes).toEqual([]);
+  });
+
   it("reruns after a partial failure and finishes the second Pi-hole", async () => {
     const lab = await makeLab();
-    process.env.HDC_FAKE_FAIL_B = "1";
     const vault = vaultWith({ HDC_PIHOLE_WEBPASSWORD: OLD });
-    const first = await runRotate(lab, vault);
+    const first = await runRotate(lab, vault, { crashAfter: "pihole-a" });
     expect(first.result.ok).toBe(false);
-    delete process.env.HDC_FAKE_FAIL_B;
+    expect(readFileSync(lab.state.a, "utf8")).toBe(NEXT);
+    expect(readFileSync(lab.state.b, "utf8")).toBe(OLD);
+    expect(vault.store.HDC_PIHOLE_WEBPASSWORD).toBe(OLD);
     const second = await runRotate(lab, vault);
     expect(second.result.ok).toBe(true);
     expect(readFileSync(lab.state.b, "utf8")).toBe(NEXT);
@@ -407,7 +557,7 @@ describe("pi-hole webpassword rotation", () => {
     expect(vault.store.HDC_PIHOLE_WEBPASSWORD).toBe(OLD);
   });
 
-  it("keeps the pending key when the main vault save fails after the hosts change", async () => {
+  it("keeps the pending key when the main vault save fails after homepage", async () => {
     const lab = await makeLab();
     const vault = vaultWith({ HDC_PIHOLE_WEBPASSWORD: OLD }, { saveFails: "HDC_PIHOLE_WEBPASSWORD" });
     const { result } = await runRotate(lab, vault);
@@ -415,22 +565,67 @@ describe("pi-hole webpassword rotation", () => {
     expect(result.main_key_updated).toBe(false);
     expect(readFileSync(lab.state.a, "utf8")).toBe(NEXT);
     expect(readFileSync(lab.state.b, "utf8")).toBe(NEXT);
+    expect(readFileSync(join(lab.state.homepage, ".env"), "utf8")).toContain(`HOMEPAGE_VAR_PIHOLE_A_KEY=${NEXT}`);
     expect(vault.store.HDC_PIHOLE_WEBPASSWORD).toBe(OLD);
     expect(vault.store.HDC_PIHOLE_WEBPASSWORD_NEXT).toBe(NEXT);
     expect(result.rerun_safe).toBe(true);
+    expect(result.message).toMatch(/backup/);
   });
 
-  it("keeps the pending key when the homepage update fails", async () => {
+  it("keeps the new homepage file when recreate fails, and a rerun recreates the container", async () => {
     const lab = await makeLab();
     process.env.HDC_FAKE_DOCKER_FAIL = "1";
     const vault = vaultWith({ HDC_PIHOLE_WEBPASSWORD: OLD });
     const { result, logs } = await runRotate(lab, vault);
     expect(result.ok).toBe(false);
-    expect(result.homepage_updated).toBe(false);
-    expect(vault.store.HDC_PIHOLE_WEBPASSWORD).toBe(NEXT);
+    expect(result.main_key_updated).toBe(false);
+    expect(vault.store.HDC_PIHOLE_WEBPASSWORD).toBe(OLD);
     expect(vault.store.HDC_PIHOLE_WEBPASSWORD_NEXT).toBe(NEXT);
+    expect(readFileSync(join(lab.state.homepage, ".env"), "utf8")).toContain(`HOMEPAGE_VAR_PIHOLE_A_KEY=${NEXT}`);
+    expect(readFileSync(lab.state.containerEnv, "utf8")).toContain(`HOMEPAGE_VAR_PIHOLE_A_KEY=${OLD}`);
+    expect(result.homepage_backup).toMatch(/\.env\.hdc-pihole-webpassword-/);
+    expect(backups(lab).length).toBe(1);
+    expect(statSync(join(lab.state.homepage, backups(lab)[0])).mode & 0o777).toBe(0o600);
     assertNoSecret(logs.join("\n") + JSON.stringify(result), [OLD, NEXT]);
+    delete process.env.HDC_FAKE_DOCKER_FAIL;
+    const rerun = await runRotate(lab, vault);
+    expect(rerun.result.ok).toBe(true);
+    expect(readFileSync(lab.state.containerEnv, "utf8")).toContain(`HOMEPAGE_VAR_PIHOLE_A_KEY=${NEXT}`);
+    expect(readFileSync(lab.state.dockerLog, "utf8")).toMatch(/force-recreate/);
   });
+
+  it("reruns cleanly from each crash point", async () => {
+    const points = ["pending", "pihole-a", "pihole-b", "homepage-env", "homepage", "main", "pending-delete"];
+    for (const point of points) {
+      const lab = await makeLab();
+      const vault = vaultWith({ HDC_PIHOLE_WEBPASSWORD: OLD });
+      const first = await runRotate(lab, vault, { crashAfter: point });
+      expect(first.result.ok, point).toBe(false);
+      if (point === "homepage-env") {
+        expect(readFileSync(join(lab.state.homepage, ".env"), "utf8")).toContain(`=${NEXT}`);
+        expect(readFileSync(lab.state.containerEnv, "utf8")).toContain(`=${OLD}`);
+      }
+      if (point === "main") {
+        expect(vault.store.HDC_PIHOLE_WEBPASSWORD).toBe(NEXT);
+        expect(vault.store.HDC_PIHOLE_WEBPASSWORD_NEXT).toBe(NEXT);
+        expect(first.result.main_key_updated).toBe(true);
+      }
+      if (point === "pending-delete") {
+        expect(vault.store.HDC_PIHOLE_WEBPASSWORD).toBe(NEXT);
+        expect(vault.store.HDC_PIHOLE_WEBPASSWORD_NEXT).toBeUndefined();
+        expect(readFileSync(lab.state.a, "utf8")).toBe(NEXT);
+        expect(readFileSync(lab.state.containerEnv, "utf8")).toContain(`HOMEPAGE_VAR_PIHOLE_A_KEY=${NEXT}`);
+        continue;
+      }
+      const second = await runRotate(lab, vault);
+      expect(second.result.ok, `${point}: ${second.result.message}`).toBe(true);
+      expect(readFileSync(lab.state.a, "utf8")).toBe(NEXT);
+      expect(readFileSync(lab.state.b, "utf8")).toBe(NEXT);
+      expect(readFileSync(lab.state.containerEnv, "utf8")).toContain(`HOMEPAGE_VAR_PIHOLE_B_KEY=${NEXT}`);
+      expect(vault.store.HDC_PIHOLE_WEBPASSWORD).toBe(NEXT);
+      expect(vault.store.HDC_PIHOLE_WEBPASSWORD_NEXT).toBeUndefined();
+    }
+  }, 60_000);
 
   it("dry-run writes nothing and names consumers", async () => {
     const lab = await makeLab();
@@ -444,7 +639,7 @@ describe("pi-hole webpassword rotation", () => {
     expect(vault.writes).toEqual([]);
     expect(readFileSync(lab.state.a, "utf8")).toBe(OLD);
     expect(readFileSync(join(lab.state.homepage, ".env"), "utf8")).toBe(beforeEnv);
-    expect(existsSync(lab.state.dockerLog) ? readFileSync(lab.state.dockerLog, "utf8") : "").not.toMatch(/restart/);
+    expect(existsSync(lab.state.dockerLog) ? readFileSync(lab.state.dockerLog, "utf8") : "").not.toMatch(/force-recreate|restart/);
     expect(lab.apiA.openSessions()).toBe(0);
     expect(lab.apiB.openSessions()).toBe(0);
     assertNoSecret(logs.join("\n") + JSON.stringify(result), [OLD, NEXT]);
@@ -467,6 +662,57 @@ describe("pi-hole webpassword rotation", () => {
     expect(result.message).toMatch(/app password/);
     expect(readFileSync(lab.state.a, "utf8")).toBe(OLD);
     expect(vault.writes).toEqual([]);
+  });
+
+  it("stops when a homepage key is missing or duplicated, or the compose file is absent", async () => {
+    const missingCompose = await makeLab({ noCompose: true });
+    const vault = vaultWith({ HDC_PIHOLE_WEBPASSWORD: OLD });
+    const noCompose = await runRotate(missingCompose, vault);
+    expect(noCompose.result.ok).toBe(false);
+    expect(noCompose.result.message).toMatch(/compose file is missing/);
+
+    const dup = await makeLab({ duplicateKey: true });
+    const duplicated = await runRotate(dup, vaultWith({ HDC_PIHOLE_WEBPASSWORD: OLD }));
+    expect(duplicated.result.ok).toBe(false);
+    expect(duplicated.result.message).toMatch(/exactly once/);
+  });
+
+  it("stops in preflight when two-factor login is on or no password is set", async () => {
+    const totp = await makeLab({ apiA: { totp: true } });
+    const totpResult = await runRotate(totp, vaultWith({ HDC_PIHOLE_WEBPASSWORD: OLD }));
+    expect(totpResult.result.ok).toBe(false);
+    expect(totpResult.result.message).toMatch(/two-factor/);
+    expect(readFileSync(totp.state.a, "utf8")).toBe(OLD);
+
+    const open = await makeLab({ passwordA: "" });
+    const openResult = await runRotate(open, vaultWith({ HDC_PIHOLE_WEBPASSWORD: OLD }));
+    expect(openResult.result.ok).toBe(false);
+    expect(openResult.result.message).toMatch(/no admin password/);
+  });
+
+  it("refuses Pi-hole v5 before any change", async () => {
+    const lab = await makeLab();
+    process.env.HDC_FAKE_CORE = "v5.18.4";
+    const { result } = await runRotate(lab, vaultWith({ HDC_PIHOLE_WEBPASSWORD: OLD }));
+    expect(result.ok).toBe(false);
+    expect(result.message).toMatch(/v5/);
+    expect(readFileSync(lab.state.a, "utf8")).toBe(OLD);
+  });
+
+  it("does not treat a failed Vaultwarden delete as success when the read still finds the key", async () => {
+    const vault = vaultWith({ HDC_PIHOLE_WEBPASSWORD_NEXT: NEXT }, { deleteFails: true });
+    await expect(deletePendingSecret(vault, "HDC_PIHOLE_WEBPASSWORD_NEXT")).rejects.toThrow(/still readable|not confirmed/);
+    const gone = vaultWith({});
+    await deletePendingSecret(gone, "HDC_PIHOLE_WEBPASSWORD_NEXT");
+  });
+
+  it("polls after SSH exit 255 and accepts the password if the guest finished", async () => {
+    const lab = await makeLab();
+    process.env.HDC_FAKE_SSH_255_B = "1";
+    const vault = vaultWith({ HDC_PIHOLE_WEBPASSWORD: OLD });
+    const { result } = await runRotate(lab, vault);
+    expect(result.ok).toBe(true);
+    expect(readFileSync(lab.state.b, "utf8")).toBe(NEXT);
   });
 
   it("reports unknown when interrupted after a set command was sent", async () => {
@@ -495,6 +741,8 @@ describe("pi-hole webpassword rotation", () => {
           resolveSsh: (hostId) => ({ user: "root", host: hostId }),
           apiBaseFor: (target) => target.systemId === "pi-hole-a" ? ${JSON.stringify(lab.apiA.url)} : ${JSON.stringify(lab.apiB.url)},
           timeoutMs: 20000,
+          probeGapMs: 0,
+          uncertainPollMs: 1500,
           log: () => {},
         });
         process.stdout.write(JSON.stringify(result));
@@ -520,59 +768,58 @@ describe("pi-hole webpassword rotation", () => {
     const started = Date.now();
     while (Date.now() - started < 8000) {
       const argv = readFileSync(lab.state.argvLog, "utf8");
-      if (argv.includes("pct exec 112") && argv.includes("setpassword")) break;
+      const last = argv.trim().split("--").pop() || "";
+      if (last.includes("pct exec 112") && last.includes("PATCH")) break;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     child.kill("SIGINT");
     const code = await Promise.race([
       closed,
-      new Promise((_, reject) => setTimeout(() => reject(new Error(`interrupt child did not exit: ${stderr}`)), 8000)),
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`interrupt child did not exit: ${stderr}`)), 12000)),
     ]);
     expect(code === 0 || code === null || typeof code === "number").toBe(true);
     expect(stdout, stderr).toMatch(/\{/);
     const result = JSON.parse(stdout);
-    expect(result.ok).toBe(false);
+    expect(result.ok, stdout + stderr).toBe(false);
+    expect(result.message, stdout).toMatch(/unknown, may still change; rerun|interrupt/);
     const hostB = result.hosts.find((h) => h.system_id === "pi-hole-b");
-    expect(hostB.new_password === "unknown" || hostB.old_password === "unknown" || result.message.includes("interrupt")).toBe(true);
+    expect(hostB.new_password === "unknown" || hostB.old_password === "unknown" || result.message.includes("interrupt"), stdout).toBe(true);
+    expect(result.main_key_updated).toBe(false);
     assertNoSecret(stdout + stderr, [OLD, NEXT]);
-  }, 15000);
+  }, 20000);
 
   it("executes the generated scripts directly", async () => {
     const lab = await makeLab();
     const env = {
       ...process.env,
       HDC_ROTATE_BIN: lab.bin,
+      HDC_ROTATE_API: lab.apiA.url,
       HDC_FAKE_PW_FILE: lab.state.a,
       HDC_FAKE_DOCKER_LOG: lab.state.dockerLog,
+      HDC_FAKE_HOMEPAGE: lab.state.homepage,
+      HDC_FAKE_CONTAINER_ENV: lab.state.containerEnv,
+      HDC_FAKE_PROC_LOG: lab.state.procLog,
       PATH: `${lab.bin}:${process.env.PATH}`,
     };
     const pre = await runBash(piHolePreflightScript(), "", env);
     expect(pre.status).toBe(0);
-    const set = await runBash(piHoleSetPasswordScript(), `${NEXT}\n${NEXT}\n`, env);
-    expect(set.status).toBe(0);
+    const set = await runBash(piHoleSetPasswordScript(), `${OLD}\n${NEXT}\n`, env);
+    expect(set.status, set.stderr).toBe(0);
     expect(readFileSync(lab.state.a, "utf8")).toBe(NEXT);
-    assertNoSecret(set.stdout + set.stderr, [NEXT]);
+    assertNoSecret(set.stdout + set.stderr + readFileSync(lab.state.procLog, "utf8"), [OLD, NEXT]);
 
-    const homeEnv = { ...env };
-    const preHome = homepagePreflightScript(lab.state.homepage, [
-      "HOMEPAGE_VAR_PIHOLE_A_KEY",
-      "HOMEPAGE_VAR_PIHOLE_B_KEY",
-    ]);
-    const preHomeResult = await runBash(preHome, `${OLD}\n\n`, homeEnv);
-    expect(preHomeResult.status).toBe(0);
-    const update = homepageUpdateScript(lab.state.homepage, ".env.hdc-test-backup", [
-      "HOMEPAGE_VAR_PIHOLE_A_KEY",
-      "HOMEPAGE_VAR_PIHOLE_B_KEY",
-    ]);
-    const updated = await runBash(update, `${NEXT}\n`, homeEnv);
-    expect(updated.status).toBe(0);
-    const verified = await runBash(
-      homepageVerifyScript(lab.state.homepage, ["HOMEPAGE_VAR_PIHOLE_A_KEY", "HOMEPAGE_VAR_PIHOLE_B_KEY"]),
-      `${NEXT}\n`,
-      homeEnv,
-    );
-    expect(verified.status).toBe(0);
-    expect(existsSync(join(lab.state.homepage, ".env.hdc-test-backup"))).toBe(true);
+    const keys = ["HOMEPAGE_VAR_PIHOLE_A_KEY", "HOMEPAGE_VAR_PIHOLE_B_KEY"];
+    const preHomeResult = await runBash(homepagePreflightScript(lab.state.homepage, keys), `${OLD}\n\n`, env);
+    expect(preHomeResult.status, preHomeResult.stderr).toBe(0);
+    const written = await runBash(homepageWriteScript(lab.state.homepage, ".env.hdc-test-backup", keys), `${NEXT}\n`, env);
+    expect(written.status, written.stderr).toBe(0);
+    expect(statSync(join(lab.state.homepage, ".env.hdc-test-backup")).mode & 0o777).toBe(0o600);
+    const recreated = await runBash(homepageRecreateScript(lab.state.homepage), "", env);
+    expect(recreated.status, recreated.stderr).toBe(0);
+    const verified = await runBash(homepageVerifyScript(lab.state.homepage, keys), `${NEXT}\n`, env);
+    expect(verified.status, verified.stderr).toBe(0);
+    expect(verified.stdout.trim()).toBe("match");
+    assertNoSecret(verified.stdout + verified.stderr, [NEXT]);
   });
 });
 

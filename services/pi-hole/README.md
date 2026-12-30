@@ -36,18 +36,25 @@ The vault key is `HDC_PIHOLE_WEBPASSWORD`, or `webpassword_vault_key` when that 
 
 Order:
 
-1. Read-only preflight: both Pi-holes answer, the password command exists, API login works, and the homepage host has its `.env`.
+1. Read-only preflight: both Pi-holes are v6, `curl` is installed, two-factor login is off, a password is set, the password is not locked by an environment variable or read-only config, API login works, and the homepage host has a compose file and each widget key exactly once.
 2. Save the new password to `<KEY>_NEXT` with a confirmed vault write. The main key still holds the old password.
-3. Set the password on each Pi-hole and confirm the new password logs in and the old password is refused. Each API session is closed.
-4. Save the new password to the main key, update only the homepage `HOMEPAGE_VAR_PIHOLE_*_KEY` lines, keep owner and mode, restart the homepage container, verify, then delete the pending key.
+3. Set the password on each Pi-hole through the local API and confirm the new password logs in and the old password is refused.
+4. Write only the homepage `HOMEPAGE_VAR_PIHOLE_*_KEY` lines, recreate the homepage container, and verify both the `.env` file and the running container environment.
+5. Save the new password to the main key, delete the pending key, then delete the homepage `.env` backup.
 
-The pending key is written first so a crash still leaves the new password in the vault. The main key stays on the old value until both Pi-holes accept the new password, so query and other vault readers are not pointed at a password one host still rejects. A rerun reuses `<KEY>_NEXT` and checks which password each host currently accepts.
+The pending key is written first so a crash still leaves the new password in the vault. The main key stays on the old value until both Pi-holes and homepage accept the new password. A rerun reuses `<KEY>_NEXT`. If the homepage `.env` was written but the container was not recreated, the rerun recreates it and compares the container environment, not only the file.
 
-Pi-hole v6 `pihole setpassword` and v5 `pihole -a -p` read the password from stdin when called with no argument. The password is sent twice on SSH stdin, using the same Proxmox SSH user and options as `pct exec`. It is not placed on argv. The existing configure path still passes `pihole setpassword '<password>'` on argv; this rotation does not use that path.
+Pi-hole v6 is changed with `PATCH /api/config` after a login on the guest itself. The login body, the new password, and the session id stay off argv: `curl` reads its config from stdin, and request bodies are mode-600 files removed by a trap. `pihole setpassword` is not used. With no argument it reads stdin, then runs `pihole-FTL --config webserver.api.password <password>`, which puts the password in the process list. Pi-hole v5 is refused for the same reason. The existing configure path still passes `pihole setpassword '<password>'` on argv; this rotation does not use that path.
 
-If one host fails, the report says for each host whether the new password works, the old password works, or the state is unknown. Neither password is printed. Rerunning is safe while the pending key remains. If a set command was sent and not confirmed, including Ctrl-C or a timeout, the host state is `unknown` rather than unchanged.
+A wrong password is only HTTP 401 with `session.valid` false. HTTP 400 is not treated as a refusal: with two-factor login on, FTL answers 400 when the code is missing, and preflight stops if two-factor login is on. Preflight also stops when no password is set, because any login then looks valid. FTL allows three password checks per second and answers 429 above that. Logins on one host are spaced, and a 429 is retried after a delay.
 
-The homepage widget key in this clump is the admin web password, injected as `HOMEPAGE_VAR_PIHOLE_<LETTER>_KEY`. If the live `.env` value is neither the current nor the pending web password, the run stops and treats that key as an app password. Other consumers: Pi-hole query, deploy, configure, and group sync read the vault at run time. Uptime Kuma and Gatus examples check the admin URL or DNS and do not store this password. This repo has no nebula-sync, gravity-sync, or Pi-hole exporter that reads it. A leftover plain-text `defaults.pihole.webpassword` is only a fallback when the vault key is missing; rotation does not rewrite it.
+If one host fails, the report says for each host whether the new password works, the old password works, or the state is unknown. Neither password is printed. After a timeout or an SSH exit 255, the guest command may still finish, so the run polls for a few seconds. If the new password still does not work, the state is `unknown, may still change; rerun`.
+
+The homepage backup is mode 600, or the original `.env` mode when that mode is stricter. It holds the old widget password and the other homepage secrets. If recreate or verification fails after the Pi-holes already have the new password, the backup is kept and named in the failure, and the `.env` is left on the new password. Restoring the old homepage password at that point would make the widget use a password the Pi-holes reject. The backup is deleted only after the main key is saved and the pending key is deleted. A pending-key delete succeeds only when Vaultwarden reports the delete, or a fresh vault read returns exactly `missing`. A failed read is not treated as gone.
+
+Ctrl-C reports the hosts, whether homepage was updated, whether the main key was saved, and the backup path when one remains.
+
+The homepage widget key in this clump is the admin web password, injected as `HOMEPAGE_VAR_PIHOLE_<LETTER>_KEY`. The letter comes from the same `pi-hole-<letter>` mapping the homepage widget uses. If the live `.env` value is neither the current nor the pending web password, the run stops and treats that key as an app password. Other consumers: Pi-hole query, deploy, configure, and group sync read the vault at run time. Uptime Kuma and Gatus examples check the admin URL or DNS and do not store this password. This repo has no nebula-sync, gravity-sync, or Pi-hole exporter that reads it. A leftover plain-text `defaults.pihole.webpassword` is only a fallback when the vault key is missing; rotation does not rewrite it.
 
 ## Allowlist (exceptions)
 

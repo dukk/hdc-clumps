@@ -3,21 +3,22 @@
  *
  * Command: hdc run service pi-hole maintain -- --only webpassword [--dry-run]
  *
- * Order (pending key first, main key last):
+ * Order:
  * 1. Read-only preflight on every Pi-hole and the homepage host.
  * 2. Save the new password to <KEY>_NEXT with setSecretConfirmed.
- * 3. Set and verify each Pi-hole. The main vault key still holds the old password.
- * 4. Save the new password to the main key, update homepage, verify, then delete the pending key.
+ * 3. Set and verify each Pi-hole through the v6 API. The main vault key still holds the old password.
+ * 4. Update and verify homepage, including the running container.
+ * 5. Save the new password to the main key, then delete the pending key and the homepage backup.
  *
- * The pending key is written before any host changes so a crash still leaves the
- * new password recoverable. The main key stays on the old value until both
- * Pi-holes accept the new password, so a partial failure does not point every
- * consumer at a password one host still rejects.
+ * The pending key is written before any host change so a crash still leaves the new password
+ * recoverable. The main key stays on the old value until both Pi-holes and homepage accept the
+ * new password. A homepage failure can then be rerun: the widget file still holds a password
+ * the vault knows, and the pending key still holds the new one.
  *
- * Password set route: Pi-hole v6 `pihole setpassword` and v5 `pihole -a -p`
- * both read the password from the terminal when called with no argument
- * (`read -s`). The password is sent twice on SSH stdin. It is never placed in
- * argv. `pihole setpassword <password>` would put it on the process list.
+ * Pi-hole v6 password changes go through the guest API. `pihole setpassword` is not used:
+ * with no argument it reads stdin, then `setFTLConfigValue` runs
+ * `pihole-FTL --config webserver.api.password <password>`, which puts the password in argv.
+ * Pi-hole v5 is refused because `pihole -a -p` has the same argv exposure.
  */
 
 import { spawn } from "node:child_process";
@@ -30,7 +31,7 @@ import { loadClumpConfigFromClumpRoot } from "hdc/package/clump-run-config.mjs";
 import { repoRoot } from "hdc/cli/paths.mjs";
 import { join } from "node:path";
 
-import { normalizePiHoleConfig, resolvePiHoleDeployments } from "./deployments.mjs";
+import { instanceLetterFromSystemId, normalizePiHoleConfig, resolvePiHoleDeployments } from "./deployments.mjs";
 import { webPasswordVaultKey } from "./inventory.mjs";
 import { readVaultSecret } from "../../../infrastructure/proxmox/lib/lxc-root-password.mjs";
 import { resolvePveSshForHost } from "../../../infrastructure/proxmox/lib/proxmox-pve-ssh.mjs";
@@ -56,7 +57,7 @@ export const PVE_SSH_OPTS = Object.freeze([
 
 const SHELL_PATH_EXPORT = [
   'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"',
-  // Tests set HDC_ROTATE_BIN so the real script can find a stand-in pihole or docker.
+  // Tests set HDC_ROTATE_BIN so the real script can find a stand-in pihole, docker, or curl.
   // SSH does not forward this variable, so a live guest keeps the normal PATH.
   'if test -n "${HDC_ROTATE_BIN:-}"; then PATH="$HDC_ROTATE_BIN:$PATH"; fi',
 ].join("\n");
@@ -67,6 +68,9 @@ const PASSWORD_ALPHABET = [
   ..."23456789",
 ].join("");
 
+/** FTL allows this many password checks in one second. The next check in that second is 429. */
+export const MAX_PASSWORD_ATTEMPTS_PER_SECOND = 3;
+
 export const PASSWORD_CONSUMERS = Object.freeze([
   {
     id: "pi-hole-runtime",
@@ -76,7 +80,7 @@ export const PASSWORD_CONSUMERS = Object.freeze([
   {
     id: "homepage-widget",
     detail:
-      "Homepage Pi-hole widgets read HOMEPAGE_VAR_PIHOLE_<LETTER>_KEY from the homepage .env. That value is the admin web password injected from the vault, not a separate app password. This rotation updates only those KEY lines and restarts the homepage container.",
+      "Homepage Pi-hole widgets read HOMEPAGE_VAR_PIHOLE_<LETTER>_KEY from the homepage .env. That value is the admin web password injected from the vault, not a separate app password. This rotation updates only those KEY lines and recreates the homepage container so the new env_file is loaded.",
   },
   {
     id: "pi-hole-plaintext-fallback",
@@ -98,6 +102,9 @@ export const PASSWORD_CONSUMERS = Object.freeze([
       "No nebula-sync, gravity-sync, or Pi-hole exporter package in this repo reads the admin password.",
   },
 ]);
+
+/** @type {Map<string, number>} */
+const lastProbeAt = new Map();
 
 /**
  * @param {unknown} v
@@ -144,36 +151,108 @@ export function redactText(value, secrets) {
 }
 
 /**
- * Guest script that sets the admin password. The password is read from stdin
- * by `pihole setpassword` (v6) or `pihole -a -p` (v5). Neither invocation
- * receives the password as an argument.
+ * @param {number} ms
  */
-export function piHoleSetPasswordScript() {
-  return [
-    "set -euo pipefail",
-    SHELL_PATH_EXPORT,
-    "command -v pihole >/dev/null",
-    'core="$(pihole -v 2>/dev/null | awk \'/Pi-hole version/ { print $NF; exit }\')"',
-    'case "$core" in',
-    "  v6*) pihole setpassword ;;",
-    "  v5*) pihole -a -p ;;",
-    '  *) echo "unsupported Pi-hole core ${core:-unknown}" >&2; exit 2 ;;',
-    "esac",
-  ].join("\n");
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /**
- * Read-only guest check: Pi-hole is installed and the password command exists.
+ * Homepage widget keys for every Pi-hole deployment. A system id that is not
+ * `pi-hole-<letter>` is an error: dropping it would let homepage checks pass with nothing to check.
+ * @param {{ systemId: string }[]} targets
+ */
+export function homepageKeyNames(targets) {
+  if (!Array.isArray(targets) || targets.length === 0) {
+    throw new Error("no Pi-hole deployments to map onto homepage widget keys");
+  }
+  const keys = [];
+  for (const target of targets) {
+    const letter = instanceLetterFromSystemId(String(target.systemId ?? ""));
+    const slug = letter ? piholeInstanceEnvSlug(letter) : "";
+    if (!letter || !slug) {
+      throw new Error(`${target.systemId}: system id is not pi-hole-<letter>; homepage widget key cannot be mapped`);
+    }
+    keys.push(`HOMEPAGE_VAR_PIHOLE_${slug}_KEY`);
+  }
+  return keys;
+}
+
+const GUEST_API_HELPERS = [
+  "json_escape() {",
+  "  local LC_ALL=C s c out i code",
+  "  s=$(cat)",
+  "  out='\"'",
+  "  for ((i = 0; i < ${#s}; i++)); do",
+  "    c=${s:i:1}",
+  '    case "$c" in',
+  `      '"') out+='\\"' ;;`,
+  `      '\\') out+="\\\\\\\\" ;;`,
+  `      $'\\n') out+='\\n' ;;`,
+  `      $'\\r') out+='\\r' ;;`,
+  `      $'\\t') out+='\\t' ;;`,
+  "      *)",
+  `        printf -v code '%d' "'$c"`,
+  '        if test "$code" -lt 32; then',
+  `          printf -v c '\\\\u%04x' "$code"`,
+  "        fi",
+  '        out+="$c"',
+  "        ;;",
+  "    esac",
+  "  done",
+  "  out+='\"'",
+  `  printf '%s' "$out"`,
+  "}",
+  "",
+  "api_base() {",
+  "  # Live guests use the local Pi-hole API. Tests set HDC_ROTATE_API; SSH does not forward it.",
+  `  printf '%s' "\${HDC_ROTATE_API:-http://127.0.0.1}"`,
+  "}",
+  "",
+  "# curl config is stdin, so the session id and the request body path stay off argv.",
+  "curl_api() {",
+  '  local method="$1" path="$2" body="$3" sid="$4" out="$5"',
+  "  {",
+  `    printf 'silent\\n'`,
+  `    printf 'show-error\\n'`,
+  `    printf 'url = "%s%s"\\n' "$(api_base)" "$path"`,
+  `    printf 'request = "%s"\\n' "$method"`,
+  `    printf 'header = "Accept: application/json"\\n'`,
+  `    printf 'header = "Content-Type: application/json"\\n'`,
+  '    if test -n "$sid"; then',
+  `      printf 'header = "X-FTL-SID: %s"\\n' "$sid"`,
+  "    fi",
+  '    if test -n "$body"; then',
+  `      printf 'data-binary = "@%s"\\n' "$body"`,
+  "    fi",
+  `    printf 'output = "%s"\\n' "$out"`,
+  `    printf 'write-out = "%%{http_code}"\\n'`,
+  "  } | curl -K -",
+  "}",
+  "",
+  "json_sid() {",
+  `  sed -n 's/.*"sid"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "$1" | head -n 1`,
+  "}",
+  "",
+  "json_true() {",
+  `  grep -Eq "\\"$2\\"[[:space:]]*:[[:space:]]*true" "$1"`,
+  "}",
+].join("\n");
+
+/**
+ * Read-only guest check: Pi-hole v6 and curl. v5 is refused because its password
+ * command puts the password in argv.
  */
 export function piHolePreflightScript() {
   return [
     "set -euo pipefail",
     SHELL_PATH_EXPORT,
+    'if ! command -v curl >/dev/null; then echo "curl is not installed" >&2; exit 2; fi',
     "command -v pihole >/dev/null",
     'core="$(pihole -v 2>/dev/null | awk \'/Pi-hole version/ { print $NF; exit }\')"',
     'case "$core" in',
-    "  v6*) command -v pihole >/dev/null; grep -q SetWebPassword \"$(command -v pihole)\" ;;",
-    "  v5*) command -v pihole >/dev/null ;;",
+    "  v6*) ;;",
+    '  v5*) echo "Pi-hole v5 cannot set the admin password without putting it in the process list" >&2; exit 2 ;;',
     '  *) echo "unsupported Pi-hole core ${core:-unknown}" >&2; exit 2 ;;',
     "esac",
     'printf "core=%s\\n" "$core"',
@@ -181,25 +260,150 @@ export function piHolePreflightScript() {
 }
 
 /**
- * Homepage .env update. Password arrives on stdin. Only KEY lines change.
- * Owner and mode are preserved. Backup path is unique to this run.
+ * Set the v6 admin password through the local API.
+ * Stdin is the password that currently logs in, then the new password.
+ * Neither password nor the session id is passed as an argument.
+ */
+export function piHoleSetPasswordScript() {
+  return [
+    "set -euo pipefail",
+    SHELL_PATH_EXPORT,
+    'if ! command -v curl >/dev/null; then echo "curl is not installed" >&2; exit 2; fi',
+    "command -v pihole >/dev/null",
+    'core="$(pihole -v 2>/dev/null | awk \'/Pi-hole version/ { print $NF; exit }\')"',
+    'case "$core" in',
+    "  v6*) ;;",
+    '  v5*) echo "Pi-hole v5 cannot set the admin password without putting it in the process list" >&2; exit 2 ;;',
+    '  *) echo "unsupported Pi-hole core ${core:-unknown}" >&2; exit 2 ;;',
+    "esac",
+    "IFS= read -r LOGIN_PW",
+    "IFS= read -r NEW_PW",
+    'test -n "$LOGIN_PW"',
+    'test -n "$NEW_PW"',
+    "umask 077",
+    'TMP="$(mktemp -d)"',
+    "trap 'rm -rf \"$TMP\"' EXIT",
+    GUEST_API_HELPERS,
+    'printf \'{"password":%s}\' "$(printf \'%s\' "$LOGIN_PW" | json_escape)" > "$TMP/login.json"',
+    "attempt=0",
+    "code=000",
+    'while test "$attempt" -lt 6; do',
+    "  attempt=$((attempt + 1))",
+    '  code="$(curl_api POST /api/auth "$TMP/login.json" "" "$TMP/login.out" || true)"',
+    '  if test "$code" != 429; then break; fi',
+    "  sleep 1",
+    "done",
+    'if test "$code" != 200 || ! json_true "$TMP/login.out" valid; then',
+    '  echo "API login failed" >&2',
+    "  exit 3",
+    "fi",
+    'if grep -q "app-password correct" "$TMP/login.out"; then',
+    '  echo "login used an app password session" >&2',
+    "  exit 3",
+    "fi",
+    'SID="$(json_sid "$TMP/login.out")"',
+    'test -n "$SID"',
+    'printf \'{"config":{"webserver":{"api":{"password":%s}}}}\' "$(printf \'%s\' "$NEW_PW" | json_escape)" > "$TMP/patch.json"',
+    "attempt=0",
+    "code=000",
+    'while test "$attempt" -lt 6; do',
+    "  attempt=$((attempt + 1))",
+    '  code="$(curl_api PATCH /api/config "$TMP/patch.json" "$SID" "$TMP/patch.out" || true)"',
+    '  if test "$code" != 429; then break; fi',
+    "  sleep 1",
+    "done",
+    'if test "$code" != 200; then',
+    '  if grep -q "environment variables" "$TMP/patch.out"; then',
+    '    echo "password is set by an environment variable and cannot be changed through the API" >&2',
+    '  elif grep -q "read-only mode" "$TMP/patch.out"; then',
+    '    echo "Pi-hole config is read-only" >&2',
+    '  elif grep -q "app session" "$TMP/patch.out"; then',
+    '    echo "app password session cannot change the web password" >&2',
+    "  else",
+    '    echo "API password change failed" >&2',
+    "  fi",
+    "  curl_api DELETE /api/auth \"\" \"$SID\" \"$TMP/logout.out\" >/dev/null || true",
+    "  exit 4",
+    "fi",
+    // FTL ends sessions when the password changes, so a failed logout after success is fine.
+    'curl_api DELETE /api/auth "" "$SID" "$TMP/logout.out" >/dev/null || true',
+    'printf "password=set\\n"',
+  ].join("\n");
+}
+
+/**
+ * @param {string} composePath
+ */
+function composePresentCheck(composePath) {
+  return [
+    `COMPOSE=${shellQuote(composePath)}`,
+    'if ! test -f "$COMPOSE/compose.yaml" && ! test -f "$COMPOSE/docker-compose.yml" && ! test -f "$COMPOSE/compose.yml"; then',
+    '  echo "homepage compose file is missing" >&2',
+    "  exit 6",
+    "fi",
+  ];
+}
+
+/**
+ * Read-only homepage preflight. Stdin is the current password, then the pending password.
+ * Each widget key must exist exactly once and match one of those passwords.
+ * @param {string} composePath
+ * @param {string[]} keyNames
+ */
+export function homepagePreflightScript(composePath, keyNames) {
+  return [
+    "set -euo pipefail",
+    ...composePresentCheck(composePath),
+    'ENV="$COMPOSE/.env"',
+    'test -d "$COMPOSE"',
+    'test -f "$ENV"',
+    "command -v docker >/dev/null",
+    "IFS= read -r PW",
+    "IFS= read -r PENDING || true",
+    `KEYS=${shellQuote(keyNames.join(" "))}`,
+    'test -n "$KEYS"',
+    "for key in $KEYS; do",
+    '  count="$(grep -c "^${key}=" "$ENV" || true)"',
+    '  if test "$count" != 1; then',
+    '    echo "homepage key $key must exist exactly once" >&2',
+    "    exit 4",
+    "  fi",
+    '  line="$(grep "^${key}=" "$ENV")"',
+    '  value="${line#*=}"',
+    '  if test "$value" != "$PW" && { test -z "$PENDING" || test "$value" != "$PENDING"; }; then',
+    '    echo "homepage widget key is not the current web password" >&2',
+    "    exit 5",
+    "  fi",
+    "done",
+    'printf "homepage=ready\\n"',
+  ].join("\n");
+}
+
+/**
+ * Write the new homepage widget keys. Password arrives on stdin.
+ * Backup mode is 600, or the original mode when that mode is stricter.
+ * Does not recreate the container.
  * @param {string} composePath
  * @param {string} backupName
  * @param {string[]} keyNames
  */
-export function homepageUpdateScript(composePath, backupName, keyNames) {
+export function homepageWriteScript(composePath, backupName, keyNames) {
   return [
     "set -euo pipefail",
-    `COMPOSE=${shellQuote(composePath)}`,
+    ...composePresentCheck(composePath),
     'ENV="$COMPOSE/.env"',
     'test -f "$ENV"',
     `BACKUP="$COMPOSE/${backupName}"`,
-    'test ! -e "$BACKUP"',
-    'cp -p "$ENV" "$BACKUP"',
-    'OWNER="$(stat -c "%u:%g" "$ENV")"',
-    'MODE="$(stat -c "%a" "$ENV")"',
     "IFS= read -r PW",
     'test -n "$PW"',
+    'OWNER="$(stat -c "%u:%g" "$ENV")"',
+    'MODE="$(stat -c "%a" "$ENV")"',
+    'if test ! -e "$BACKUP"; then',
+    '  cp -p "$ENV" "$BACKUP"',
+    '  BACKUP_MODE=600',
+    '  if test "$MODE" -lt 600 && test $((8#$MODE & ~8#600)) -eq 0; then BACKUP_MODE="$MODE"; fi',
+    '  chmod "$BACKUP_MODE" "$BACKUP"',
+    "fi",
     'TMP="$(mktemp "$COMPOSE/.env.hdc-rotate.XXXXXX")"',
     'trap \'rm -f "$TMP"\' EXIT',
     `KEYS=${shellQuote(keyNames.join(" "))}`,
@@ -215,82 +419,92 @@ export function homepageUpdateScript(composePath, backupName, keyNames) {
     '    printf "%s\\n" "$line"',
     "  fi",
     'done < "$ENV" > "$TMP"',
-    'for key in $KEYS; do',
-    '  grep -q "^${key}=" "$TMP"',
+    "for key in $KEYS; do",
+    '  count="$(grep -c "^${key}=" "$TMP" || true)"',
+    '  test "$count" = 1',
     "done",
-    'chown "$OWNER" "$TMP"',
+    'chown "$OWNER" "$TMP" || true',
     'chmod "$MODE" "$TMP"',
     'mv "$TMP" "$ENV"',
     "trap - EXIT",
-    'chown "$OWNER" "$ENV"',
     'chmod "$MODE" "$ENV"',
-    'if test -f "$COMPOSE/compose.yaml" || test -f "$COMPOSE/docker-compose.yml" || test -f "$COMPOSE/compose.yml"; then',
-    '  (cd "$COMPOSE" && docker compose restart homepage)',
-    "else",
-    "  docker restart homepage",
-    "fi",
-    'printf "homepage=updated\\n"',
+    'printf "homepage=written\\n"',
   ].join("\n");
 }
 
 /**
- * Confirm homepage KEY lines equal the password on stdin. Prints only match or mismatch.
+ * Recreate the homepage container so env_file is loaded again. No build and no pull.
+ * @param {string} composePath
+ */
+export function homepageRecreateScript(composePath) {
+  return [
+    "set -euo pipefail",
+    ...composePresentCheck(composePath),
+    'cd "$COMPOSE"',
+    "docker compose up -d --no-deps --force-recreate homepage",
+    'printf "homepage=recreated\\n"',
+  ].join("\n");
+}
+
+/**
+ * Wait until homepage is running and healthy or answering, then compare the .env
+ * keys and the container environment with the password on stdin. Prints only match or mismatch.
  * @param {string} composePath
  * @param {string[]} keyNames
  */
 export function homepageVerifyScript(composePath, keyNames) {
   return [
     "set -euo pipefail",
-    `ENV=${shellQuote(`${composePath}/.env`)}`,
+    ...composePresentCheck(composePath),
+    'ENV="$COMPOSE/.env"',
     'test -f "$ENV"',
     "IFS= read -r PW",
+    'test -n "$PW"',
+    "umask 077",
+    'TMP="$(mktemp -d)"',
+    "trap 'rm -rf \"$TMP\"' EXIT",
+    "ready=0",
+    "for _ in $(seq 1 30); do",
+    '  running="$(docker inspect -f "{{.State.Running}}" homepage 2>/dev/null || true)"',
+    '  health="$(docker inspect -f "{{if .State.Health}}{{.State.Health.Status}}{{end}}" homepage 2>/dev/null || true)"',
+    '  if test "$running" = true && { test -z "$health" || test "$health" = healthy; }; then ready=1; break; fi',
+    '  if test "$running" = true && docker inspect -f "{{range .NetworkSettings.Ports}}{{.}}{{end}}" homepage >/dev/null 2>&1; then',
+    '    if curl -fsS -o /dev/null --max-time 2 http://127.0.0.1:3000/; then ready=1; break; fi',
+    "  fi",
+    "  sleep 1",
+    "done",
+    'if test "$ready" != 1; then',
+    '  echo "homepage container is not running" >&2',
+    "  exit 7",
+    "fi",
+    'docker inspect -f "{{range .Config.Env}}{{println .}}{{end}}" homepage > "$TMP/container.env"',
     `KEYS=${shellQuote(keyNames.join(" "))}`,
     "for key in $KEYS; do",
-    '  line="$(grep "^${key}=" "$ENV" | tail -n 1 || true)"',
-    '  test -n "$line"',
+    '  count="$(grep -c "^${key}=" "$ENV" || true)"',
+    '  if test "$count" != 1; then echo "mismatch" ; exit 3; fi',
+    '  line="$(grep "^${key}=" "$ENV")"',
     '  value="${line#*=}"',
-    '  if test "$value" != "$PW"; then',
-    '    echo "homepage key mismatch" >&2',
-    "    exit 3",
-    "  fi",
+    '  if test "$value" != "$PW"; then echo "mismatch"; exit 3; fi',
+    '  ccount="$(grep -c "^${key}=" "$TMP/container.env" || true)"',
+    '  if test "$ccount" != 1; then echo "mismatch"; exit 3; fi',
+    '  cline="$(grep "^${key}=" "$TMP/container.env")"',
+    '  cvalue="${cline#*=}"',
+    '  if test "$cvalue" != "$PW"; then echo "mismatch"; exit 3; fi',
     "done",
-    'printf "homepage=verified\\n"',
+    'printf "match\\n"',
   ].join("\n");
 }
 
 /**
- * Read-only homepage preflight. Stdin is the current password, then the pending
- * password (empty if none). The widget key must match one of those. A different
- * value means the widget is not using the web password.
  * @param {string} composePath
- * @param {string[]} keyNames
+ * @param {string} backupName
  */
-export function homepagePreflightScript(composePath, keyNames) {
+export function homepageDeleteBackupScript(composePath, backupName) {
   return [
     "set -euo pipefail",
-    `COMPOSE=${shellQuote(composePath)}`,
-    'ENV="$COMPOSE/.env"',
-    'test -d "$COMPOSE"',
-    'test -f "$ENV"',
-    'if ! test -f "$COMPOSE/compose.yaml" && ! test -f "$COMPOSE/docker-compose.yml" && ! test -f "$COMPOSE/compose.yml"; then',
-    '  docker inspect homepage >/dev/null',
-    "fi",
-    "IFS= read -r PW",
-    "IFS= read -r PENDING || true",
-    `KEYS=${shellQuote(keyNames.join(" "))}`,
-    "for key in $KEYS; do",
-    '  line="$(grep "^${key}=" "$ENV" | tail -n 1 || true)"',
-    '  if test -z "$line"; then',
-    '    echo "missing homepage key $key" >&2',
-    "    exit 4",
-    "  fi",
-    '  value="${line#*=}"',
-    '  if test "$value" != "$PW" && { test -z "$PENDING" || test "$value" != "$PENDING"; }; then',
-    '    echo "homepage widget key is not the current web password" >&2',
-    "    exit 5",
-    "  fi",
-    "done",
-    'printf "homepage=ready\\n"',
+    `BACKUP=${shellQuote(`${composePath}/${backupName}`)}`,
+    'rm -f "$BACKUP"',
+    'printf "backup=deleted\\n"',
   ].join("\n");
 }
 
@@ -361,34 +575,77 @@ export function pctBashLc(vmid, script) {
 }
 
 /**
+ * Classify one Pi-hole login response.
+ * Only HTTP 401 with session.valid false is a wrong password. HTTP 400 is unknown:
+ * FTL uses 400 when two-factor login is on and the code is missing.
+ * @param {number} status
+ * @param {any} data
+ * @returns {"works" | "refused" | "unknown" | "rate_limited" | "no_password"}
+ */
+export function classifyPiHoleLogin(status, data) {
+  if (status === 429) return "rate_limited";
+  const session = data && typeof data === "object" ? data.session : null;
+  if (status === 200 && session && session.valid === true && (session.sid === null || session.sid === undefined) && session.message !== "password correct" && session.message !== "app-password correct") {
+    return "no_password";
+  }
+  if (status === 200 && session && session.valid === true && typeof session.sid === "string" && session.sid) return "works";
+  if (status === 401 && session && session.valid === false) return "refused";
+  return "unknown";
+}
+
+/**
+ * @param {string} baseUrl
+ * @param {number} gapMs
+ */
+async function spaceProbe(baseUrl, gapMs) {
+  const key = String(baseUrl || "");
+  const last = lastProbeAt.get(key) ?? 0;
+  const wait = gapMs - (Date.now() - last);
+  if (wait > 0) await sleep(wait);
+  lastProbeAt.set(key, Date.now());
+}
+
+/**
  * @param {string} baseUrl
  * @param {string} password
  * @param {typeof fetch} fetchImpl
- * @param {AbortSignal} [signal]
- * @returns {Promise<"works" | "refused" | "unknown">}
+ * @param {{ signal?: AbortSignal, gapMs?: number, retries?: number }} [opts]
+ * @returns {Promise<"works" | "refused" | "unknown" | "no_password">}
  */
-export async function probePiHolePassword(baseUrl, password, fetchImpl, signal) {
+export async function probePiHolePassword(baseUrl, password, fetchImpl, opts = {}) {
   const base = String(baseUrl || "").replace(/\/+$/, "");
+  const gapMs = opts.gapMs ?? 400;
+  const retries = opts.retries ?? 5;
   let sid = "";
+  let outcome = "unknown";
   try {
-    const res = await fetchImpl(`${base}/api/auth`, {
-      method: "POST",
-      headers: { Accept: "application/json", "Content-Type": "application/json" },
-      body: JSON.stringify({ password }),
-      signal: signal ?? AbortSignal.timeout(15000),
-    });
-    const text = await res.text();
-    /** @type {any} */
-    let data = null;
-    try {
-      data = text ? JSON.parse(text) : null;
-    } catch {
-      data = null;
+    for (let attempt = 0; attempt <= retries; attempt += 1) {
+      await spaceProbe(base, gapMs);
+      const res = await fetchImpl(`${base}/api/auth`, {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify({ password }),
+        signal: opts.signal ?? AbortSignal.timeout(15000),
+      });
+      const text = await res.text();
+      /** @type {any} */
+      let data = null;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        data = null;
+      }
+      const classified = classifyPiHoleLogin(res.status, data);
+      if (classified === "rate_limited") {
+        if (attempt === retries) return "unknown";
+        await sleep(1100);
+        continue;
+      }
+      const session = data && typeof data === "object" ? data.session : null;
+      if (session && typeof session.sid === "string") sid = session.sid;
+      outcome = classified === "no_password" ? "no_password" : classified;
+      return outcome;
     }
-    const session = data && typeof data === "object" ? data.session : null;
-    if (session && typeof session.sid === "string") sid = session.sid;
-    if (res.ok && session && session.valid === true) return "works";
-    if (res.status === 401 || res.status === 400 || (session && session.valid === false)) return "refused";
     return "unknown";
   } catch {
     return "unknown";
@@ -401,8 +658,92 @@ export async function probePiHolePassword(baseUrl, password, fetchImpl, signal) 
           signal: AbortSignal.timeout(8000),
         });
       } catch {
-        // Session close failure is reported by the caller via a later probe if needed.
+        // A session close failure does not change the login result.
       }
+    }
+  }
+}
+
+/**
+ * Unauthenticated GET /api/auth. Used to detect two-factor login and an unset password.
+ * @param {string} baseUrl
+ * @param {typeof fetch} fetchImpl
+ */
+export async function readPiHoleAuthState(baseUrl, fetchImpl) {
+  const base = String(baseUrl || "").replace(/\/+$/, "");
+  const res = await fetchImpl(`${base}/api/auth`, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(15000),
+  });
+  const text = await res.text();
+  /** @type {any} */
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  const session = data && typeof data === "object" ? data.session : null;
+  return {
+    status: res.status,
+    totp: Boolean(session && session.totp === true),
+    noPassword: Boolean(session && session.valid === true && (session.sid === null || session.sid === undefined)),
+  };
+}
+
+/**
+ * Log in and read whether the web password is env-locked or the config is read-only.
+ * @param {string} baseUrl
+ * @param {string} password
+ * @param {typeof fetch} fetchImpl
+ * @param {{ gapMs?: number }} [opts]
+ */
+export async function readPiHolePasswordLock(baseUrl, password, fetchImpl, opts = {}) {
+  const base = String(baseUrl || "").replace(/\/+$/, "");
+  await spaceProbe(base, opts.gapMs ?? 400);
+  const login = await fetchImpl(`${base}/api/auth`, {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ password }),
+    signal: AbortSignal.timeout(15000),
+  });
+  const loginText = await login.text();
+  /** @type {any} */
+  let loginData = null;
+  try {
+    loginData = loginText ? JSON.parse(loginText) : null;
+  } catch {
+    loginData = null;
+  }
+  const session = loginData && typeof loginData === "object" ? loginData.session : null;
+  const sid = session && typeof session.sid === "string" ? session.sid : "";
+  const app = Boolean(session && (session.message === "app-password correct" || session.app === true));
+  if (!sid) return { ok: false, app, envVar: false, readOnly: false, totp: Boolean(session && session.totp) };
+  try {
+    const headers = { Accept: "application/json", "X-FTL-SID": sid };
+    const pwRes = await fetchImpl(`${base}/api/config/webserver/api/password?detailed=true`, { headers, signal: AbortSignal.timeout(15000) });
+    const roRes = await fetchImpl(`${base}/api/config/misc/readOnly?detailed=true`, { headers, signal: AbortSignal.timeout(15000) });
+    const pwData = JSON.parse(await pwRes.text());
+    const roData = JSON.parse(await roRes.text());
+    const pwNode = pwData?.config?.webserver?.api?.password;
+    const roNode = roData?.config?.misc?.readOnly;
+    return {
+      ok: pwRes.ok && roRes.ok,
+      app,
+      envVar: Boolean(pwNode && pwNode.flags && pwNode.flags.env_var === true),
+      readOnly: Boolean(roNode && roNode.value === true),
+      totp: Boolean(session.totp === true),
+    };
+  } finally {
+    try {
+      await fetchImpl(`${base}/api/auth`, {
+        method: "DELETE",
+        headers: { Accept: "application/json", "X-FTL-SID": sid },
+        signal: AbortSignal.timeout(8000),
+      });
+    } catch {
+      // Preflight continues to report the lock state it already read.
     }
   }
 }
@@ -436,20 +777,29 @@ function deploymentTarget(deployment) {
 }
 
 /**
+ * Delete the pending key only when Vaultwarden confirms the delete, or a fresh read is exactly missing.
+ * A failed read is not treated as gone. A local-only delete is not enough while Vaultwarden still fails.
+ * @param {Record<string, any>} vault
+ * @param {string} pendingKey
+ */
+export async function deletePendingSecret(vault, pendingKey) {
+  let removed = null;
+  try {
+    removed = await vault.deleteSecret(pendingKey, { includeLocal: true });
+  } catch {
+    removed = null;
+  }
+  const left = await readVaultSecret(vault, pendingKey);
+  if (left.status === "found") {
+    throw new Error(`pending vault key ${pendingKey} was still readable after delete`);
+  }
+  if (removed && typeof removed === "object" && removed.vaultwarden === true) return;
+  if (left.status === "missing") return;
+  throw new Error(`pending vault key ${pendingKey} delete was not confirmed`);
+}
+
+/**
  * @param {object} opts
- * @param {boolean} [opts.dryRun]
- * @param {Record<string, string>} [opts.flags]
- * @param {Record<string, unknown>} opts.piholeCfg
- * @param {Record<string, unknown>} opts.homepageCfg
- * @param {string} [opts.proxmoxRoot]
- * @param {Record<string, unknown>} opts.vault
- * @param {(line: string) => void} [opts.log]
- * @param {typeof fetch} [opts.fetchImpl]
- * @param {typeof sshWithStdin} [opts.sshImpl]
- * @param {() => string} [opts.generatePassword]
- * @param {(hostId: string) => { user: string, host: string }} [opts.resolveSsh]
- * @param {AbortSignal} [opts.signal]
- * @param {number} [opts.timeoutMs]
  */
 export async function rotatePiHoleWebPassword(opts) {
   const log = typeof opts.log === "function" ? opts.log : defaultLog;
@@ -461,7 +811,10 @@ export async function rotatePiHoleWebPassword(opts) {
   const sshImpl = opts.sshImpl ?? sshWithStdin;
   const generatePassword = opts.generatePassword ?? generatePiHoleWebPassword;
   const timeoutMs = opts.timeoutMs ?? 60_000;
+  const gapMs = opts.probeGapMs ?? 400;
+  const pollMs = opts.uncertainPollMs ?? 6000;
   const secrets = [];
+  const probeOpts = { signal: opts.signal, gapMs };
 
   const fail = (message, extra = {}) => {
     const safe = redactText(message, secrets);
@@ -535,11 +888,12 @@ export async function rotatePiHoleWebPassword(opts) {
     return fail(err instanceof Error ? err.message : String(err));
   }
 
-  const letters = targets.map((t) => {
-    const m = /^pi-hole-([a-z]+)$/.exec(t.systemId);
-    return m ? m[1] : "";
-  });
-  const keyNames = letters.filter(Boolean).map((letter) => `HOMEPAGE_VAR_PIHOLE_${piholeInstanceEnvSlug(letter)}_KEY`);
+  let keyNames;
+  try {
+    keyNames = homepageKeyNames(targets);
+  } catch (err) {
+    return fail(err instanceof Error ? err.message : String(err));
+  }
 
   const resolveSsh =
     opts.resolveSsh ??
@@ -570,19 +924,64 @@ export async function rotatePiHoleWebPassword(opts) {
 
   log(`preflight: ${targets.map((t) => t.systemId).join(", ")} and ${homepage.systemId}`);
 
+  /** @type {{ system_id: string, new_password: string, old_password: string }[]} */
+  const hostStates = [];
+
   for (let i = 0; i < targets.length; i += 1) {
     const target = targets[i];
     const remote = pctBashLc(target.vmid, piHolePreflightScript());
     const result = await sshImpl(sshByTarget[i], remote, "", { timeoutMs });
     if (result.timedOut || result.status !== 0) {
-      return fail(`${target.systemId}: preflight failed; no password was changed`);
+      const detail = redactText(result.stderr || "preflight failed", secrets);
+      return fail(`${target.systemId}: ${detail || "preflight failed"}; no password was changed`);
     }
-    const reachable = await probePiHolePassword(apiBaseFor(target), currentPassword, fetchImpl, opts.signal);
-    const pendingOk = pendingPassword
-      ? await probePiHolePassword(apiBaseFor(target), pendingPassword, fetchImpl, opts.signal)
+    let authState;
+    try {
+      authState = await readPiHoleAuthState(apiBaseFor(target), fetchImpl);
+    } catch {
+      return fail(`${target.systemId}: API auth state could not be read; no password was changed`);
+    }
+    if (authState.totp) {
+      return fail(`${target.systemId}: two-factor login is on; password rotation stops before any change`);
+    }
+    if (authState.noPassword) {
+      return fail(`${target.systemId}: no admin password is set; any login looks valid`);
+    }
+    const currentState = await probePiHolePassword(apiBaseFor(target), currentPassword, fetchImpl, probeOpts);
+    const pendingState = pendingPassword
+      ? await probePiHolePassword(apiBaseFor(target), pendingPassword, fetchImpl, probeOpts)
       : "refused";
-    if (reachable !== "works" && pendingOk !== "works") {
-      return fail(`${target.systemId}: API login with the current password failed; no password was changed`);
+    hostStates.push({
+      system_id: target.systemId,
+      new_password: pendingPassword ? pendingState : "refused",
+      old_password: currentState,
+    });
+    if (currentState !== "works" && pendingState !== "works") {
+      return fail(`${target.systemId}: API login with the current password failed; no password was changed`, {
+        hosts: hostStates,
+      });
+    }
+    const loginPassword = currentState === "works" ? currentPassword : pendingPassword;
+    let lock;
+    try {
+      lock = await readPiHolePasswordLock(apiBaseFor(target), loginPassword, fetchImpl, { gapMs });
+    } catch {
+      return fail(`${target.systemId}: password config could not be read; no password was changed`);
+    }
+    if (lock.totp) {
+      return fail(`${target.systemId}: two-factor login is on; password rotation stops before any change`);
+    }
+    if (lock.app) {
+      return fail(`${target.systemId}: the vault password logs in as an app password; an app session cannot change the web password`);
+    }
+    if (!lock.ok) {
+      return fail(`${target.systemId}: password config could not be read; no password was changed`);
+    }
+    if (lock.envVar) {
+      return fail(`${target.systemId}: webserver.api.password is set by an environment variable and cannot be changed through the API`);
+    }
+    if (lock.readOnly) {
+      return fail(`${target.systemId}: Pi-hole config is read-only`);
     }
   }
 
@@ -602,28 +1001,14 @@ export async function rotatePiHoleWebPassword(opts) {
     return fail(`homepage preflight failed: ${detail || "config not found"}; no password was changed`);
   }
 
-  /** @type {{ system_id: string, new_password: string, old_password: string }[]} */
-  const hostStates = [];
-  for (const target of targets) {
-    const oldState = await probePiHolePassword(apiBaseFor(target), currentPassword, fetchImpl, opts.signal);
-    const newState = pendingPassword
-      ? await probePiHolePassword(apiBaseFor(target), pendingPassword, fetchImpl, opts.signal)
-      : "refused";
-    hostStates.push({
-      system_id: target.systemId,
-      new_password: pendingPassword ? newState : "refused",
-      old_password: oldState,
-    });
-  }
-
   const planned = [
     pendingPassword
       ? `reuse pending vault key ${pendingKey}`
       : `generate a new password and save it to ${pendingKey} with setSecretConfirmed`,
-    ...targets.map((t) => `set and verify the admin password on ${t.systemId}`),
+    ...targets.map((t) => `set and verify the admin password on ${t.systemId} through the v6 API`),
+    `write ${keyNames.join(", ")} in ${homepageCompose}/.env, keep owner and mode, recreate the homepage container, and verify the container environment`,
     `save the new password to ${vaultKey} with setSecretConfirmed`,
-    `update ${keyNames.join(", ")} in ${homepageCompose}/.env, keep owner and mode, restart the homepage container`,
-    `delete pending vault key ${pendingKey}`,
+    `delete pending vault key ${pendingKey} and the homepage .env backup`,
   ];
 
   if (dryRun) {
@@ -644,6 +1029,9 @@ export async function rotatePiHoleWebPassword(opts) {
 
   let interrupted = false;
   let setSent = false;
+  let mainKeyUpdated = currentPassword === pendingPassword && Boolean(pendingPassword);
+  let homepageUpdated = false;
+  let backupPath = "";
   /** @type {import("node:child_process").ChildProcess | null} */
   let activeChild = null;
   const onStop = () => {
@@ -661,6 +1049,41 @@ export async function rotatePiHoleWebPassword(opts) {
     process.off("SIGINT", onStop);
     process.off("SIGTERM", onStop);
   };
+
+  const stateReport = () => ({
+    hosts: hostStates,
+    rerun_safe: true,
+    pending_saved: true,
+    main_key_updated: mainKeyUpdated,
+    homepage_updated: homepageUpdated,
+    homepage_backup: backupPath || undefined,
+  });
+
+  const crash = (point) => {
+    if (opts.crashAfter === point) {
+      const err = new Error(`crash after ${point}`);
+      err.crash = true;
+      throw err;
+    }
+  };
+
+  /**
+   * After a timeout or SSH exit 255 the guest command may still finish.
+   * Poll before deciding. If the new password still does not work, the state stays unknown.
+   */
+  async function pollUncertain(target, nextPassword) {
+    const deadline = Date.now() + pollMs;
+    let newState = "unknown";
+    let oldState = "unknown";
+    while (Date.now() <= deadline) {
+      newState = await probePiHolePassword(apiBaseFor(target), nextPassword, fetchImpl, { gapMs });
+      oldState = await probePiHolePassword(apiBaseFor(target), currentPassword, fetchImpl, { gapMs });
+      if (newState === "works" && oldState === "refused") return { newState, oldState, settled: true };
+      if (Date.now() + 1000 > deadline) break;
+      await sleep(1000);
+    }
+    return { newState: "unknown", oldState: "unknown", settled: false };
+  }
 
   try {
     let nextPassword = pendingPassword;
@@ -681,48 +1104,32 @@ export async function rotatePiHoleWebPassword(opts) {
       log(`saved pending vault key ${pendingKey}`);
     } else {
       log(`reusing pending vault key ${pendingKey}`);
+      if (pendingPassword === currentPassword) mainKeyUpdated = true;
     }
+    crash("pending");
 
     for (let i = 0; i < targets.length; i += 1) {
       const target = targets[i];
       if (interrupted) {
-        hostStates[i] = {
-          system_id: target.systemId,
-          new_password: setSent ? "unknown" : hostStates[i].new_password,
-          old_password: setSent ? "unknown" : hostStates[i].old_password,
-        };
-        return fail(`${target.systemId}: interrupted before the password set was confirmed`, {
-          hosts: hostStates,
-          rerun_safe: true,
-          pending_saved: true,
-        });
+        return fail(`${target.systemId}: interrupted; password state is reported per host`, stateReport());
       }
 
-      const alreadyNew = await probePiHolePassword(apiBaseFor(target), nextPassword, fetchImpl, opts.signal);
+      const alreadyNew = await probePiHolePassword(apiBaseFor(target), nextPassword, fetchImpl, probeOpts);
       if (alreadyNew === "works") {
-        const oldNow = await probePiHolePassword(apiBaseFor(target), currentPassword, fetchImpl, opts.signal);
-        hostStates[i] = {
-          system_id: target.systemId,
-          new_password: "works",
-          old_password: oldNow,
-        };
+        const oldNow = await probePiHolePassword(apiBaseFor(target), currentPassword, fetchImpl, probeOpts);
+        hostStates[i] = { system_id: target.systemId, new_password: "works", old_password: oldNow };
         if (oldNow === "works" && currentPassword !== nextPassword) {
-          return fail(`${target.systemId}: old password is still accepted after the new password worked`, {
-            hosts: hostStates,
-            rerun_safe: true,
-          });
+          return fail(`${target.systemId}: old password is still accepted after the new password worked`, stateReport());
         }
         log(`${target.systemId}: new password already works`);
+        crash(i === 0 ? "pihole-a" : "pihole-b");
         continue;
       }
 
-      const oldBefore = await probePiHolePassword(apiBaseFor(target), currentPassword, fetchImpl, opts.signal);
+      const oldBefore = await probePiHolePassword(apiBaseFor(target), currentPassword, fetchImpl, probeOpts);
       if (oldBefore !== "works") {
         hostStates[i] = { system_id: target.systemId, new_password: alreadyNew, old_password: oldBefore };
-        return fail(`${target.systemId}: neither the pending nor the current password could be confirmed`, {
-          hosts: hostStates,
-          rerun_safe: true,
-        });
+        return fail(`${target.systemId}: neither the pending nor the current password could be confirmed`, stateReport());
       }
 
       log(`${target.systemId}: setting admin password`);
@@ -730,7 +1137,7 @@ export async function rotatePiHoleWebPassword(opts) {
       const setResult = await sshImpl(
         sshByTarget[i],
         pctBashLc(target.vmid, piHoleSetPasswordScript()),
-        `${nextPassword}\n${nextPassword}\n`,
+        `${currentPassword}\n${nextPassword}\n`,
         {
           timeoutMs,
           onChild: (child) => {
@@ -740,77 +1147,55 @@ export async function rotatePiHoleWebPassword(opts) {
       );
       activeChild = null;
 
-      if (interrupted || setResult.timedOut || setResult.status !== 0) {
-        const newAfter = await probePiHolePassword(apiBaseFor(target), nextPassword, fetchImpl);
-        const oldAfter = await probePiHolePassword(apiBaseFor(target), currentPassword, fetchImpl);
-        const confirmed = newAfter === "works" || oldAfter === "works";
-        hostStates[i] = {
-          system_id: target.systemId,
-          new_password: confirmed ? newAfter : "unknown",
-          old_password: confirmed ? oldAfter : "unknown",
-        };
-        for (let j = i + 1; j < targets.length; j += 1) {
-          hostStates[j] = {
-            system_id: targets[j].systemId,
-            new_password: await probePiHolePassword(apiBaseFor(targets[j]), nextPassword, fetchImpl),
-            old_password: await probePiHolePassword(apiBaseFor(targets[j]), currentPassword, fetchImpl),
-          };
+      const uncertain = interrupted || setResult.timedOut || setResult.status === 255;
+      if (uncertain || setResult.status !== 0) {
+        let newAfter;
+        let oldAfter;
+        if (uncertain) {
+          const polled = await pollUncertain(target, nextPassword);
+          newAfter = polled.newState;
+          oldAfter = polled.oldState;
+          if (!polled.settled) {
+            hostStates[i] = { system_id: target.systemId, new_password: "unknown", old_password: "unknown" };
+            return fail(`${target.systemId}: unknown, may still change; rerun`, stateReport());
+          }
+        } else {
+          newAfter = await probePiHolePassword(apiBaseFor(target), nextPassword, fetchImpl, probeOpts);
+          oldAfter = await probePiHolePassword(apiBaseFor(target), currentPassword, fetchImpl, probeOpts);
         }
-        const why = interrupted
-          ? "interrupted after the set command was sent"
-          : setResult.timedOut
-            ? "set command timed out"
-            : "set command failed";
-        return fail(`${target.systemId}: ${why}; password state is reported per host`, {
-          hosts: hostStates,
-          rerun_safe: true,
-          pending_saved: true,
-        });
+        hostStates[i] = { system_id: target.systemId, new_password: newAfter, old_password: oldAfter };
+        if (!(newAfter === "works" && oldAfter === "refused")) {
+          const why = interrupted
+            ? "interrupted after the set command was sent"
+            : setResult.timedOut
+              ? "set command timed out"
+              : setResult.status === 255
+                ? "SSH connection dropped"
+                : "set command failed";
+          return fail(`${target.systemId}: ${why}; password state is reported per host`, stateReport());
+        }
       }
 
-      const newAfter = await probePiHolePassword(apiBaseFor(target), nextPassword, fetchImpl, opts.signal);
-      const oldAfter = await probePiHolePassword(apiBaseFor(target), currentPassword, fetchImpl, opts.signal);
+      const newAfter = await probePiHolePassword(apiBaseFor(target), nextPassword, fetchImpl, probeOpts);
+      const oldAfter = await probePiHolePassword(apiBaseFor(target), currentPassword, fetchImpl, probeOpts);
       hostStates[i] = { system_id: target.systemId, new_password: newAfter, old_password: oldAfter };
       if (newAfter !== "works" || oldAfter !== "refused") {
-        for (let j = i + 1; j < targets.length; j += 1) {
-          hostStates[j] = {
-            system_id: targets[j].systemId,
-            new_password: await probePiHolePassword(apiBaseFor(targets[j]), nextPassword, fetchImpl),
-            old_password: await probePiHolePassword(apiBaseFor(targets[j]), currentPassword, fetchImpl),
-          };
-        }
-        return fail(`${target.systemId}: password verify failed`, {
-          hosts: hostStates,
-          rerun_safe: true,
-          pending_saved: true,
-        });
+        return fail(`${target.systemId}: password verify failed`, stateReport());
       }
       setSent = false;
       log(`${target.systemId}: new password works and the old password is refused`);
+      crash(i === 0 ? "pihole-a" : "pihole-b");
     }
 
     if (interrupted) {
-      return fail("interrupted after Pi-hole updates; vault main key was not changed", {
-        hosts: hostStates,
-        rerun_safe: true,
-        pending_saved: true,
-      });
+      return fail("interrupted after Pi-hole updates; vault main key was not changed", stateReport());
     }
-
-    try {
-      await vault.setSecretConfirmed(vaultKey, nextPassword);
-    } catch (err) {
-      return fail(
-        `vault save failed for ${vaultKey} after the Pi-holes changed: ${redactText(err instanceof Error ? err.message : err, secrets)}`,
-        { hosts: hostStates, rerun_safe: true, pending_saved: true, main_key_updated: false },
-      );
-    }
-    log(`saved vault key ${vaultKey}`);
 
     const backupName = `.env.hdc-pihole-webpassword-${Date.now()}`;
-    const update = await sshImpl(
+    backupPath = `${homepageCompose}/${backupName}`;
+    const written = await sshImpl(
       homepageSsh,
-      pctBashLc(homepageVmid, homepageUpdateScript(homepageCompose, backupName, keyNames)),
+      pctBashLc(homepageVmid, homepageWriteScript(homepageCompose, backupName, keyNames)),
       `${nextPassword}\n`,
       {
         timeoutMs,
@@ -820,50 +1205,87 @@ export async function rotatePiHoleWebPassword(opts) {
       },
     );
     activeChild = null;
-    if (interrupted || update.timedOut || update.status !== 0) {
+    if (interrupted || written.timedOut || written.status !== 0) {
+      // Pi-holes already have the new password. Restoring the homepage file to the old
+      // password would point the widget at a password the Pi-holes reject.
       return fail(
-        `homepage update failed: ${redactText(update.stderr || "homepage update did not finish", secrets)}`,
-        {
-          hosts: hostStates,
-          rerun_safe: true,
-          pending_saved: true,
-          main_key_updated: true,
-          homepage_updated: interrupted || update.timedOut ? "unknown" : false,
-        },
+        `homepage .env write failed: ${redactText(written.stderr || "homepage write did not finish", secrets)}; backup ${backupPath}. Homepage was left as written because the Pi-holes already have the new password.`,
+        { ...stateReport(), homepage_updated: false },
       );
     }
+    crash("homepage-env");
 
-    const verifyHome = await sshImpl(
+    const recreated = await sshImpl(
       homepageSsh,
-      pctBashLc(homepageVmid, homepageVerifyScript(homepageCompose, keyNames)),
-      `${nextPassword}\n`,
-      { timeoutMs },
+      pctBashLc(homepageVmid, homepageRecreateScript(homepageCompose)),
+      "",
+      {
+        timeoutMs,
+        onChild: (child) => {
+          activeChild = child;
+        },
+      },
     );
-    if (verifyHome.timedOut || verifyHome.status !== 0) {
-      return fail("homepage verify failed; pending vault key was kept", {
-        hosts: hostStates,
-        rerun_safe: true,
-        pending_saved: true,
-        main_key_updated: true,
-        homepage_updated: "unknown",
-      });
+    activeChild = null;
+    const verified = recreated.timedOut || recreated.status !== 0
+      ? recreated
+      : await sshImpl(
+          homepageSsh,
+          pctBashLc(homepageVmid, homepageVerifyScript(homepageCompose, keyNames)),
+          `${nextPassword}\n`,
+          { timeoutMs },
+        );
+    if (interrupted || recreated.timedOut || recreated.status !== 0 || verified.timedOut || verified.status !== 0 || !/^match$/m.test(verified.stdout || "")) {
+      return fail(
+        `homepage recreate or verify failed; backup ${backupPath}. Homepage was not restored to the old password because the Pi-holes already have the new password.`,
+        { ...stateReport(), homepage_updated: "unknown" },
+      );
+    }
+    homepageUpdated = true;
+    log("homepage container recreated and the new widget password matched");
+    crash("homepage");
+
+    if (interrupted) {
+      return fail("interrupted after homepage update; vault main key was not changed", stateReport());
     }
 
-    const removed = await vault.deleteSecret(pendingKey, { includeLocal: true });
-    if (!removed || removed.vaultwarden !== true && removed.local !== true) {
-      // Local-only vaults report vaultwarden false and local true. Either store removing it is enough
-      // when the other store did not hold the key. A total miss is a failure.
-      const gone = await readVaultSecret(vault, pendingKey);
-      if (gone.status === "found") {
-        return fail(`pending vault key ${pendingKey} was not deleted`, {
-          hosts: hostStates,
-          rerun_safe: true,
-          main_key_updated: true,
-          homepage_updated: true,
-        });
-      }
+    try {
+      await vault.setSecretConfirmed(vaultKey, nextPassword);
+    } catch (err) {
+      return fail(
+        `vault save failed for ${vaultKey} after the Pi-holes and homepage changed: ${redactText(err instanceof Error ? err.message : err, secrets)}; backup ${backupPath}`,
+        { ...stateReport(), main_key_updated: false },
+      );
+    }
+    mainKeyUpdated = true;
+    log(`saved vault key ${vaultKey}`);
+    crash("main");
+
+    if (interrupted) {
+      return fail("interrupted after the main vault key was saved", stateReport());
+    }
+
+    try {
+      await deletePendingSecret(vault, pendingKey);
+    } catch (err) {
+      return fail(`${err instanceof Error ? err.message : err}; backup ${backupPath}`, stateReport());
     }
     log(`deleted pending vault key ${pendingKey}`);
+    crash("pending-delete");
+
+    const backupGone = await sshImpl(
+      homepageSsh,
+      pctBashLc(homepageVmid, homepageDeleteBackupScript(homepageCompose, backupName)),
+      "",
+      { timeoutMs },
+    );
+    if (backupGone.timedOut || backupGone.status !== 0) {
+      return fail(`rotation finished but the homepage backup is still at ${backupPath}`, {
+        ...stateReport(),
+        pending_key_deleted: true,
+      });
+    }
+    backupPath = "";
     log("web password rotation finished");
     return {
       ok: true,
@@ -871,12 +1293,19 @@ export async function rotatePiHoleWebPassword(opts) {
       vault_key: vaultKey,
       pending_key_deleted: true,
       hosts: hostStates,
-      homepage: { system_id: homepage.systemId, updated: true, backup: backupName },
+      homepage: { system_id: homepage.systemId, updated: true },
       consumers: PASSWORD_CONSUMERS,
       rerun_safe: true,
+      main_key_updated: true,
     };
+  } catch (err) {
+    if (err && err.crash) {
+      return fail(err.message, stateReport());
+    }
+    throw err;
   } finally {
     cleanupSignals();
+    void setSent;
   }
 }
 
