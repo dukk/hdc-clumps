@@ -540,7 +540,7 @@ process.exit(2);
         const script = `export PATH=${JSON.stringify(bin)}:"$PATH"; ${inner}`;
         const result = spawnSync("bash", ["-c", script], {
           encoding: "utf8",
-          env: { ...process.env, PATH: "/exec-daemon:/usr/bin:/bin" },
+          env: process.env,
         });
         return { status: result.status ?? 1, stdout: result.stdout || "", stderr: result.stderr || "" };
       },
