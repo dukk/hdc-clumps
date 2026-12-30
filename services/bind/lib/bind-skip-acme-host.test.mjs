@@ -5,7 +5,7 @@
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 
@@ -374,6 +374,44 @@ function item(id, name, password) {
   };
 }
 
+function childEnv(world) {
+  const allow = [
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SystemRoot",
+    "SYSTEMROOT",
+    "windir",
+    "WINDIR",
+    "ComSpec",
+    "COMSPEC",
+    "PATHEXT",
+  ];
+  /** @type {NodeJS.ProcessEnv} */
+  const env = {};
+  for (const key of allow) {
+    if (process.env[key]) env[key] = process.env[key];
+  }
+  env.PATH = `${world.bin}${delimiter}${env.PATH || ""}`;
+  env.HOME = world.home;
+  env.HDC_ROOT = hdcRoot;
+  env.HDC_PRIVATE_ROOT = world.priv;
+  env.HDC_FAKE_SSH_STATE = world.statePath;
+  env.HDC_FAKE_BW_STORE = world.bwStore;
+  env.HDC_SECRET_BACKEND = "vaultwarden";
+  env.HDC_VAULTWARDEN_URL = "https://vault.example.invalid";
+  env.HDC_VAULTWARDEN_ORGANIZATION_ID = "org-1";
+  env.HDC_VAULTWARDEN_COLLECTION_ID = "col-1";
+  env.HDC_VAULT_PASSPHRASE = "test-passphrase";
+  env.BW_SESSION = "test-session";
+  return env;
+}
+
 function runMaintain(world, args) {
   const launcher = join(world.dir, "launch.mjs");
   writeFileSync(
@@ -383,24 +421,11 @@ function runMaintain(world, args) {
       `process.argv = [process.argv[0], ${JSON.stringify(maintainScript)}, ...${JSON.stringify(args)}];\n` +
       `await import(${JSON.stringify(pathToFileURL(maintainScript).href)});\n`,
   );
-  const env = {
-    ...process.env,
-    PATH: `${world.bin}:${process.env.PATH}`,
-    HOME: world.home,
-    HDC_ROOT: hdcRoot,
-    HDC_PRIVATE_ROOT: world.priv,
-    HDC_FAKE_SSH_STATE: world.statePath,
-    HDC_FAKE_BW_STORE: world.bwStore,
-    HDC_SECRET_BACKEND: "vaultwarden",
-    HDC_VAULTWARDEN_URL: "https://vault.example.invalid",
-    HDC_VAULTWARDEN_ORGANIZATION_ID: "org-1",
-    HDC_VAULTWARDEN_COLLECTION_ID: "col-1",
-    HDC_VAULT_PASSPHRASE: "test-passphrase",
-    BW_SESSION: "test-session",
-  };
-  delete env.HDC_BIND_TSIG_KEY;
-  delete env.HDC_BIND_TSIG_KEY_NEXT;
-  return spawnSync(process.execPath, [launcher], { encoding: "utf8", env, timeout: 60000 });
+  return spawnSync(process.execPath, [launcher], {
+    encoding: "utf8",
+    env: childEnv(world),
+    timeout: 60000,
+  });
 }
 
 function sshLog(world) {
@@ -432,6 +457,9 @@ describe("bind skip acme host", () => {
     for (const dry of [true, false]) {
       const world = await makeWorld();
       const args = ["--", "--only", "tsig", "--phase", "acme", "--skip-acme-host", OFF_ID];
+      // Default report path is HDC_PRIVATE_ROOT joined with the relative path from
+      // the hdc root to this package. That can land in the repo or outside the temp
+      // world, so the live run names a report file under the temp directory.
       const reportPath = join(world.dir, "acme-report.md");
       if (dry) args.push("--dry-run", "--no-report");
       else args.push("--report", reportPath);
@@ -446,6 +474,8 @@ describe("bind skip acme host", () => {
       expect(writesTo(world, OFF_HOST)).toEqual([]);
       expect(sshLog(world).filter((row) => row.host === OFF_HOST).every((row) => row.remote === "true")).toBe(true);
       if (!dry) {
+        expect(reportPath.startsWith(world.dir)).toBe(true);
+        expect(result.stderr).toContain(`report ${reportPath}`);
         const report = readFileSync(reportPath, "utf8");
         expect(report).toContain("skipped_acme_hosts");
         expect(report).toContain(OFF_ID);
@@ -482,6 +512,8 @@ describe("bind skip acme host", () => {
       expect(writesTo(world, OFF_HOST)).toEqual([]);
       expect(result.stdout).not.toContain(NEXT);
       if (!dry) {
+        expect(reportPath.startsWith(world.dir)).toBe(true);
+        expect(result.stderr).toContain(`report ${reportPath}`);
         const report = readFileSync(reportPath, "utf8");
         expect(report).toContain("skipped_acme_hosts");
         expect(report).toContain(OFF_ID);

@@ -6,28 +6,33 @@ import { spawnSync } from "node:child_process";
 import { devNull } from "node:os";
 
 export const SKIP_ACME_HOST_CONNECT_TIMEOUT_SEC = 3;
+/** Spawn timeout is longer than ConnectTimeout so a slow ssh start is not treated as a hang. */
+export const SKIP_ACME_HOST_SPAWN_TIMEOUT_MS = 10000;
 
 export const SKIPPED_ACME_HOST_WARNING =
   "A skipped host may still hold the old key, so its certificate renewals can fail once the old key is retired, until nginx-waf maintain rewrites its credential files.";
 
 /**
- * Only a timeout, connection refused, or no route counts as switched off.
- * Any SSH answer, including permission denied or a host key problem, means the host is reachable.
+ * A spawn timeout is not a connect result. ConnectTimeout ends an off host first.
+ * @param {{ error?: { code?: string, message?: string } | null }} result
+ */
+export function sshProbeSpawnTimedOut(result) {
+  return result?.error?.code === "ETIMEDOUT";
+}
+
+/**
+ * Only a connect-stage failure counts as switched off:
+ * `connect to host ... port N: Connection timed out|Connection refused|No route to host|Network is unreachable`.
+ * A failure after TCP connect, including banner exchange, kex, or a reset, means the host is on.
+ * A spawn timeout is not off.
  * @param {{ status?: number | null, stderr?: string | null, stdout?: string | null, error?: { code?: string, message?: string } | null }} result
  */
 export function sshFailureMeansHostOff(result) {
-  const text = `${result?.stderr ?? ""}\n${result?.stdout ?? ""}\n${result?.error?.message ?? ""}`;
-  if (
-    /permission denied|host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification/i.test(
-      text,
-    )
-  ) {
-    return false;
-  }
-  if (result?.error && (result.error.code === "ETIMEDOUT" || /timed out/i.test(String(result.error.message ?? "")))) {
-    return true;
-  }
-  return /connection timed out|connection refused|no route to host|network is unreachable/i.test(text);
+  if (sshProbeSpawnTimedOut(result)) return false;
+  const text = `${result?.stderr ?? ""}\n${result?.stdout ?? ""}`;
+  return /connect to host \S+ port \d+: (?:Connection timed out|Connection refused|No route to host|Network is unreachable)\b/i.test(
+    text,
+  );
 }
 
 /**
@@ -82,17 +87,24 @@ export function probeSkippedAcmeHost(host, spawn = spawnSync) {
   ];
   const result = spawn("ssh", argv, {
     encoding: "utf8",
-    timeout: (SKIP_ACME_HOST_CONNECT_TIMEOUT_SEC + 2) * 1000,
+    timeout: SKIP_ACME_HOST_SPAWN_TIMEOUT_MS,
   });
   if ((result.status ?? 1) === 0) {
-    return { off: false, detail: "ssh succeeded" };
+    return { off: false, hung: false, detail: "ssh succeeded" };
+  }
+  if (sshProbeSpawnTimedOut(result)) {
+    return {
+      off: false,
+      hung: true,
+      detail: "ssh check timed out before a connect result",
+    };
   }
   if (sshFailureMeansHostOff(result)) {
-    const detail = `${result.stderr ?? ""}`.trim() || `${result.error?.message ?? ""}`.trim() || "unreachable";
-    return { off: true, detail };
+    const detail = `${result.stderr ?? ""}`.trim() || "unreachable";
+    return { off: true, hung: false, detail };
   }
   const detail = `${result.stderr ?? ""}`.trim() || `exit ${result.status ?? 1}`;
-  return { off: false, detail };
+  return { off: false, hung: false, detail };
 }
 
 /**
@@ -102,6 +114,11 @@ export function probeSkippedAcmeHost(host, spawn = spawnSync) {
 export function assertSkippedAcmeHostsAreOff(hosts, spawn = spawnSync) {
   for (const host of hosts) {
     const probe = probeSkippedAcmeHost(host, spawn);
+    if (probe.hung) {
+      throw new Error(
+        `${host.systemId}: SSH check timed out before a connect result; --skip-acme-host cannot treat that as switched off`,
+      );
+    }
     if (!probe.off) {
       throw new Error(
         `${host.systemId} is reachable and must be updated; --skip-acme-host is only for a host that is switched off (${probe.detail})`,

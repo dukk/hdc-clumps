@@ -90,9 +90,10 @@ function ensurePackageConfig() {
 const root = repoRoot();
 const proxmoxRoot = join(root, "clumps", "infrastructure", "proxmox");
 /** Set once by the deploy preflight, before any VM is changed or destroyed. */
+let deployAcmeCanonical = false;
+/** System ids skipped because the deploy preflight found them switched off. */
 /** @type {string[]} */
 let deploySkippedAcmeHosts = [];
-let deployAcmeCanonical = false;
 
 /** @param {unknown} v */
 function isObject(v) {
