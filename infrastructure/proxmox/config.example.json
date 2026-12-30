@@ -179,6 +179,42 @@
       "userid": "root@pam",
       "role": "HDCMaintain"
     },
+    "access": {
+      "roles": [
+        {
+          "id": "HDCVMOperator",
+          "privileges": [
+            "VM.Audit",
+            "VM.Backup",
+            "VM.Config.CDROM",
+            "VM.Config.Cloudinit",
+            "VM.Console",
+            "VM.GuestAgent.Audit",
+            "VM.GuestAgent.FileRead",
+            "VM.GuestAgent.FileSystemMgmt",
+            "VM.GuestAgent.FileWrite",
+            "VM.PowerMgmt",
+            "VM.Snapshot",
+            "VM.Snapshot.Rollback"
+          ]
+        }
+      ],
+      "users": [
+        {
+          "userid": "squeaky@pve",
+          "manage_user": false,
+          "comment": "Lab Ops: manage VM 100, including snapshots, without changing hardware"
+        }
+      ],
+      "acls": [
+        {
+          "path": "/vms/100",
+          "userid": "squeaky@pve",
+          "role": "HDCVMOperator",
+          "propagate": true
+        }
+      ]
+    },
     "service_accounts": [
       {
         "id": "homepage",

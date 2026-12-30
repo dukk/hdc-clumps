@@ -8,6 +8,10 @@ export const MAINTAIN_READ_COMMANDS = Object.freeze([
   /^systemctl is-active pvestatd \|\| true$/,
   /^cat -- \/etc\/systemd\/system\/pvestatd\.service\.d\/restart\.conf 2>\/dev\/null \|\| true$/,
   /^cat -- \/etc\/pve\/storage\.cfg$/,
+  /^pveum role list --output-format json$/,
+  /^pveum user list --output-format json$/,
+  /^pveum acl list --output-format json$/,
+  /^pvesh get \/cluster\/resources --type vm --output-format json$/,
 ]);
 
 /**

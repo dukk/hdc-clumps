@@ -29,7 +29,8 @@
  *   --skip-replication       Skip storage replication job ensure (provision.replication)
  *   --skip-ha                Skip HA group/resource ensure (provision.ha)
  *   --skip-pvestatd          Skip pvestatd restart drop-in
- *   --only <scopes>          Run only these steps (comma list: ha, storage, pvestatd). Other steps are skipped. Prune stays inside the selected scope.
+ *   --skip-access            Skip provision.access role and ACL ensure
+ *   --only <scopes>          Run only these steps (comma list: ha, storage, pvestatd, access). Other steps are skipped. Prune stays inside the selected scope.
  *   --skip-startup           Skip guest startup order ensure (provision.startup)
  *   --skip-local-lvm         Skip local-lvm extend and extra-disk pools
  *   --skip-api-token         Skip hdc API token role/ACL ensure (pveum over SSH)
@@ -78,6 +79,7 @@ import {
   validateProxmoxMaintainArgv,
 } from "../lib/proxmox-maintain-argv.mjs";
 import { createProxmoxNodeExec } from "../lib/proxmox-node-exec.mjs";
+import { runProxmoxAccessMaintain } from "../lib/proxmox-access-maintain.mjs";
 import { loadPvestatdDropInFromDisk } from "../lib/proxmox-pvestatd-file.mjs";
 import { runProxmoxPvestatdMaintain, selectedPveNodes } from "../lib/proxmox-pvestatd-maintain.mjs";
 import { loadProxmoxPackageConfig } from "../lib/proxmox-package-config.mjs";
@@ -308,6 +310,7 @@ async function main() {
   const noBuildQemu = argv.includes("--no-build-qemu");
   const noPrune = argv.includes("--no-prune");
   const skipPvestatd = argv.includes("--skip-pvestatd");
+  const skipAccess = argv.includes("--skip-access");
   const reportPathArg = reportPathFromArgv(argv);
 
   /**
@@ -524,6 +527,65 @@ async function main() {
         title: "Service account users/tokens",
         ran: false,
         skipReason: becauseSkipped("service-accounts", "--skip-service-accounts"),
+      });
+    }
+
+    if (!stepSkipped("access", skipAccess)) {
+      try {
+        let accessCfg = null;
+        try {
+          accessCfg = loadProxmoxPackageConfig(clumpRoot).data;
+        } catch (e) {
+          const msg = /** @type {Error} */ (e).message || String(e);
+          if (!msg.includes("Missing")) throw e;
+          log("access: missing config — skip.");
+        }
+        if (!accessCfg) {
+          recordStep(reportCtx, {
+            id: "access",
+            title: "Proxmox roles and ACLs",
+            ran: false,
+            skipReason: "missing config",
+          });
+        } else {
+          const accessResult = await runProxmoxAccessMaintain({
+            cfg: accessCfg,
+            exec: sshExec(),
+            dryRun,
+            log,
+            warn,
+          });
+          if (!accessResult.ok) exitCode = 1;
+          recordStep(reportCtx, {
+            id: "access",
+            title: "Proxmox roles and ACLs",
+            ran: accessResult.skipped !== true,
+            ok: accessResult.skipped ? null : accessResult.ok,
+            skipReason: accessResult.skipped ? "no provision.access" : undefined,
+            notes: accessResult.commands?.length ? accessResult.commands : undefined,
+          });
+        }
+      } catch (e) {
+        if (e instanceof CliExit) {
+          exitCode = exitCode || e.code;
+        } else {
+          log(`access maintain fatal: ${/** @type {Error} */ (e).stack || e}`);
+          exitCode = 1;
+        }
+        recordStep(reportCtx, {
+          id: "access",
+          title: "Proxmox roles and ACLs",
+          ran: true,
+          ok: false,
+          notes: [String(/** @type {Error} */ (e).message || e)],
+        });
+      }
+    } else {
+      recordStep(reportCtx, {
+        id: "access",
+        title: "Proxmox roles and ACLs",
+        ran: false,
+        skipReason: becauseSkipped("access", "--skip-access"),
       });
     }
 

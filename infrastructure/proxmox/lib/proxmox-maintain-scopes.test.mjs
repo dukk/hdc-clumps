@@ -133,10 +133,12 @@ describe("validateProxmoxMaintainArgv", () => {
   it("accepts documented flags and scopes", () => {
     expect(validateProxmoxMaintainArgv([]).ok).toBe(true);
     expect(validateProxmoxMaintainArgv(["--dry-run", "--no-prune", "--no-discord-notify"]).ok).toBe(true);
-    const scoped = validateProxmoxMaintainArgv(["--only", "ha,storage,pvestatd", "--dry-run"]);
+    const scoped = validateProxmoxMaintainArgv(["--only", "ha,storage,pvestatd,access", "--dry-run"]);
     expect(scoped.ok).toBe(true);
-    expect([...scoped.only]).toEqual(["ha", "storage", "pvestatd"]);
-    expect(MAINTAIN_ONLY_SCOPES).toEqual(["ha", "storage", "pvestatd"]);
+    expect([...scoped.only]).toEqual(["ha", "storage", "pvestatd", "access"]);
+    expect(MAINTAIN_ONLY_SCOPES).toEqual(["ha", "storage", "pvestatd", "access"]);
+    expect(validateProxmoxMaintainArgv(["--only", "access", "--skip-access"]).ok).toBe(false);
+    expect(validateProxmoxMaintainArgv(["--skip-access"]).ok).toBe(true);
   });
 
   it("rejects unknown flags, unknown scopes, and conflicting skips", () => {
