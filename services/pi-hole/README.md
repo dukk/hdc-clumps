@@ -36,7 +36,7 @@ The vault key is `HDC_PIHOLE_WEBPASSWORD`, or `webpassword_vault_key` when that 
 
 Order:
 
-1. Read-only preflight: both Pi-holes are v6, `curl` is installed, two-factor login is off, a password is set, the password is not locked by an environment variable or read-only config, API login works, and the homepage host has a compose file and each widget key exactly once.
+1. Read-only preflight: both Pi-holes are v6, `curl` is installed, two-factor login is off, a password is set, the password is not locked by an environment variable or read-only config, API login works, and the homepage host has a compose file and each widget key exactly once. The core version comes from `pihole -v`. If `/etc/pihole/versions` is missing, the run stops without calling `pihole -v`, because that command would write the versions file.
 2. Save the new password to `<KEY>_NEXT` with a confirmed vault write. The main key still holds the old password.
 3. Set the password on each Pi-hole through the local API and confirm the new password logs in and the old password is refused.
 4. Write only the homepage `HOMEPAGE_VAR_PIHOLE_*_KEY` lines, recreate the homepage container, and verify both the `.env` file and the running container environment.

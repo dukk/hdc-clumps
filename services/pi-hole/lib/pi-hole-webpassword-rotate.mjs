@@ -178,6 +178,46 @@ export function homepageKeyNames(targets) {
   return keys;
 }
 
+/**
+ * Read the installed core version from `pihole -v`.
+ * Core v6.4.2 prints either `Core version is v6.4.2 (Latest: v6.7)` or, when a
+ * component is not on master, a `Core` line followed by `Version is v6.4.2`.
+ * The Latest value, and the Web and FTL versions, are ignored. Pi-hole v5 prints
+ * `Pi-hole version is v5.18.4`. `pihole -v` is not run when the versions cache is
+ * missing, because version.sh then runs `pihole updatechecker` and writes that file.
+ * The whole version output is read before parsing so `pipefail` cannot fail on an early exit.
+ */
+const PIHOLE_CORE_VERSION_CHECK = [
+  'versions_file="/etc/pihole/versions"',
+  // Tests point this at a fixture. SSH does not forward the variable.
+  'if test -n "${HDC_PIHOLE_VERSIONS:-}"; then versions_file="$HDC_PIHOLE_VERSIONS"; fi',
+  'if ! test -f "$versions_file"; then',
+  '  echo "Pi-hole versions file is missing" >&2',
+  "  exit 2",
+  "fi",
+  'version_text="$(pihole -v 2>/dev/null || true)"',
+  "core=\"$(printf '%s\\n' \"$version_text\" | awk '",
+  "  function installed(line, prefix,    value, n, parts) {",
+  "    value = line",
+  "    sub(\"^[[:space:]]*\" prefix, \"\", value)",
+  "    sub(/ \\(Latest:.*$/, \"\", value)",
+  "    n = split(value, parts, /[[:space:]]+/)",
+  "    return parts[n]",
+  "  }",
+  "  /^[[:space:]]*Core version is / { core = installed($0, \"Core version is \"); next }",
+  "  /^[[:space:]]*Pi-hole version is / { core = installed($0, \"Pi-hole version is \"); next }",
+  "  $0 == \"Core\" { in_core = 1; next }",
+  "  in_core && /^[[:space:]]*Version is / { core = installed($0, \"Version is \"); in_core = 0; next }",
+  "  $0 == \"Web\" || $0 == \"FTL\" { in_core = 0 }",
+  "  END { print core }",
+  "')\"",
+  'case "$core" in',
+  "  v6*) ;;",
+  '  v5*) echo "Pi-hole v5 cannot set the admin password without putting it in the process list" >&2; exit 2 ;;',
+  '  *) echo "unsupported Pi-hole core ${core:-unknown}" >&2; exit 2 ;;',
+  "esac",
+].join("\n");
+
 const GUEST_API_HELPERS = [
   "json_escape() {",
   "  local LC_ALL=C s c out i code",
@@ -249,12 +289,7 @@ export function piHolePreflightScript() {
     SHELL_PATH_EXPORT,
     'if ! command -v curl >/dev/null; then echo "curl is not installed" >&2; exit 2; fi',
     "command -v pihole >/dev/null",
-    'core="$(pihole -v 2>/dev/null | awk \'/Pi-hole version/ { print $NF; exit }\')"',
-    'case "$core" in',
-    "  v6*) ;;",
-    '  v5*) echo "Pi-hole v5 cannot set the admin password without putting it in the process list" >&2; exit 2 ;;',
-    '  *) echo "unsupported Pi-hole core ${core:-unknown}" >&2; exit 2 ;;',
-    "esac",
+    PIHOLE_CORE_VERSION_CHECK,
     'printf "core=%s\\n" "$core"',
   ].join("\n");
 }
@@ -270,12 +305,7 @@ export function piHoleSetPasswordScript() {
     SHELL_PATH_EXPORT,
     'if ! command -v curl >/dev/null; then echo "curl is not installed" >&2; exit 2; fi',
     "command -v pihole >/dev/null",
-    'core="$(pihole -v 2>/dev/null | awk \'/Pi-hole version/ { print $NF; exit }\')"',
-    'case "$core" in',
-    "  v6*) ;;",
-    '  v5*) echo "Pi-hole v5 cannot set the admin password without putting it in the process list" >&2; exit 2 ;;',
-    '  *) echo "unsupported Pi-hole core ${core:-unknown}" >&2; exit 2 ;;',
-    "esac",
+    PIHOLE_CORE_VERSION_CHECK,
     "IFS= read -r LOGIN_PW",
     "IFS= read -r NEW_PW",
     'test -n "$LOGIN_PW"',

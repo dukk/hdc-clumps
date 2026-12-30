@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, statSync, readdirSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, statSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   classifyPiHoleLogin,
@@ -25,6 +25,21 @@ import { parsePiHoleMaintainArgv } from "./pi-hole-argv.mjs";
 
 const OLD = "OldWebPasswordValue1";
 const NEXT = "NextWebPasswordValue2";
+const FIXTURE_DIR = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
+
+/** Live `pihole -v` cache from both Pi-holes. Latest is newer than the installed core. */
+const LIVE_VERSIONS = [
+  "CORE_VERSION=v6.4.2",
+  "CORE_BRANCH=master",
+  "GITHUB_CORE_VERSION=v6.7",
+  "WEB_VERSION=v6.5",
+  "WEB_BRANCH=master",
+  "GITHUB_WEB_VERSION=v6.6.2",
+  "FTL_VERSION=v6.6.2",
+  "FTL_BRANCH=master",
+  "GITHUB_FTL_VERSION=v6.9.1",
+  "",
+].join("\n");
 
 /** @type {Array<() => Promise<void> | void>} */
 const cleanups = [];
@@ -250,6 +265,8 @@ async function makeLab(opts = {}) {
     argvLog: join(root, "ssh-argv.log"),
     procLog: join(root, "proc-argv.log"),
     dockerLog: join(root, "docker.log"),
+    versions: join(root, "versions"),
+    updatechecker: join(root, "updatechecker.log"),
   };
   writeFileSync(state.a, opts.passwordA ?? OLD);
   writeFileSync(state.b, opts.passwordB ?? OLD);
@@ -287,12 +304,27 @@ exec ${realPath} "$@"
   writeFileSync(join(bin, "curl"), recorder("curl", "/usr/bin/curl"));
   chmodSync(join(bin, "curl"), 0o755);
 
+  writeFileSync(state.versions, opts.versions ?? LIVE_VERSIONS);
   writeFileSync(
     join(real, "pihole"),
     `#!/bin/bash
-if [ "\${1:-}" = "-v" ]; then
-  echo "Pi-hole version is \${HDC_FAKE_CORE:-v6.9.1}"
+if [ "\${1:-}" = "updatechecker" ]; then
+  printf 'updatechecker\\n' >> "\${HDC_FAKE_UPDATECHECKER}"
   exit 0
+fi
+if [ "\${1:-}" = "-v" ]; then
+  if [ "\${HDC_FAKE_PIHOLE_V5:-}" = "1" ]; then
+    printf ' Pi-hole version is v5.18.4 (Latest: v5.18.4)\\n'
+    printf ' web version is v5.21 (Latest: v5.21)\\n'
+    printf ' FTL version is v5.25.2 (Latest: v5.25.2)\\n'
+    exit 0
+  fi
+  script="$(mktemp)"
+  sed -e "s|/opt/pihole/utils.sh|\${HDC_FAKE_UTILS}|g" -e "s|/etc/pihole/versions|\${HDC_PIHOLE_VERSIONS}|g" "\${HDC_FAKE_VERSION_SH}" > "$script"
+  sh "$script"
+  status=$?
+  rm -f "$script"
+  exit $status
 fi
 echo "unexpected pihole args" >&2
 exit 2
@@ -405,6 +437,10 @@ process.exit(result.status ?? 1);
   process.env.HDC_FAKE_DOCKER_LOG = state.dockerLog;
   process.env.HDC_FAKE_API_A = apiA.url;
   process.env.HDC_FAKE_API_B = apiB.url;
+  process.env.HDC_PIHOLE_VERSIONS = state.versions;
+  process.env.HDC_FAKE_VERSION_SH = join(FIXTURE_DIR, "pihole-v6.4.2-version.sh");
+  process.env.HDC_FAKE_UTILS = join(FIXTURE_DIR, "pihole-v6.4.2-utils.sh");
+  process.env.HDC_FAKE_UPDATECHECKER = state.updatechecker;
   writeFileSync(state.argvLog, "");
   writeFileSync(state.procLog, "");
   cleanups.push(() => {
@@ -413,7 +449,11 @@ process.exit(result.status ?? 1);
     delete process.env.HDC_FAKE_DOCKER_FAIL;
     delete process.env.HDC_FAKE_SSH_255_B;
     delete process.env.HDC_FAKE_BACKUP_DELETE_FAIL;
-    delete process.env.HDC_FAKE_CORE;
+    delete process.env.HDC_FAKE_PIHOLE_V5;
+    delete process.env.HDC_PIHOLE_VERSIONS;
+    delete process.env.HDC_FAKE_VERSION_SH;
+    delete process.env.HDC_FAKE_UTILS;
+    delete process.env.HDC_FAKE_UPDATECHECKER;
   });
 
   return { root, bin, state, apiA, apiB };
@@ -766,10 +806,100 @@ describe("pi-hole webpassword rotation", { timeout: 30_000 }, () => {
 
   it("refuses Pi-hole v5 before any change", async () => {
     const lab = await makeLab();
-    process.env.HDC_FAKE_CORE = "v5.18.4";
+    process.env.HDC_FAKE_PIHOLE_V5 = "1";
     const { result } = await runRotate(lab, vaultWith({ HDC_PIHOLE_WEBPASSWORD: OLD }));
     expect(result.ok).toBe(false);
     expect(result.message).toMatch(/v5/);
+    expect(readFileSync(lab.state.a, "utf8")).toBe(OLD);
+  });
+
+  it("reads core v6.4.2 from the live pihole -v text and ignores Latest", async () => {
+    const lab = await makeLab();
+    const printed = await runBash(
+      "pihole -v",
+      "",
+      { ...process.env, PATH: `${lab.bin}:${process.env.PATH}`, HDC_ROTATE_BIN: lab.bin },
+    );
+    expect(printed.status, printed.stderr).toBe(0);
+    expect(printed.stdout).toBe(
+      [
+        "Core version is v6.4.2 (Latest: v6.7)",
+        "Web version is v6.5 (Latest: v6.6.2)",
+        "FTL version is v6.6.2 (Latest: v6.9.1)",
+        "",
+      ].join("\n"),
+    );
+    const pre = await runBash(piHolePreflightScript(), "", {
+      ...process.env,
+      PATH: `${lab.bin}:${process.env.PATH}`,
+      HDC_ROTATE_BIN: lab.bin,
+    });
+    expect(pre.status, pre.stderr).toBe(0);
+    expect(pre.stdout.trim()).toBe("core=v6.4.2");
+    expect(pre.stdout).not.toContain("v6.7");
+  });
+
+  it("ignores a Latest core value that is not the live v6.7", async () => {
+    const lab = await makeLab({
+      versions: LIVE_VERSIONS.replace("GITHUB_CORE_VERSION=v6.7", "GITHUB_CORE_VERSION=v6.8.1"),
+    });
+    const printed = await runBash("pihole -v", "", {
+      ...process.env,
+      PATH: `${lab.bin}:${process.env.PATH}`,
+      HDC_ROTATE_BIN: lab.bin,
+    });
+    expect(printed.status, printed.stderr).toBe(0);
+    expect(printed.stdout).toContain("Core version is v6.4.2 (Latest: v6.8.1)");
+    const pre = await runBash(piHolePreflightScript(), "", {
+      ...process.env,
+      PATH: `${lab.bin}:${process.env.PATH}`,
+      HDC_ROTATE_BIN: lab.bin,
+    });
+    expect(pre.status, pre.stderr).toBe(0);
+    expect(pre.stdout.trim()).toBe("core=v6.4.2");
+    expect(pre.stdout).not.toContain("v6.8.1");
+  });
+
+  it("reads the core version from the detailed pihole -v format", async () => {
+    const lab = await makeLab({
+      versions: LIVE_VERSIONS.replace("WEB_BRANCH=master", "WEB_BRANCH=development"),
+    });
+    const printed = await runBash("pihole -v", "", {
+      ...process.env,
+      PATH: `${lab.bin}:${process.env.PATH}`,
+      HDC_ROTATE_BIN: lab.bin,
+    });
+    expect(printed.stdout).toContain("Core\n");
+    expect(printed.stdout).toContain("    Version is v6.4.2 (Latest: v6.7)");
+    expect(printed.stdout).toContain("    Version is v6.5 (Latest: v6.6.2)");
+    const pre = await runBash(piHolePreflightScript(), "", {
+      ...process.env,
+      PATH: `${lab.bin}:${process.env.PATH}`,
+      HDC_ROTATE_BIN: lab.bin,
+    });
+    expect(pre.status, pre.stderr).toBe(0);
+    expect(pre.stdout.trim()).toBe("core=v6.4.2");
+  });
+
+  it("refuses an unreadable or N/A core version", async () => {
+    const lab = await makeLab({ versions: LIVE_VERSIONS.replace("CORE_VERSION=v6.4.2", "CORE_VERSION=null") });
+    const pre = await runBash(piHolePreflightScript(), "", {
+      ...process.env,
+      PATH: `${lab.bin}:${process.env.PATH}`,
+      HDC_ROTATE_BIN: lab.bin,
+    });
+    expect(pre.status).not.toBe(0);
+    expect(pre.stderr).toMatch(/unsupported Pi-hole core N\/A/);
+  });
+
+  it("does not run pihole -v when the versions file is missing", async () => {
+    const lab = await makeLab();
+    rmSync(lab.state.versions);
+    const { result } = await runRotate(lab, vaultWith({ HDC_PIHOLE_WEBPASSWORD: OLD }), { dryRun: true });
+    expect(result.ok).toBe(false);
+    expect(result.message).toMatch(/versions file is missing/);
+    expect(existsSync(lab.state.versions)).toBe(false);
+    expect(existsSync(lab.state.updatechecker)).toBe(false);
     expect(readFileSync(lab.state.a, "utf8")).toBe(OLD);
   });
 
@@ -876,7 +1006,8 @@ describe("pi-hole webpassword rotation", { timeout: 30_000 }, () => {
       PATH: `${lab.bin}:${process.env.PATH}`,
     };
     const pre = await runBash(piHolePreflightScript(), "", env);
-    expect(pre.status).toBe(0);
+    expect(pre.status, pre.stderr).toBe(0);
+    expect(pre.stdout.trim()).toBe("core=v6.4.2");
     const set = await runBash(piHoleSetPasswordScript(), `${OLD}\n${NEXT}\n`, env);
     expect(set.status, set.stderr).toBe(0);
     expect(readFileSync(lab.state.a, "utf8")).toBe(NEXT);
