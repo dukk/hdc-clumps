@@ -242,6 +242,58 @@ describe("migrate preflight refusals", () => {
     expect(plan.errors.join(" ")).toMatch(/--online/);
   });
 
+  it("refuses a local ISO mounted as a CD-ROM", () => {
+    const plan = planGuestMigrate(
+      vmPlan({
+        config: {
+          scsi0: "local-lvm:vm-101-disk-0,size=32G",
+          ide2: "local:iso/foo.iso,media=cdrom",
+        },
+        storageStatus: {
+          "local-lvm": localStorage(),
+          local: localStorage({ shared: 0, content: "iso,vztmpl" }),
+        },
+      }),
+    );
+    expect(plan.ok).toBe(false);
+    expect(plan.errors.join(" ")).toMatch(/qm set 101 --ide2 none,media=cdrom/);
+  });
+
+  it("allows an ISO mounted from shared storage", () => {
+    const plan = planGuestMigrate(
+      vmPlan({
+        config: {
+          scsi0: "local-lvm:vm-101-disk-0,size=32G",
+          ide2: "nas-iso:iso/foo.iso,media=cdrom",
+        },
+        storageStatus: {
+          "local-lvm": localStorage(),
+          "nas-iso": localStorage({ shared: 1, content: "iso" }),
+        },
+      }),
+    );
+    expect(plan.ok).toBe(true);
+    expect(plan.command).toBe("qm migrate 101 pve-b --online --with-local-disks");
+  });
+
+  it("allows a cloud-init CD-ROM on local-lvm when --target-storage is set", () => {
+    const plan = planGuestMigrate(
+      vmPlan({
+        targetStorage: "local-lvm-data",
+        config: {
+          scsi0: "local-lvm:vm-101-disk-0,size=32G",
+          ide2: "local-lvm:vm-101-cloudinit,media=cdrom",
+        },
+        storageStatus: {
+          "local-lvm": localStorage(),
+          "local-lvm-data": localStorage(),
+        },
+      }),
+    );
+    expect(plan.ok).toBe(true);
+    expect(plan.command).toBe("qm migrate 101 pve-b --online --with-local-disks --targetstorage local-lvm-data");
+  });
+
   it("plans the running container restart command", () => {
     const plan = planGuestMigrate(basePlan({ targetStorage: "local-lvm-data", storageStatus: {
       "local-lvm": localStorage(),
