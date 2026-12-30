@@ -384,6 +384,20 @@ export function createUptimeKumaClient(baseUrl, auth) {
     },
 
     /**
+     * @param {number} monitorID
+     */
+    async pauseMonitor(monitorID) {
+      return emitWithCallback("pauseMonitor", monitorID);
+    },
+
+    /**
+     * @param {number} monitorID
+     */
+    async resumeMonitor(monitorID) {
+      return emitWithCallback("resumeMonitor", monitorID);
+    },
+
+    /**
      * @returns {Promise<Record<string, unknown>[]>}
      */
     async getStatusPageList() {

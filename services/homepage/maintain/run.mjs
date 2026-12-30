@@ -3,7 +3,8 @@
  * Maintain Homepage: re-push .env from config, refresh Docker images, guest Linux baseline.
  *
  * Usage: hdc run service homepage maintain -- [--instance a | --system-id homepage-a]
- *        hdc run service homepage maintain -- [--skip-upgrade] [--skip-clamav]
+ *        hdc run service homepage maintain -- [--skip-upgrade] [--skip-clamav] [--dry-run]
+ *        hdc run service homepage maintain -- --help
  */
 import { guestBaselineResultFields } from "hdc/package/guest-baseline-report.mjs";
 import { basename, dirname, join } from "node:path";
@@ -27,6 +28,11 @@ import { resolveHomepageDeployments } from "hdc/package/deployments.mjs";
 import { maintainHomepageInCt, resolvePveSshForHost } from "hdc/package/homepage-install.mjs";
 import { runOperationReportTail } from "hdc/package/operation-report.mjs";
 import { loadClumpConfigFromClumpRoot } from "hdc/package/clump-run-config.mjs";
+import {
+  HOMEPAGE_MAINTAIN_USAGE,
+  homepageHelpRequested,
+  printHomepageUsage,
+} from "../lib/homepage-cli-help.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const target = basename(dirname(here));
@@ -79,8 +85,8 @@ async function maintainOne(deployment, flags, vaultAccess, cliDeps) {
     return { ok: false, system_id: systemId, host_id: hostId, message: "invalid vmid" };
   }
 
-  errout.write(`[hdc] ${target} ${verb}: ${systemId} vmid ${vmid} on ${hostId} …\n`);
-  const pveSsh = resolvePveSshForHost(proxmoxRoot, hostId);
+  const dryRun = flagGet(flags, "dry-run", "dry_run") !== undefined;
+  errout.write(`[hdc] ${target} ${verb}: ${systemId} vmid ${vmid} on ${hostId}${dryRun ? " [dry-run]" : ""} …\n`);
   const homepageCfg = isObject(homepage) ? homepage : {};
   const installCfg = isObject(install) ? install : {};
 
@@ -90,6 +96,8 @@ async function maintainOne(deployment, flags, vaultAccess, cliDeps) {
   let widgetMeta = {};
   /** @type {import("../lib/homepage-bind-widget.mjs").HomepageBindStatsFile[]} */
   let widgetStatsFiles = [];
+  /** @type {string[]} */
+  let widgetWarnings = [];
   try {
     runHomepageServicesLint(homepageCfg, packageRoot);
     const widgetEnv = await resolveAllHomepageWidgetEnv({
@@ -98,11 +106,13 @@ async function maintainOne(deployment, flags, vaultAccess, cliDeps) {
       env: process.env,
       spawnSync: cliDeps.spawnSync,
       readLineQuestion: cliDeps.readLineQuestion,
+      dryRun,
       ...widgetRoots,
     });
     widgetEnvLines = widgetEnv.lines;
     widgetMeta = widgetEnv.meta;
     widgetStatsFiles = widgetEnv.statsFiles ?? [];
+    widgetWarnings = widgetEnv.warnings ?? [];
   } catch (e) {
     return {
       ok: false,
@@ -112,6 +122,39 @@ async function maintainOne(deployment, flags, vaultAccess, cliDeps) {
     };
   }
 
+  if (widgetWarnings.length) {
+    const message = widgetWarnings.join("; ");
+    if (!dryRun) {
+      return { ok: false, system_id: systemId, host_id: hostId, message };
+    }
+    errout.write(`[hdc] ${target} ${verb}: dry-run finished with a missing secret: ${message}\n`);
+    return {
+      ok: false,
+      dry_run: true,
+      system_id: systemId,
+      host_id: hostId,
+      vmid,
+      widgets: widgetMeta,
+      message: `dry-run planned the other widgets, then stopped: ${message}`,
+    };
+  }
+
+  if (dryRun) {
+    errout.write(
+      `[hdc] ${target} ${verb}: [dry-run] would refresh ${systemId} vmid ${vmid}; no guest write.\n`,
+    );
+    return {
+      ok: true,
+      dry_run: true,
+      system_id: systemId,
+      host_id: hostId,
+      vmid,
+      widgets: widgetMeta,
+      message: "dry-run",
+    };
+  }
+
+  const pveSsh = resolvePveSshForHost(proxmoxRoot, hostId);
   const result = await maintainHomepageInCt(pveSsh.user, pveSsh.host, vmid, homepageCfg, installCfg, packageRoot, {
     skipUpgrade,
     widgetEnvLines,
@@ -149,6 +192,12 @@ async function maintainOne(deployment, flags, vaultAccess, cliDeps) {
 }
 
 async function main() {
+  if (homepageHelpRequested(process.argv.slice(2))) {
+    printHomepageUsage(HOMEPAGE_MAINTAIN_USAGE);
+    process.exitCode = 0;
+    return;
+  }
+
   errout.write(`[hdc] ${target} ${verb}: refresh Homepage Docker stack (stderr log; JSON on stdout).\n`);
 
   if (!existsSync(ensurePackageConfig().path)) {

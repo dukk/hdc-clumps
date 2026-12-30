@@ -390,6 +390,7 @@ Priorities live in `provision.startup` in [`config.json`](config.json) (see [`co
 - Per-guest overrides: `proxmox.lxc.startup` / `proxmox.qemu.startup` in service config (or `defaults.proxmox.*`).
 - Other guests keep `onboot` only; hdc does not clear existing startup order on unmanaged guests.
 - `--only startup --vmid <list>` reconciles only the listed VMIDs. Other guests are left unchanged.
+- A guest whose config sets `onboot` and no startup order is reconciled for `onboot` only (`pct set` / `qm set --onboot`). An existing startup order is left in place. Guests with neither `onboot` nor a startup order stay out of this step.
 
 Service examples set explicit startup on bind (`order: 1`), nginx-waf (`order: 2`), and postfix-relay (`order: 3`) so deploy applies it immediately; maintain reconciles from service configs and the priorities map.
 

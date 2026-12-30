@@ -23,11 +23,13 @@ Self-hosted [gethomepage.dev](https://gethomepage.dev/) dashboard on Proxmox LXC
 hdc run service homepage deploy -- --instance a
 hdc run service homepage query -- --live
 hdc run service homepage maintain --
+hdc run service homepage maintain -- --dry-run
+hdc run service homepage maintain -- --help
 ```
 
 ## Common flags
 
-`--instance a`, `--skip-install`, `--skip-existing`, `--redeploy-existing`, `--skip-upgrade` (maintain), `--skip-clamav` (maintain), `--live` (query), `--skip-compose-down`, `--dry-run`, `--yes` (teardown).
+`--instance a`, `--skip-install`, `--skip-existing`, `--redeploy-existing`, `--skip-upgrade` (maintain), `--skip-clamav` (maintain), `--dry-run` (maintain and teardown), `--live` (query), `--skip-compose-down`, `--yes` (teardown), `--help` / `-h` (every verb; prints usage and exits 0 before config, vault, or network work).
 
 ## Config
 
@@ -79,7 +81,7 @@ See `homepage/services.example.yaml` for the cluster + node widget pattern.
 
 ## Pi-hole widget
 
-DNS query stats for Pi-hole instances use the admin password from [`clumps/services/pi-hole/config.json`](../pi-hole/config.example.json) `defaults.pihole.webpassword` (injected at maintain time, not stored in `services.yaml`).
+DNS query stats for Pi-hole instances use the admin password from vault key `HDC_PIHOLE_WEBPASSWORD` (or `webpassword_vault_key`). Plain-text `defaults.pihole.webpassword` is only a fallback. The password is injected at maintain time and is not stored in `services.yaml` or written to logs. If the secret is missing, a live maintain refuses before writing. `--dry-run` warns, keeps planning the other widgets, and exits non-zero at the end.
 
 1. Enable `homepage.pihole_widget` in homepage config (`version`, optional `instances[]`).
 2. Add `widget:` blocks to `homepage/services.yaml` using `{{HOMEPAGE_VAR_PIHOLE_*}}` placeholders.

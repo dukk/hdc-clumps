@@ -215,7 +215,8 @@ export async function applyGuestBootOptions(opts) {
   const desiredStartup = boot.startup ?? null;
 
   const onbootMatches = live.onboot === desiredOnboot;
-  const startupMatches = startupSpecsEqual(live.startup, desiredStartup);
+  // No desired startup means onboot-only: leave any live startup order untouched.
+  const startupMatches = desiredStartup ? startupSpecsEqual(live.startup, desiredStartup) : true;
 
   if (onbootMatches && startupMatches) {
     log(

@@ -114,7 +114,19 @@ hdc run service uptime-kuma maintain -- --instance ext-a --only prune --monitor 
 hdc run service uptime-kuma maintain -- --instance ext-a --only prune --monitor typotests.com --monitor mail-old.example.invalid
 ```
 
-`--instance a` selects `uptime-kuma-a`. `--instance ext-a` selects `uptime-kuma-ext-a` (OCI VM, SSH API, no Proxmox container). Names match exactly and case-sensitively. Duplicate live names need `--monitor-id`. `--only prune` without `--monitor` / `--monitor-id` fails, and `--monitor` without `--only prune` fails. A monitor still declared in config is refused. A group that still has children is refused. Deleting a monitor also deletes its history. Unknown flags fail before any guest or API call.
+`--instance a` selects `uptime-kuma-a`. `--instance ext-a` selects `uptime-kuma-ext-a` (OCI VM, SSH API, no Proxmox container). Names match exactly and case-sensitively. Duplicate live names need `--monitor-id`. `--only prune` without `--monitor` / `--monitor-id` fails, and `--monitor` without `--only prune` or `--only monitors` fails. A monitor still declared in config is refused. A group that still has children is refused. Deleting a monitor also deletes its history. Unknown flags fail before any guest or API call.
+
+Scoped monitor action (pause, resume, or delete only the listed ids, managed or not):
+
+```bash
+hdc run service uptime-kuma maintain -- --instance a --only monitors --monitor 67,96 --monitor-action pause --dry-run
+hdc run service uptime-kuma maintain -- --instance a --only monitors --monitor 67,96 --monitor-action pause
+hdc run service uptime-kuma maintain -- --instance a --only monitors --monitor 67,96 --monitor-action resume --dry-run
+hdc run service uptime-kuma maintain -- --instance a --only monitors --monitor 67,96 --monitor-action delete --dry-run
+hdc run service uptime-kuma maintain -- --instance a --only monitors --monitor 67,96 --monitor-action delete --confirm-delete
+```
+
+`--only monitors` reads the monitor list first and prints each id, name, and current active state. An unknown id is refused before any write. Pause and resume skip a monitor that is already in that state. Delete needs `--confirm-delete` on a live run. The dry run prints the monitors that would be deleted and changes nothing. This mode does not touch notifications, groups, tags, status pages, or any monitor that was not listed.
 
 `maintain daily` passes `--skip-monitors` for this package (guest upgrade only).
 

@@ -20,6 +20,11 @@ import { composeDownInCt, resolvePveSshForHost } from "hdc/package/homepage-inst
 import { confirmTeardown, teardownDryRun } from "../../ollama/lib/teardown-confirm.mjs";
 import { runOperationReportTail } from "hdc/package/operation-report.mjs";
 import { loadClumpConfigFromClumpRoot } from "hdc/package/clump-run-config.mjs";
+import {
+  HOMEPAGE_TEARDOWN_USAGE,
+  homepageHelpRequested,
+  printHomepageUsage,
+} from "../lib/homepage-cli-help.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const target = basename(dirname(here));
@@ -194,6 +199,12 @@ async function teardownOne(deployment, flags) {
 }
 
 async function main() {
+  if (homepageHelpRequested(process.argv.slice(2))) {
+    printHomepageUsage(HOMEPAGE_TEARDOWN_USAGE);
+    process.exitCode = 0;
+    return;
+  }
+
   errout.write(`[hdc] ${target} ${verb}: tear down Homepage LXC (stderr log; JSON on stdout).\n`);
 
   if (!existsSync(ensurePackageConfig().path)) {

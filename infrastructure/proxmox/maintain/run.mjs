@@ -32,7 +32,7 @@
  *   --skip-access            Skip provision.access role and ACL ensure
  *   --only <scopes>          Run only these steps (comma list: ha, storage, pvestatd, access, power, startup). Other steps are skipped. Prune stays inside the selected scope.
  *   --only power --vmid N[,M] --power shutdown|start [--timeout 120] [--force-stop]  Scoped guest power. Shutdown is graceful unless --force-stop.
- *   --only startup [--vmid N[,M]]  Guest startup order. --vmid limits the step to those guests.
+ *   --only startup [--vmid N[,M]]  Guest startup order, or onboot only when the guest sets onboot and no startup order. --vmid limits the step to those guests.
  *   --skip-startup           Skip guest startup order ensure (provision.startup)
  *   --skip-local-lvm         Skip local-lvm extend and extra-disk pools
  *   --skip-api-token         Skip hdc API token role/ACL ensure (pveum over SSH)

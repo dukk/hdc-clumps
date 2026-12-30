@@ -110,12 +110,59 @@ export function resolvePiholeWidgetInstances(piholeCfg, instanceLetters = []) {
 }
 
 /**
+ * Instance rows without requiring a plain-text password. The password is resolved later
+ * from the vault, with config only as a fallback.
+ * @param {Record<string, unknown>} piholeCfg
+ * @param {string[]} instanceLetters
+ */
+export function resolvePiholeWidgetTargets(piholeCfg, instanceLetters = []) {
+  const { defaults, deployments } = normalizePiHoleConfig(piholeCfg);
+  const defaultPihole = isObject(defaults.pihole) ? defaults.pihole : {};
+  const letterFilter =
+    instanceLetters.length > 0 ? new Set(instanceLetters.map((l) => l.toLowerCase())) : null;
+
+  /** @type {{ letter: string; systemId: string; url: string; pihole: Record<string, unknown> }[]} */
+  const out = [];
+  for (const d of deployments) {
+    const systemId = typeof d.system_id === "string" ? d.system_id.trim() : "";
+    const letter = instanceLetterFromSystemId(systemId);
+    if (!letter) continue;
+    if (letterFilter && !letterFilter.has(letter)) continue;
+
+    const px = isObject(d.proxmox) ? d.proxmox : {};
+    const lxc = isObject(px.lxc) ? px.lxc : {};
+    const ipConfig = typeof lxc.ip_config === "string" ? lxc.ip_config : "";
+    const ip = ipFromIpConfig(ipConfig);
+    if (!ip) {
+      throw new Error(
+        `${systemId}: proxmox.lxc.ip_config must be a static address for homepage pihole_widget (got ${JSON.stringify(ipConfig || null)})`,
+      );
+    }
+
+    const perDeployPihole = isObject(d.pihole) ? d.pihole : {};
+    const pihole = { ...defaultPihole, ...perDeployPihole };
+    if (!pihole.webpassword_vault_key) pihole.webpassword_vault_key = webPasswordVaultKey(defaultPihole);
+    out.push({
+      letter,
+      systemId,
+      url: `http://${ip}`,
+      pihole,
+    });
+  }
+
+  if (out.length === 0) {
+    throw new Error("homepage pihole_widget: no matching pi-hole deployments");
+  }
+  return out;
+}
+
+/**
  * @param {object} opts
  * @param {Record<string, unknown>} opts.homepage
  * @param {string} opts.piholePackageRoot
  * @param {boolean} [opts.dryRun]
  * @param {{ getSecret: Function }} [opts.vaultAccess]
- * @returns {Promise<{ lines: string[]; version: number; instances: string[] } | null>}
+ * @returns {Promise<{ lines: string[]; version: number; instances: string[]; missingSecret?: boolean; warning?: string } | null>}
  */
 export async function resolveHomepagePiholeWidgetEnv(opts) {
   const { homepage, piholePackageRoot, dryRun = false } = opts;
@@ -128,28 +175,52 @@ export async function resolveHomepagePiholeWidgetEnv(opts) {
   const piholeLoaded = loadClumpConfigFromClumpRoot(piholePackageRoot, {
     exampleRel: "clumps/services/pi-hole/config.example.json",
   });
-  const instances = resolvePiholeWidgetInstances(piholeLoaded.data, settings.instanceLetters);
+  const targets = resolvePiholeWidgetTargets(piholeLoaded.data, settings.instanceLetters);
+  const vaultKey = webPasswordVaultKey(
+    isObject(normalizePiHoleConfig(piholeLoaded.data).defaults.pihole)
+      ? normalizePiHoleConfig(piholeLoaded.data).defaults.pihole
+      : {},
+  );
+
+  /** @type {{ letter: string; systemId: string; url: string; key: string }[]} */
+  const instances = [];
+  let missingSecret = false;
+  let warning = "";
+  for (const target of targets) {
+    let key = "";
+    try {
+      if (!opts.vaultAccess) {
+        throw new Error(`pihole web password missing: set vault key ${vaultKey} or defaults.pihole.webpassword`);
+      }
+      key = await resolvePiHoleWebPasswordFromVault(target.pihole, {}, opts.vaultAccess, (line) =>
+        errout.write(`[hdc] homepage: ${line}\n`),
+      );
+    } catch (e) {
+      const message = String(/** @type {Error} */ (e).message || e);
+      if (!dryRun) throw e;
+      missingSecret = true;
+      warning = message;
+      errout.write(`[hdc] homepage: WARN ${message}\n`);
+    }
+    instances.push({
+      letter: target.letter,
+      systemId: target.systemId,
+      url: target.url,
+      key,
+    });
+  }
 
   if (dryRun) {
+    errout.write(
+      `[hdc] homepage: dry-run Pi-hole widget plan for ${instances.map((i) => i.systemId).join(", ")} (vault ${vaultKey}).\n`,
+    );
     return {
       lines: [`# dry-run: would inject HOMEPAGE_VAR_PIHOLE_* for ${instances.map((i) => i.systemId).join(", ")}`],
       version: settings.version,
       instances: instances.map((i) => i.systemId),
+      missingSecret,
+      warning: warning || undefined,
     };
-  }
-
-  if (opts.vaultAccess) {
-    const { defaults } = normalizePiHoleConfig(piholeLoaded.data);
-    const defaultPihole = isObject(defaults.pihole) ? defaults.pihole : {};
-    for (const inst of instances) {
-      const dep = (normalizePiHoleConfig(piholeLoaded.data).deployments ?? []).find(
-        (d) => d.system_id === inst.systemId,
-      );
-      const per = dep && isObject(dep.pihole) ? dep.pihole : {};
-      const pihole = { ...defaultPihole, ...per };
-      if (!pihole.webpassword_vault_key) pihole.webpassword_vault_key = webPasswordVaultKey(defaultPihole);
-      inst.key = await resolvePiHoleWebPasswordFromVault(pihole, {}, opts.vaultAccess);
-    }
   }
 
   /** @type {string[]} */
@@ -161,7 +232,7 @@ export async function resolveHomepagePiholeWidgetEnv(opts) {
   }
 
   errout.write(
-    `[hdc] homepage: Pi-hole widget env ready (${instances.length} instance(s), version ${settings.version}).\n`,
+    `[hdc] homepage: Pi-hole widget env ready (${instances.length} instance(s), version ${settings.version}, vault ${vaultKey}).\n`,
   );
 
   return {

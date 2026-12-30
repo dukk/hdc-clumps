@@ -35,7 +35,7 @@ import { resolveHomepageUptimeKumaWidgetEnv } from "./homepage-uptime-kuma-widge
  * @param {string} opts.synologyNasPackageRoot
  * @param {string} opts.mailcowPackageRoot
  * @param {string} opts.bindPackageRoot
- * @returns {Promise<{ lines: string[]; meta: Record<string, unknown>; statsFiles: import("./homepage-bind-widget.mjs").HomepageBindStatsFile[] }>}
+ * @returns {Promise<{ lines: string[]; meta: Record<string, unknown>; statsFiles: import("./homepage-bind-widget.mjs").HomepageBindStatsFile[]; warnings: string[] }>}
  */
 export async function resolveAllHomepageWidgetEnv(opts) {
   const {
@@ -67,6 +67,8 @@ export async function resolveAllHomepageWidgetEnv(opts) {
   const meta = {};
   /** @type {import("./homepage-bind-widget.mjs").HomepageBindStatsFile[]} */
   const statsFiles = [];
+  /** @type {string[]} */
+  const warnings = [];
 
   const proxmox = await resolveHomepageProxmoxWidgetEnv({
     homepage,
@@ -94,6 +96,7 @@ export async function resolveAllHomepageWidgetEnv(opts) {
   if (pihole) {
     lines.push(...pihole.lines);
     meta.pihole_widget = { version: pihole.version, instances: pihole.instances };
+    if (pihole.missingSecret && pihole.warning) warnings.push(pihole.warning);
   }
 
   const immich = await resolveHomepageImmichWidgetEnv({
@@ -229,5 +232,5 @@ export async function resolveAllHomepageWidgetEnv(opts) {
 
   errout.write(`[hdc] homepage: widget env ready (${lines.length} line(s)).\n`);
 
-  return { lines, meta, statsFiles };
+  return { lines, meta, statsFiles, warnings };
 }
