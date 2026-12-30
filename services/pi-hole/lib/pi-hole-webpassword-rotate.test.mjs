@@ -911,6 +911,7 @@ function runBash(script, stdin, env) {
       stderr += c;
     });
     child.on("close", (status) => resolve({ status, stdout, stderr }));
+    child.stdin.on("error", () => {});
     child.stdin.end(stdin);
   });
 }
