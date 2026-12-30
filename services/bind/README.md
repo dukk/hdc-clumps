@@ -53,6 +53,10 @@ Phase two (`--only tsig --phase retire --acme-updated`) refuses to run without `
 
 `--only tsig --phase acme` and `--phase retire`, including `--dry-run`, stop when the nginx or nginx-waf config cannot be loaded, or when that package resolves to zero hosts. The error names the package. Pass `--skip-acme-package nginx` or `--skip-acme-package nginx-waf` only when that package is unused. The skip is printed in the report. Prepare treats a load failure as ACME files not yet back on `hdc-bind-xfer`.
 
+`--skip-acme-host <system-id>` is repeatable on `--only tsig --phase acme` and `--phase retire`, and on `bind deploy`. The value must exactly match one system id declared by the nginx or nginx-waf config. An unknown or ambiguous id, a missing value, use without those phases, or skipping every ACME host is an error before SSH or vault access. Each skipped host is checked once with a short connect timeout and the configured SSH user. A timeout, connection refused, or no route means the host is off. Any SSH answer, including permission denied or a host key problem, refuses the skip because the host is reachable and must be updated. Every other host that cannot be reached still stops the run. Retire does not remember an earlier skip: without the flag it stops on that host, and the error names `--skip-acme-host`. Skipped hosts are listed on stderr and as `skipped_acme_hosts` in the JSON output and the saved report. A skipped host may still hold the old key, so its certificate renewals can fail once the old key is retired, until nginx-waf maintain rewrites its credential files.
+
+Prepare does not take `--skip-acme-host`. It still contacts every ACME host through `checkAcmeCredentialFiles`, after resolving each SSH user. A host that is off fails that read, so prepare does not treat the ACME files as back on `hdc-bind-xfer`.
+
 Uploads use the same SSH user and options as the guest exec for that host. The user is resolved once. Before a live change, rotation uploads a non-secret probe to a temporary file, reads it back, and deletes it, on both DNS servers and on the ACME hosts for that phase. `--dry-run` writes nothing: it only checks that the upload SSH command can run `true`.
 
 After retire, the ACME files still say `hdc-bind-xfer-next`. A normal nginx maintain does not rewrite them. `nginx maintain --renew-certs` rewrites `/etc/letsencrypt/hdc-dns-rfc2136.ini` only when it obtains a missing certificate, using `letsencrypt.dns.key_name` (default `hdc-bind-xfer`) and vault `HDC_BIND_TSIG_KEY`. A normal nginx-waf maintain rewrites the credential files when cert HA is enabled. Without cert HA, nginx-waf rewrites them only when it obtains or expands a certificate, using `acme.dns.key_name` (default `hdc-bind-xfer`) and the vault secret.
@@ -77,7 +81,7 @@ NS below the apex is unreliable on these servers: they recurse with global forwa
 
 ## Common flags
 
-`--instance a|b`, `--destroy-existing`, `--allow-unreachable-destroy`, `--skip-provision`, `--skip-install`, `--skip-disk-resize`, `--skip-log-purge`, `--skip-admin-user`, `--skip-clamav`, `--skip-guest-agent`, `--skip-apt`, `--only record --zone <zone> --name <owner>`, `--only tsig [--phase prepare|acme|retire] [--acme-updated] [--skip-acme-package nginx|nginx-waf]`, `--dry-run` (only with `--only record` or `--only tsig`), `--no-report`. `--regenerate-tsig` is refused.
+`--instance a|b`, `--destroy-existing`, `--allow-unreachable-destroy`, `--skip-provision`, `--skip-install`, `--skip-disk-resize`, `--skip-log-purge`, `--skip-admin-user`, `--skip-clamav`, `--skip-guest-agent`, `--skip-apt`, `--only record --zone <zone> --name <owner>`, `--only tsig [--phase prepare|acme|retire] [--acme-updated] [--skip-acme-package nginx|nginx-waf] [--skip-acme-host <system-id>]`, `--dry-run` (only with `--only record` or `--only tsig`), `--no-report`. `--regenerate-tsig` is refused.
 
 ## After deploy
 

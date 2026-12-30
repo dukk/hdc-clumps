@@ -77,4 +77,22 @@ describe("bind-maintain-argv", () => {
     expect(parsed.skipAcmePackages).toEqual(["nginx", "nginx-waf"]);
     expect(parseBindMaintainArgv(["--skip-acme-package", "nginx"]).ok).toBe(false);
   });
+
+  it("accepts --skip-acme-host only for tsig acme or retire", () => {
+    const parsed = parseBindMaintainArgv([
+      "--only",
+      "tsig",
+      "--phase",
+      "acme",
+      "--skip-acme-host",
+      "vm-nginx-waf-b",
+      "--skip-acme-host",
+      "vm-nginx-a",
+    ]);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.skipAcmeHosts).toEqual(["vm-nginx-waf-b", "vm-nginx-a"]);
+    expect(parseBindMaintainArgv(["--only", "tsig", "--skip-acme-host", "vm-nginx-waf-b"]).ok).toBe(false);
+    expect(parseBindMaintainArgv(["--skip-acme-host", "vm-nginx-waf-b"]).ok).toBe(false);
+    expect(parseBindMaintainArgv(["--only", "tsig", "--phase", "acme", "--skip-acme-host"]).ok).toBe(false);
+  });
 });
