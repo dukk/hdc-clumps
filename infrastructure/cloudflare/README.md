@@ -74,6 +74,35 @@ Maintain fails before planning when Access hostnames map to more than one accoun
 
 **Path precedence:** Cloudflare evaluates the most specific matching Access application, and that app does not inherit the parent app's policies ([Application paths](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/app-paths/)). Protect `projects.example.invalid` with an Allow policy, and add a second app for `projects.example.invalid/.well-known/acme-challenge/*` with a Bypass / everyone policy so Let's Encrypt HTTP-01 is never challenged. A path wildcard does not cover the parent path, so the bypass app also lists `projects.example.invalid/.well-known/acme-challenge`. Cloudflare also documents public path overrides on a single app; this clump uses the separate path app so the bypass is explicit in config.
 
+**Home network without a login:** put a Service Auth policy (`decision: "non_identity"`) with `include.ip_ranges` at precedence 1, then the existing Allow policy at precedence 2. Access evaluates Service Auth before Allow ([policy order](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/#cloudflare-access-policy-order-of-execution)). Each range is rendered as `{ "ip": { "ip": "<cidr>" } }` ([IP ranges](https://developers.cloudflare.com/api/resources/zero_trust/subresources/access/subresources/policies/methods/create/)). A Bypass policy would skip Access and the origin JWT check would 403. `non_identity` cannot use `include.everyone`. Unknown `include` keys are refused.
+
+```json
+{
+  "id": "projects",
+  "domain": "projects.example.invalid",
+  "policies": [
+    {
+      "id": "home-network",
+      "decision": "non_identity",
+      "precedence": 1,
+      "include": { "ip_ranges": ["99.129.209.232/29"] }
+    },
+    {
+      "id": "allow-owners",
+      "decision": "allow",
+      "precedence": 2,
+      "include": { "emails": ["owner@example.invalid"] }
+    }
+  ]
+}
+```
+
+A bare address is stored as `/32` or `/128`. Dry-run Access only:
+
+```bash
+hdc run infrastructure cloudflare maintain -- --only access --dry-run
+```
+
 After a live maintain, stderr logs each managed app AUD and the Access team domain (`auth_domain`). nginx-waf does not fetch those values; copy them into the vhost policy.
 
 ## Common flags
