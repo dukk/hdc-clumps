@@ -137,6 +137,30 @@ export function qemuHostPassthrough(config) {
 }
 
 /**
+ * QEMU CD-ROM entries whose volume is a storage-backed ISO.
+ * Cloud-init drives and `none,media=cdrom` are omitted.
+ * @param {Record<string, unknown>} config
+ * @returns {{ key: string, storage: string, vol: string }[]}
+ */
+export function qemuCdromIsos(config) {
+  /** @type {{ key: string, storage: string, vol: string }[]} */
+  const hits = [];
+  for (const [key, raw] of Object.entries(config ?? {})) {
+    if (!QEMU_DISK_RE.test(key) || typeof raw !== "string") continue;
+    const vol = volumeId(raw);
+    if (!vol || vol === "none" || vol === "cdrom") continue;
+    const cdrom = /(?:^|,)media=cdrom(?:,|$)/.test(raw) || /\.iso(?:$|,)/i.test(vol);
+    if (!cdrom) continue;
+    if (/vm-\d+-cloudinit/i.test(vol)) continue;
+    if (!/\.iso$/i.test(vol.split(":")[1] ?? "")) continue;
+    const storage = storageOfVolume(vol);
+    if (!storage) continue;
+    hits.push({ key, storage, vol });
+  }
+  return hits;
+}
+
+/**
  * @param {object} opts
  * @param {"qemu" | "lxc"} opts.type
  * @param {number} opts.vmid
@@ -286,6 +310,15 @@ export function planGuestMigrate(input) {
     if (pass.length) errors.push(`VM ${vmid} has host passthrough (${pass.join(", ")})`);
     if (running && !online) {
       errors.push(`VM ${vmid} is running; pass --online for a live migration, or stop it for an offline migration`);
+    }
+    const isoStatus = input.storageStatus && typeof input.storageStatus === "object" ? input.storageStatus : {};
+    for (const iso of qemuCdromIsos(input.config ?? {})) {
+      const row = isoStatus[iso.storage];
+      if (!row || !storageIsShared(row)) {
+        errors.push(
+          `VM ${vmid} has local CD-ROM media on ${iso.key} (${iso.vol}); eject it with qm set ${vmid} --${iso.key} none,media=cdrom`,
+        );
+      }
     }
   }
 
@@ -452,6 +485,9 @@ export async function runGuestMigrate(opts) {
 
   const disks = guestDisksFromConfig(config, type);
   const storageIds = new Set(disks.map((disk) => disk.storage));
+  if (type === "qemu") {
+    for (const iso of qemuCdromIsos(config)) storageIds.add(iso.storage);
+  }
   if (targetStorage) storageIds.add(targetStorage);
   /** @type {Record<string, unknown>} */
   const storageStatus = {};
