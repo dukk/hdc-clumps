@@ -136,7 +136,10 @@ describe("validateProxmoxMaintainArgv", () => {
     const scoped = validateProxmoxMaintainArgv(["--only", "ha,storage,pvestatd,access", "--dry-run"]);
     expect(scoped.ok).toBe(true);
     expect([...scoped.only]).toEqual(["ha", "storage", "pvestatd", "access"]);
-    expect(MAINTAIN_ONLY_SCOPES).toEqual(["ha", "storage", "pvestatd", "access"]);
+    expect(MAINTAIN_ONLY_SCOPES).toEqual(["ha", "storage", "pvestatd", "access", "power", "startup"]);
+    expect(validateProxmoxMaintainArgv(["--only", "power", "--vmid", "507,513,516", "--power", "shutdown"]).ok).toBe(true);
+    expect(validateProxmoxMaintainArgv(["--only", "startup", "--vmid", "507"]).ok).toBe(true);
+    expect(validateProxmoxMaintainArgv(["--migrate", "--vmid", "153", "--target-host", "pve-a", "--target-storage", "local-lvm-data"]).ok).toBe(true);
     expect(validateProxmoxMaintainArgv(["--only", "access", "--skip-access"]).ok).toBe(false);
     expect(validateProxmoxMaintainArgv(["--skip-access"]).ok).toBe(true);
   });
@@ -152,6 +155,15 @@ describe("validateProxmoxMaintainArgv", () => {
       ["--only=ha"],
       ["--only", "ha", "--skip-ha"],
       ["--only", "storage", "--thin-overmap"],
+      ["--only", "power"],
+      ["--only", "power", "--vmid", "507"],
+      ["--only", "power", "--vmid", "507", "--power", "reboot"],
+      ["--only", "ha", "--vmid", "507"],
+      ["--only", "access", "--vmid", "100"],
+      ["--vmid", "507", "--power", "shutdown"],
+      ["--force-stop"],
+      ["--online"],
+      ["--target-storage", "local-lvm-data"],
       ["extra"],
     ]) {
       expect(validateProxmoxMaintainArgv(argv).ok, JSON.stringify(argv)).toBe(false);

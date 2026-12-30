@@ -1,13 +1,14 @@
 import {
   clusterConfigByKey,
+  findProxmoxHostInConfig,
   loadProxmoxHostsByCluster,
-  resolveProxmoxHost,
 } from "./proxmox-config.mjs";
 import { resolvePveSshForHost } from "./proxmox-pve-ssh.mjs";
 import { locateGuestResource } from "./proxmox-query-diag.mjs";
 import { fetchClusterVmResources } from "./proxmox-host-provisioner.mjs";
-import { migrateQemuGuest } from "./proxmox-qemu-migrate.mjs";
 import { loadProxmoxPackageConfig } from "./proxmox-package-config.mjs";
+import { createProxmoxNodeExec } from "./proxmox-node-exec.mjs";
+import { MIGRATE_DEFAULT_TIMEOUT_SEC, runGuestMigrate } from "./proxmox-guest-migrate.mjs";
 import {
   authorizeProxmoxForClusterMembers,
   PROXMOX_MAINTAIN_VERIFY_PATHS,
@@ -135,50 +136,50 @@ export async function maybeRunProxmoxMaintainGuestOps(argv, clumpRoot) {
     if (!targetHost) {
       throw new Error("--migrate requires --target-host <proxmox-host-id>");
     }
-    const target = resolveProxmoxHost(auth.cfg, targetHost);
-    if (!target) {
-      throw new Error(`Unknown or down target host ${JSON.stringify(targetHost)}`);
+    const target = findProxmoxHostInConfig(auth.cfg, targetHost);
+    if (!target?.pveNode) {
+      throw new Error(`Unknown target host ${JSON.stringify(targetHost)}`);
     }
+    const timeoutRaw = flagGet(flags, "timeout");
+    const timeoutSec = timeoutRaw == null || timeoutRaw === "" ? MIGRATE_DEFAULT_TIMEOUT_SEC : Number(timeoutRaw);
+    if (!Number.isInteger(timeoutSec) || timeoutSec < 1) {
+      throw new Error("--timeout must be a positive integer");
+    }
+    const targetStorage = flagGet(flags, "target-storage", "target_storage");
+    const online = flags.online !== undefined;
     log(
-      `migrate QEMU ${vmid}: ${located.node} → ${target.pveNode} (host ${targetHost})${dryRun ? " [dry-run]" : ""}`,
+      `migrate ${located.type} ${vmid}: ${located.node} → ${target.pveNode} (host ${targetHost})${dryRun ? " [dry-run]" : ""}`,
     );
-    if (dryRun) {
-      return {
-        handled: true,
-        ok: true,
-        result: {
-          ok: true,
-          dry_run: true,
-          action: "migrate",
-          vmid,
-          source_node: located.node,
-          target_node: target.pveNode,
-          target_host: targetHost,
-        },
-      };
-    }
-    if (located.type === "lxc") {
-      throw new Error("migrate is QEMU-only (LXC not supported)");
-    }
-    await migrateQemuGuest({
-      apiBase: auth.apiBase,
-      authorization: auth.authorization,
-      rejectUnauthorized: auth.rejectUnauthorized,
-      sourceNode: located.node,
-      targetNode: target.pveNode,
+    const exec = createProxmoxNodeExec({
+      cfg: auth.cfg,
+      env: deps.env,
+      spawnSync: deps.spawnSync,
+    });
+    const migrated = await runGuestMigrate({
+      exec,
       vmid,
+      targetNode: target.pveNode,
+      readNode: located.node,
+      targetStorage: targetStorage || null,
+      online,
+      timeoutSec,
+      dryRun,
       log,
+      warn: (line) => log(`WARN ${line}`),
     });
     return {
       handled: true,
-      ok: true,
+      ok: migrated.ok,
       result: {
-        ok: true,
+        ok: migrated.ok,
+        dry_run: dryRun || undefined,
         action: "migrate",
         vmid,
         source_node: located.node,
         target_node: target.pveNode,
         target_host: targetHost,
+        command: migrated.command,
+        errors: migrated.errors,
       },
     };
   }

@@ -35,8 +35,9 @@ export function createProxmoxNodeExec(opts) {
     /**
      * @param {string} pveNode
      * @param {string} cmd
+     * @param {number} [timeoutMs]
      */
-    run(pveNode, cmd) {
+    run(pveNode, cmd, timeoutMs) {
       const target = byNode.get(pveNode);
       if (!target) {
         return { status: 1, stdout: "", stderr: `no SSH target for node ${pveNode}` };
@@ -46,7 +47,7 @@ export function createProxmoxNodeExec(opts) {
         env,
         mode: "pubkey",
         identities,
-        timeoutMs: 60_000,
+        timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 60_000,
       });
       return {
         status: typeof r.status === "number" ? r.status : 1,

@@ -13,7 +13,7 @@ HDC automation for Proxmox VE hypervisors: API provisioning (LXC/QEMU), host mai
 | Verb | Purpose |
 |------|---------|
 | `deploy` | Subcommands: create LXC, clone QEMU VM, list templates |
-| `maintain` | Host hygiene: templates, firewall, API token, service accounts, access roles and ACLs, upgrades, scheduled backups, replication, HA, pvestatd drop-in, storage nodes, guest startup order, guest package tags, guest-agent report. `--only` limits the run to `ha`, `storage`, `pvestatd`, and/or `access` |
+| `maintain` | Host hygiene: templates, firewall, API token, service accounts, access roles and ACLs, upgrades, scheduled backups, replication, HA, pvestatd drop-in, storage nodes, guest startup order, guest package tags, guest-agent report. `--only` limits the run to `ha`, `storage`, `pvestatd`, `access`, `power`, and/or `startup`. `--migrate` moves one guest. |
 | `query` | Cluster/guest snapshot (JSON on stdout); `--import-hardware --yes` upserts `operations/inventory/systems/pve-*.json` with `hardware[]` (API + SSH; OEM MSDM/SLIC presence) |
 
 ```bash
@@ -112,7 +112,7 @@ Maintain `verify-templates` writes a report under `clumps/infrastructure/proxmox
 
 ## Scoped maintain (`--only`)
 
-`--only` takes a comma-separated list of `ha`, `storage`, `pvestatd`, and `access`. Every other maintain step is skipped (backups, firewall, Postfix, local-lvm growth, baseline, and the rest). Prune runs only for a selected scope, and only when `--no-prune` is absent. An unknown scope is an error. `--only` does not combine with `--thin-overmap`, `--backups`, `--migrate`, `--repair-console`, or `--regen-cloudinit`, or with `--skip-*` for a scope that is included.
+`--only` takes a comma-separated list of `ha`, `storage`, `pvestatd`, `access`, `power`, and `startup`. Every other maintain step is skipped (backups, firewall, Postfix, local-lvm growth, baseline, and the rest). Prune runs only for a selected scope, and only when `--no-prune` is absent. An unknown scope is an error. `--only` does not combine with `--thin-overmap`, `--backups`, `--migrate`, `--repair-console`, or `--regen-cloudinit`, or with `--skip-*` for a scope that is included. `--vmid` is accepted with `--only power` and `--only startup` only.
 
 Dry-run first:
 
@@ -136,8 +136,41 @@ hdc run infrastructure proxmox maintain -- --only access --no-prune
 | `storage` | Ensures the NAS storage ids from config (API) and sets `nodes` on `local-lvm-data` with `pvesm set`. Does not grow LVM, remove storage, or remove volumes. |
 | `pvestatd` | Installs the restart drop-in on each selected hypervisor, runs `systemctl daemon-reload` only when the file changed, and `systemctl start pvestatd` only when the unit is inactive or failed. A running pvestatd is not restarted. |
 | `access` | Ensures custom roles and additive ACLs from `provision.access` on one node per cluster. Does not create users, set passwords, change groups, or remove ACL entries. |
+| `power` | Starts or gracefully shuts down the listed guests. Requires `--vmid` and `--power shutdown\|start`. A guest already in the target state is reported unchanged. Shutdown uses `--timeout` (default 120) and hard-stops only with `--force-stop`. |
+| `startup` | The existing guest startup-order step. With `--vmid`, only those guests are reconciled. Without `--vmid`, every startup target is reconciled as before. |
 
-A maintain run without `--only` still runs every existing step, and also the pvestatd drop-in, the `local-lvm-data` node restriction, and `provision.access` when that block is present.
+A maintain run without `--only` still runs every existing step, and also the pvestatd drop-in, the `local-lvm-data` node restriction, and `provision.access` when that block is present. Power is scoped only: a full maintain does not start or stop guests.
+
+## Guest migration and scoped power
+
+`--migrate` moves one guest. `--target-host` is the config host id. Preflight reads cluster resources, the guest config, and target storage status before any write, including on `--dry-run`. Dry-run prints the `pct` or `qm` command and does not run it. A running container uses restart migration. A stopped container migrates offline. A running VM needs `--online`; a stopped VM uses a plain offline migration even if `--online` is passed. `--timeout` defaults to 180 and is passed to `pct migrate --restart`.
+
+Move CT 153 to `pve-a` and place its disks on `local-lvm-data`:
+
+```bash
+hdc run infrastructure proxmox maintain -- --migrate --vmid 153 --target-host pve-a --target-storage local-lvm-data --dry-run
+hdc run infrastructure proxmox maintain -- --migrate --vmid 153 --target-host pve-a --target-storage local-lvm-data
+```
+
+Live-migrate VM 101 to `pve-b`:
+
+```bash
+hdc run infrastructure proxmox maintain -- --migrate --vmid 101 --target-host pve-b --online --dry-run
+hdc run infrastructure proxmox maintain -- --migrate --vmid 101 --target-host pve-b --online
+```
+
+Shut down the small tools on VMIDs 507, 513, and 516:
+
+```bash
+hdc run infrastructure proxmox maintain -- --only power --vmid 507,513,516 --power shutdown --dry-run
+hdc run infrastructure proxmox maintain -- --only power --vmid 507,513,516 --power shutdown
+```
+
+Limit startup-order reconcile to those same guests:
+
+```bash
+hdc run infrastructure proxmox maintain -- --only startup --vmid 507,513,516 --dry-run
+```
 
 ## Access roles and ACLs
 
@@ -356,6 +389,7 @@ Priorities live in `provision.startup` in [`config.json`](config.json) (see [`co
 - `default_up` is the delay in seconds before the next order group starts (30s default).
 - Per-guest overrides: `proxmox.lxc.startup` / `proxmox.qemu.startup` in service config (or `defaults.proxmox.*`).
 - Other guests keep `onboot` only; hdc does not clear existing startup order on unmanaged guests.
+- `--only startup --vmid <list>` reconciles only the listed VMIDs. Other guests are left unchanged.
 
 Service examples set explicit startup on bind (`order: 1`), nginx-waf (`order: 2`), and postfix-relay (`order: 3`) so deploy applies it immediately; maintain reconciles from service configs and the priorities map.
 

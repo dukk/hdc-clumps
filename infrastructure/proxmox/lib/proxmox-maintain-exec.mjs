@@ -12,6 +12,9 @@ export const MAINTAIN_READ_COMMANDS = Object.freeze([
   /^pveum user list --output-format json$/,
   /^pveum acl list --output-format json$/,
   /^pvesh get \/cluster\/resources --type vm --output-format json$/,
+  /^pvesh get \/cluster\/resources --output-format json$/,
+  /^pvesh get \/nodes\/[A-Za-z0-9._-]+\/(?:qemu|lxc)\/[1-9][0-9]*\/config --output-format json$/,
+  /^pvesh get \/nodes\/[A-Za-z0-9._-]+\/storage\/[A-Za-z0-9._-]+\/status --output-format json$/,
 ]);
 
 /**
@@ -55,13 +58,13 @@ export function createDryRunExecGuard(exec) {
      * @param {string} node
      * @param {string} cmd
      */
-    run(node, cmd) {
+    run(node, cmd, timeoutMs) {
       if (!isProxmoxMaintainReadCommand(cmd)) {
         const preview = String(cmd).split("\n")[0].slice(0, 120);
         refused.push({ node, cmd: String(cmd) });
         throw new Error(`dry-run guard: refusing mutation on ${node}: ${preview}`);
       }
-      return exec.run(node, cmd);
+      return exec.run(node, cmd, timeoutMs);
     },
   };
 }

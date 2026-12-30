@@ -30,7 +30,9 @@
  *   --skip-ha                Skip HA group/resource ensure (provision.ha)
  *   --skip-pvestatd          Skip pvestatd restart drop-in
  *   --skip-access            Skip provision.access role and ACL ensure
- *   --only <scopes>          Run only these steps (comma list: ha, storage, pvestatd, access). Other steps are skipped. Prune stays inside the selected scope.
+ *   --only <scopes>          Run only these steps (comma list: ha, storage, pvestatd, access, power, startup). Other steps are skipped. Prune stays inside the selected scope.
+ *   --only power --vmid N[,M] --power shutdown|start [--timeout 120] [--force-stop]  Scoped guest power. Shutdown is graceful unless --force-stop.
+ *   --only startup [--vmid N[,M]]  Guest startup order. --vmid limits the step to those guests.
  *   --skip-startup           Skip guest startup order ensure (provision.startup)
  *   --skip-local-lvm         Skip local-lvm extend and extra-disk pools
  *   --skip-api-token         Skip hdc API token role/ACL ensure (pveum over SSH)
@@ -52,7 +54,7 @@
  *   --no-discord-notify    Skip Discord #hdc-ops notification for this run
  *   --report <path>        Override markdown report output path
  *   --skip-templates       Skip Ubuntu LTS template verify/build
- *   --migrate --vmid N --target-host <id>  Offline-migrate QEMU guest (early exit)
+ *   --migrate --vmid N --target-host <id> [--target-storage <id>] [--online] [--timeout 180]  Migrate one guest (early exit). Running CTs use pct --restart. Running VMs need --online.
  *   --repair-console --vmid N              Ubuntu cloud template serial→VGA repair (early exit)
  *   --regen-cloudinit --vmid N [--ipconfig0 …]  Recreate cloud-init drive (early exit)
  *   --thin-overmap [--node <n>] [--vmid N] [--disk scsi0]  Report thin LVs mapping more than their size (early exit, read-only)
@@ -80,6 +82,8 @@ import {
 } from "../lib/proxmox-maintain-argv.mjs";
 import { createProxmoxNodeExec } from "../lib/proxmox-node-exec.mjs";
 import { runProxmoxAccessMaintain } from "../lib/proxmox-access-maintain.mjs";
+import { loadProxmoxHostsByCluster } from "../lib/proxmox-config.mjs";
+import { parseVmidList, POWER_DEFAULT_TIMEOUT_SEC, runGuestPower } from "../lib/proxmox-guest-power.mjs";
 import { loadPvestatdDropInFromDisk } from "../lib/proxmox-pvestatd-file.mjs";
 import { runProxmoxPvestatdMaintain, selectedPveNodes } from "../lib/proxmox-pvestatd-maintain.mjs";
 import { loadProxmoxPackageConfig } from "../lib/proxmox-package-config.mjs";
@@ -1028,8 +1032,73 @@ async function main() {
       });
     }
 
+    if (onlyScopes?.has("power")) {
+      try {
+        const parsed = parseVmidList(flagValueFromArgv(argv, "--vmid") ?? "");
+        const action = flagValueFromArgv(argv, "--power");
+        const timeoutRaw = flagValueFromArgv(argv, "--timeout");
+        const timeoutSec = timeoutRaw == null ? POWER_DEFAULT_TIMEOUT_SEC : Number(timeoutRaw);
+        if (!parsed.ok) throw new Error(parsed.error);
+        if (action !== "shutdown" && action !== "start") throw new Error("--power must be shutdown or start");
+        if (!Number.isInteger(timeoutSec) || timeoutSec < 1) throw new Error("--timeout must be a positive integer");
+        const exec = sshExec();
+        if (!exec) throw new Error("power: no SSH exec");
+        const loaded = loadProxmoxPackageConfig(clumpRoot);
+        const byCluster = loadProxmoxHostsByCluster(loaded.data, {
+          configPath: join(clumpRoot, "config.json"),
+          configRel: "clumps/infrastructure/proxmox/config.json",
+          onSkip: (id, reason) => warn(`skip host ${JSON.stringify(id)} (${reason})`),
+        });
+        let leadNode = "";
+        for (const members of byCluster.values()) {
+          if (members?.[0]?.pveNode) {
+            leadNode = members[0].pveNode;
+            break;
+          }
+        }
+        if (!leadNode) throw new Error("power: no cluster node available for the resource read");
+        log(`power: ${action} vmid ${parsed.vmids.join(",")}${dryRun ? " [dry-run]" : ""}`);
+        const powerResult = await runGuestPower({
+          exec,
+          node: leadNode,
+          vmids: parsed.vmids,
+          action,
+          timeoutSec,
+          forceStop: argv.includes("--force-stop"),
+          dryRun,
+          log,
+          warn,
+        });
+        if (!powerResult.ok) exitCode = 1;
+        recordStep(reportCtx, {
+          id: "power",
+          title: "Guest power",
+          ran: true,
+          ok: powerResult.ok,
+          notes: (powerResult.results ?? []).map((row) => `vmid=${row.vmid} ${row.action}`),
+        });
+      } catch (e) {
+        log(`power fatal: ${/** @type {Error} */ (e).message || e}`);
+        exitCode = 1;
+        recordStep(reportCtx, {
+          id: "power",
+          title: "Guest power",
+          ran: true,
+          ok: false,
+          notes: [String(/** @type {Error} */ (e).message || e)],
+        });
+      }
+    }
+
     if (!stepSkipped("startup", skipStartup)) {
       try {
+        /** @type {Set<number> | null} */
+        let startupVmids = null;
+        if (onlyScopes?.has("startup") && argv.includes("--vmid")) {
+          const parsed = parseVmidList(flagValueFromArgv(argv, "--vmid") ?? "");
+          if (!parsed.ok) throw new Error(parsed.error);
+          startupVmids = new Set(parsed.vmids);
+        }
         const startupResult = await runProxmoxGuestStartupMaintain({
           clumpRoot,
           repoRoot: repoRoot(),
@@ -1037,6 +1106,7 @@ async function main() {
           warn,
           dryRun,
           vault,
+          vmids: startupVmids,
         });
         if (!startupResult.ok) exitCode = 1;
         /** @type {string[]} */

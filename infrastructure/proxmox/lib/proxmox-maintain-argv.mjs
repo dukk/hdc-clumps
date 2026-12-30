@@ -5,7 +5,7 @@
  */
 
 /** Scopes `--only` accepts. Anything else is an error. */
-export const MAINTAIN_ONLY_SCOPES = Object.freeze(["ha", "storage", "pvestatd", "access"]);
+export const MAINTAIN_ONLY_SCOPES = Object.freeze(["ha", "storage", "pvestatd", "access", "power", "startup"]);
 
 /** Flags that take a value. */
 export const MAINTAIN_VALUE_FLAGS = Object.freeze([
@@ -26,6 +26,9 @@ export const MAINTAIN_VALUE_FLAGS = Object.freeze([
   "storage",
   "task-timeout-min",
   "target-host",
+  "target-storage",
+  "timeout",
+  "power",
   "ipconfig0",
   "system-id",
   "hostname",
@@ -77,6 +80,8 @@ export const MAINTAIN_BOOLEAN_FLAGS = Object.freeze([
   "regen-cloudinit",
   "rotate-lxc-root",
   "resume",
+  "online",
+  "force-stop",
 ]);
 
 /** Early-exit modes. They do not combine with `--only`. */
@@ -94,11 +99,15 @@ const SKIP_FLAG_FOR_SCOPE = Object.freeze({
   storage: "skip-storage",
   pvestatd: "skip-pvestatd",
   access: "skip-access",
+  startup: "skip-startup",
 });
+
+/** Scopes that accept `--vmid`. */
+const VMID_SCOPES = Object.freeze(["power", "startup"]);
 
 export const PROXMOX_MAINTAIN_USAGE =
   "hdc run infrastructure proxmox maintain -- " +
-  "[--dry-run] [--only ha|storage|pvestatd|access[,…]] [--no-prune] [--no-discord-notify] [--no-report] " +
+  "[--dry-run] [--only ha|storage|pvestatd|access|power|startup[,…]] [--no-prune] [--no-discord-notify] [--no-report] " +
   "[--skip-ha] [--skip-storage] [--skip-pvestatd] [--skip-access] [--skip-* …]";
 
 /**
@@ -111,7 +120,11 @@ export function parseOnlyScopes(raw) {
     .map((s) => s.trim())
     .filter(Boolean);
   if (!parts.length) {
-    return { ok: false, scopes: null, errors: ["--only needs a comma-separated scope list (ha, storage, pvestatd, access)"] };
+    return {
+      ok: false,
+      scopes: null,
+      errors: ["--only needs a comma-separated scope list (ha, storage, pvestatd, access, power, startup)"],
+    };
   }
   /** @type {string[]} */
   const errors = [];
@@ -195,6 +208,34 @@ export function validateProxmoxMaintainArgv(argv) {
     for (const scope of only) {
       const skip = SKIP_FLAG_FOR_SCOPE[scope];
       if (skip && seen.has(skip)) errors.push(`--${skip} conflicts with --only ${scope}`);
+    }
+    if (seen.has("vmid")) {
+      for (const scope of only) {
+        if (!VMID_SCOPES.includes(scope)) {
+          errors.push(`--vmid is not supported with --only ${scope}`);
+        }
+      }
+    }
+    if (only.has("power") && !seen.has("vmid")) errors.push("--only power requires --vmid");
+    if (only.has("power") && !seen.has("power")) errors.push("--only power requires --power shutdown|start");
+  }
+
+  if (seen.has("power") && !(only && only.has("power"))) {
+    errors.push("--power requires --only power");
+  }
+  if (seen.has("force-stop") && !(only && only.has("power"))) {
+    errors.push("--force-stop requires --only power");
+  }
+  if (seen.has("online") && !seen.has("migrate")) errors.push("--online requires --migrate");
+  if (seen.has("target-storage") && !seen.has("migrate")) errors.push("--target-storage requires --migrate");
+  if (seen.has("timeout") && !seen.has("migrate") && !(only && only.has("power"))) {
+    errors.push("--timeout requires --migrate or --only power");
+  }
+  if (seen.has("power")) {
+    const idx = argv.indexOf("--power");
+    const value = idx >= 0 ? argv[idx + 1] : "";
+    if (value !== "shutdown" && value !== "start") {
+      errors.push("--power must be shutdown or start");
     }
   }
 

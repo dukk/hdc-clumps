@@ -211,9 +211,13 @@ function hostIdToClusterKeyFromConfig(cfg) {
  * @param {(line: string) => void} opts.warn
  * @param {boolean} opts.dryRun
  * @param {import("hdc/cli/lib/vault-access.mjs").ReturnType<import("hdc/cli/lib/vault-access.mjs").createVaultAccess>} [opts.vault]
+ * @param {Set<number> | null} [opts.vmids] when set, only these VMIDs are reconciled
+ * @param {ReturnType<typeof deploymentStartupRow>[]} [opts.targets] test override for collected targets
  */
 export async function runProxmoxGuestStartupMaintain(opts) {
   const { clumpRoot, log, warn, dryRun, vault } = opts;
+  const vmidFilter = opts.vmids instanceof Set ? opts.vmids : null;
+  const matched = new Set();
   const root = opts.repoRoot || defaultRepoRoot();
   const loaded = loadProxmoxMaintainConfig(clumpRoot, warn, "Guest startup maintain");
   if (!loaded) {
@@ -231,7 +235,7 @@ export async function runProxmoxGuestStartupMaintain(opts) {
     return { ok: true, skipped: false, results: [] };
   }
 
-  const targets = collectStartupTargetsFromPackages(root, cfg);
+  const targets = Array.isArray(opts.targets) ? opts.targets : collectStartupTargetsFromPackages(root, cfg);
   if (!targets.length) {
     warn("guest startup maintain: no startup targets found in service clump configs — skip.");
     return { ok: true, skipped: false, results: [] };
@@ -310,9 +314,11 @@ export async function runProxmoxGuestStartupMaintain(opts) {
 
       let vmid = target.vmid;
       let node = "";
+      if (vmidFilter && vmid !== null && !vmidFilter.has(vmid)) continue;
       if (vmid === null) {
         const located = locateGuestByNameInCluster(resources, target.lookupName);
         if (!located) {
+          if (vmidFilter) continue;
           warn(`[${target.systemId}] guest ${JSON.stringify(target.lookupName)} not found — skip.`);
           row.ok = false;
           row.action = "skipped";
@@ -320,6 +326,7 @@ export async function runProxmoxGuestStartupMaintain(opts) {
           continue;
         }
         if (located.template) {
+          if (vmidFilter && !vmidFilter.has(located.vmid)) continue;
           warn(`[${target.systemId}] ${JSON.stringify(target.lookupName)} is a template — skip.`);
           row.ok = false;
           row.action = "skipped";
@@ -348,6 +355,8 @@ export async function runProxmoxGuestStartupMaintain(opts) {
       }
 
       row.vmid = vmid;
+      if (vmidFilter && !vmidFilter.has(vmid)) continue;
+      if (vmidFilter) matched.add(vmid);
       const startupStr = formatProxmoxStartupString(target.boot.startup);
       row.desired = { onboot: target.boot.onboot ?? 1, startup: startupStr };
 
@@ -383,6 +392,15 @@ export async function runProxmoxGuestStartupMaintain(opts) {
         row.error = String(/** @type {Error} */ (e).message || e);
         warn(`[${target.systemId}] startup apply failed: ${row.error}`);
         results.push(row);
+      }
+    }
+  }
+
+  if (vmidFilter) {
+    for (const id of vmidFilter) {
+      if (!matched.has(id)) {
+        ok = false;
+        warn(`guest startup maintain: vmid ${id} was not reconciled`);
       }
     }
   }
