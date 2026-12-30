@@ -1,5 +1,6 @@
 import {
   accessAppInZone,
+  canonicalizeAccessCidr,
   managedIdFromName,
   managedAccessName,
 } from "./cloudflare-access-config.mjs";
@@ -43,7 +44,27 @@ export function policyIncludeBody(policy) {
   const include = [];
   if (policy.everyone) include.push({ everyone: {} });
   for (const email of policy.emails) include.push({ email: { email } });
+  for (const cidr of policy.ip_ranges ?? []) include.push({ ip: { ip: cidr } });
   return include;
+}
+
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
+function liveIpCidr(value) {
+  if (typeof value === "string" && value.trim()) {
+    try {
+      return canonicalizeAccessCidr(value);
+    } catch {
+      return value.trim().toLowerCase();
+    }
+  }
+  if (value && typeof value === "object") {
+    const ip = /** @type {{ ip?: unknown }} */ (value).ip;
+    if (typeof ip === "string" && ip.trim()) return liveIpCidr(ip);
+  }
+  return "";
 }
 
 /**
@@ -54,6 +75,8 @@ export function normalizeLiveInclude(include) {
   let everyone = false;
   /** @type {string[]} */
   const emails = [];
+  /** @type {string[]} */
+  const ip_ranges = [];
   for (const row of rows) {
     if (!row || typeof row !== "object") continue;
     const r = /** @type {Record<string, unknown>} */ (row);
@@ -62,9 +85,23 @@ export function normalizeLiveInclude(include) {
       const email = /** @type {{ email?: string }} */ (r.email).email;
       if (typeof email === "string" && email.trim()) emails.push(email.trim().toLowerCase());
     }
+    if (r.ip !== undefined) {
+      const cidr = liveIpCidr(r.ip);
+      if (cidr) ip_ranges.push(cidr);
+    }
   }
   emails.sort();
-  return { everyone, emails };
+  ip_ranges.sort();
+  return { everyone, emails, ip_ranges: [...new Set(ip_ranges)] };
+}
+
+/**
+ * @param {string[]} a
+ * @param {string[]} b
+ */
+function sameSortedStrings(a, b) {
+  if (a.length !== b.length) return false;
+  return a.every((value, i) => value === b[i]);
 }
 
 /**
@@ -76,9 +113,10 @@ export function policyNeedsUpdate(desired, live) {
   if (String(live.name ?? "") !== desired.name) return true;
   const liveInc = normalizeLiveInclude(live.include);
   if (liveInc.everyone !== desired.everyone) return true;
-  const want = [...desired.emails].sort();
-  if (want.length !== liveInc.emails.length) return true;
-  return want.some((e, i) => e !== liveInc.emails[i]);
+  const wantEmails = [...desired.emails].sort();
+  if (!sameSortedStrings(wantEmails, liveInc.emails)) return true;
+  const wantIps = [...(desired.ip_ranges ?? [])].sort();
+  return !sameSortedStrings(wantIps, liveInc.ip_ranges);
 }
 
 /**

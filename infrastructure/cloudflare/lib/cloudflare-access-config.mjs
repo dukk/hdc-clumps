@@ -1,15 +1,20 @@
+import { isIP } from "node:net";
+
 /** Marker prefix on Access app and reusable-policy names managed by this clump. */
 export const HDC_ACCESS_NAME_PREFIX = "hdc-managed:";
+
+const ACCESS_INCLUDE_KEYS = new Set(["emails", "everyone", "ip_ranges"]);
 
 /** @typedef {{ id: string; type: string; name: string }} ConfigAccessIdp */
 /**
  * @typedef {object} ConfigAccessPolicy
  * @property {string} id
  * @property {string} name
- * @property {"allow" | "bypass" | "deny"} decision
+ * @property {"allow" | "bypass" | "deny" | "non_identity"} decision
  * @property {number} precedence
  * @property {string[]} emails
  * @property {boolean} everyone
+ * @property {string[]} ip_ranges
  */
 /**
  * @typedef {object} ConfigAccessApp
@@ -100,6 +105,155 @@ export function accessPathTakesPrecedence(specificUri, baseUri) {
 }
 
 /**
+ * Canonical IPv4 or IPv6 CIDR. A bare address becomes /32 or /128.
+ * Host bits are masked so 192.0.2.10/24 and 192.0.2.0/24 compare equal.
+ * @param {unknown} value
+ * @param {string} [context]
+ * @returns {string}
+ */
+export function canonicalizeAccessCidr(value, context = "ip range") {
+  const raw = String(value ?? "").trim();
+  if (!raw) throw new Error(`${context}: IP range is empty`);
+  const slash = raw.lastIndexOf("/");
+  const addr = slash >= 0 ? raw.slice(0, slash).trim() : raw;
+  const prefixRaw = slash >= 0 ? raw.slice(slash + 1).trim() : "";
+  const family = isIP(addr);
+  if (family !== 4 && family !== 6) {
+    throw new Error(`${context}: ${JSON.stringify(raw)} is not an IPv4 or IPv6 address or CIDR`);
+  }
+  const maxPrefix = family === 4 ? 32 : 128;
+  let prefix = maxPrefix;
+  if (slash >= 0) {
+    if (!/^\d{1,3}$/.test(prefixRaw)) {
+      throw new Error(`${context}: ${JSON.stringify(raw)} has an invalid CIDR prefix`);
+    }
+    prefix = Number(prefixRaw);
+    if (prefix > maxPrefix) {
+      throw new Error(`${context}: ${JSON.stringify(raw)} prefix must be 0-${maxPrefix}`);
+    }
+  }
+  if (family === 4) return `${maskIpv4(addr, prefix)}/${prefix}`;
+  return `${maskIpv6(addr, prefix)}/${prefix}`;
+}
+
+/**
+ * @param {string} addr
+ * @param {number} prefix
+ */
+function maskIpv4(addr, prefix) {
+  const parts = addr.split(".").map((p) => Number(p));
+  let n = ((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3];
+  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+  n = (n & mask) >>> 0;
+  return `${(n >>> 24) & 255}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;
+}
+
+/**
+ * @param {string} addr
+ * @returns {number[] | null} eight 16-bit hextets
+ */
+function ipv6Hextets(addr) {
+  let input = addr.toLowerCase();
+  const dotted = input.match(/^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (dotted) {
+    if (isIP(dotted[2]) !== 4) return null;
+    const oct = dotted[2].split(".").map((p) => Number(p));
+    const hi = ((oct[0] << 8) | oct[1]).toString(16);
+    const lo = ((oct[2] << 8) | oct[3]).toString(16);
+    input = `${dotted[1]}${hi}:${lo}`;
+  }
+  const halves = input.split("::");
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  if (head.some((h) => !h) || tail.some((h) => !h)) return null;
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 1 && missing !== 0) return null;
+  if (halves.length === 2 && missing < 0) return null;
+  const filled = [...head, ...Array(Math.max(missing, 0)).fill("0"), ...tail];
+  if (filled.length !== 8) return null;
+  /** @type {number[]} */
+  const out = [];
+  for (const h of filled) {
+    if (!/^[0-9a-f]{1,4}$/.test(h)) return null;
+    out.push(parseInt(h, 16));
+  }
+  return out;
+}
+
+/**
+ * @param {number[]} hextets
+ */
+function formatIpv6(hextets) {
+  let bestStart = -1;
+  let bestLen = 0;
+  for (let i = 0; i < 8; ) {
+    if (hextets[i] !== 0) {
+      i += 1;
+      continue;
+    }
+    let j = i;
+    while (j < 8 && hextets[j] === 0) j += 1;
+    if (j - i > bestLen) {
+      bestStart = i;
+      bestLen = j - i;
+    }
+    i = j;
+  }
+  if (bestLen < 2) return hextets.map((h) => h.toString(16)).join(":");
+  const left = hextets.slice(0, bestStart).map((h) => h.toString(16)).join(":");
+  const right = hextets.slice(bestStart + bestLen).map((h) => h.toString(16)).join(":");
+  if (!left && !right) return "::";
+  if (!left) return `::${right}`;
+  if (!right) return `${left}::`;
+  return `${left}::${right}`;
+}
+
+/**
+ * @param {string} addr
+ * @param {number} prefix
+ */
+function maskIpv6(addr, prefix) {
+  const hextets = ipv6Hextets(addr);
+  if (!hextets) throw new Error(`invalid IPv6 address ${JSON.stringify(addr)}`);
+  let bits = prefix;
+  for (let i = 0; i < 8; i++) {
+    if (bits >= 16) {
+      bits -= 16;
+      continue;
+    }
+    if (bits <= 0) {
+      hextets[i] = 0;
+      continue;
+    }
+    const mask = (0xffff << (16 - bits)) & 0xffff;
+    hextets[i] &= mask;
+    bits = 0;
+  }
+  return formatIpv6(hextets);
+}
+
+/**
+ * @param {unknown} raw
+ * @param {string} context
+ * @returns {string[]}
+ */
+function parseIpRanges(raw, context) {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) throw new Error(`${context}: include.ip_ranges must be an array of CIDR strings`);
+  /** @type {string[]} */
+  const out = [];
+  const seen = new Set();
+  for (const [i, value] of raw.entries()) {
+    const cidr = canonicalizeAccessCidr(value, `${context} include.ip_ranges[${i}]`);
+    if (seen.has(cidr)) continue;
+    seen.add(cidr);
+    out.push(cidr);
+  }
+  return out;
+}
+
+/**
  * @param {unknown} raw
  * @param {string} context
  * @returns {ConfigAccessPolicy}
@@ -109,21 +263,47 @@ function parsePolicy(raw, context) {
   const id = typeof raw.id === "string" ? raw.id.trim() : "";
   if (!id) throw new Error(`${context}: policy id required`);
   const decisionRaw = typeof raw.decision === "string" ? raw.decision.trim().toLowerCase() : "";
-  if (decisionRaw !== "allow" && decisionRaw !== "bypass" && decisionRaw !== "deny") {
-    throw new Error(`${context}: decision must be allow, bypass, or deny`);
+  if (
+    decisionRaw !== "allow" &&
+    decisionRaw !== "bypass" &&
+    decisionRaw !== "deny" &&
+    decisionRaw !== "non_identity"
+  ) {
+    throw new Error(`${context}: decision must be allow, bypass, deny, or non_identity`);
+  }
+  if (raw.include !== undefined && !isObject(raw.include)) {
+    throw new Error(`${context}: include must be an object`);
   }
   const include = isObject(raw.include) ? raw.include : {};
+  for (const key of Object.keys(include)) {
+    if (!ACCESS_INCLUDE_KEYS.has(key)) {
+      throw new Error(
+        `${context}: unknown include key ${JSON.stringify(key)}; supported keys are emails, everyone, ip_ranges`
+      );
+    }
+  }
   const emails = Array.isArray(include.emails)
     ? include.emails.map((e) => String(e).trim().toLowerCase()).filter(Boolean)
     : Array.isArray(raw.emails)
       ? raw.emails.map((e) => String(e).trim().toLowerCase()).filter(Boolean)
       : [];
   const everyone = include.everyone === true || raw.everyone === true;
-  if (decisionRaw === "allow" && !emails.length && !everyone) {
-    throw new Error(`${context}: allow policy needs include.emails or include.everyone`);
+  const ip_ranges = parseIpRanges(include.ip_ranges, context);
+  const hasInclude = everyone || emails.length > 0 || ip_ranges.length > 0;
+  if (decisionRaw === "non_identity" && everyone) {
+    throw new Error(
+      `${context}: non_identity policy cannot include everyone; that would open the application to the world`
+    );
   }
-  if (decisionRaw === "bypass" && !everyone && !emails.length) {
-    throw new Error(`${context}: bypass policy needs include.everyone or include.emails`);
+  // Bypass + everyone stays valid for the ACME HTTP-01 path app, which must be public.
+  if (decisionRaw === "bypass" && everyone && (emails.length || ip_ranges.length)) {
+    throw new Error(`${context}: bypass policy include.everyone cannot be combined with emails or ip_ranges`);
+  }
+  if (decisionRaw === "allow" && !hasInclude) {
+    throw new Error(`${context}: allow policy needs include.emails, include.everyone, or include.ip_ranges`);
+  }
+  if ((decisionRaw === "bypass" || decisionRaw === "non_identity") && !hasInclude) {
+    throw new Error(`${context}: ${decisionRaw} policy needs a non-empty include`);
   }
   const precedence =
     typeof raw.precedence === "number" && Number.isFinite(raw.precedence) ? raw.precedence : 1;
@@ -136,6 +316,7 @@ function parsePolicy(raw, context) {
     precedence,
     emails,
     everyone,
+    ip_ranges,
   };
 }
 
