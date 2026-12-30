@@ -329,8 +329,29 @@ export function planAccessChanges(spec, live) {
     }
   }
 
+  const configuredRoles = new Map(spec.roles.map((role) => [role.id, role.privileges]));
+  for (const acl of spec.acls) {
+    const privileges = configuredRoles.has(acl.role)
+      ? configuredRoles.get(acl.role)
+      : liveRoles.has(acl.role)
+        ? liveRoles.get(acl.role)
+        : null;
+    if (!privileges) {
+      errors.push(
+        `ACL role ${JSON.stringify(acl.role)} exists neither in config nor in the live role list`,
+      );
+      continue;
+    }
+    const refused = privileges.filter((priv) => accessPrivilegeRefused(priv));
+    if (refused.length) {
+      errors.push(
+        `ACL role ${JSON.stringify(acl.role)} refuses admin privileges: ${refused.join(", ")}`,
+      );
+    }
+  }
+
   if (errors.length) {
-    return { ok: false, errors, warnings, commands, unchanged: false };
+    return { ok: false, errors, warnings, commands: [], unchanged: false };
   }
 
   for (const role of spec.roles) {
