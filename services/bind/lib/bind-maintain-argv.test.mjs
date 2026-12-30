@@ -36,5 +36,45 @@ describe("bind-maintain-argv", () => {
     const parsed = parseBindMaintainArgv(["--skip-admin-user", "--skip-clamav", "--no-report"]);
     expect(parsed.ok).toBe(true);
     expect(parsed.onlyRecord).toBe(false);
+    expect(parsed.onlyTsig).toBe(false);
+  });
+
+  it("accepts --only tsig and defaults to the prepare phase", () => {
+    const parsed = parseBindMaintainArgv(["--only", "tsig", "--dry-run"]);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.onlyTsig).toBe(true);
+    expect(parsed.tsigPhase).toBe("prepare");
+    expect(parsed.dryRun).toBe(true);
+  });
+
+  it("requires --acme-updated before retire", () => {
+    const refused = parseBindMaintainArgv(["--only", "tsig", "--phase", "retire"]);
+    expect(refused.ok).toBe(false);
+    expect(refused.errors.join(" ")).toMatch(/--acme-updated/);
+    const ok = parseBindMaintainArgv(["--only", "tsig", "--phase", "retire", "--acme-updated"]);
+    expect(ok.ok).toBe(true);
+    expect(ok.tsigPhase).toBe("retire");
+  });
+
+  it("accepts --only tsig --phase acme", () => {
+    const parsed = parseBindMaintainArgv(["--only", "tsig", "--phase", "acme", "--dry-run"]);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.tsigPhase).toBe("acme");
+  });
+
+  it("accepts --skip-acme-package only with --only tsig", () => {
+    const parsed = parseBindMaintainArgv([
+      "--only",
+      "tsig",
+      "--phase",
+      "acme",
+      "--skip-acme-package",
+      "nginx",
+      "--skip-acme-package",
+      "nginx-waf",
+    ]);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.skipAcmePackages).toEqual(["nginx", "nginx-waf"]);
+    expect(parseBindMaintainArgv(["--skip-acme-package", "nginx"]).ok).toBe(false);
   });
 });

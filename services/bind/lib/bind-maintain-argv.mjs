@@ -3,7 +3,7 @@
  * Unknown flags fail before any host call. Full maintain --dry-run is refused.
  */
 
-export const BIND_MAINTAIN_ONLY_VALUES = Object.freeze(["record"]);
+export const BIND_MAINTAIN_ONLY_VALUES = Object.freeze(["record", "tsig"]);
 
 const VALUE_FLAGS = new Set([
   "instance",
@@ -13,6 +13,9 @@ const VALUE_FLAGS = new Set([
   "only",
   "zone",
   "name",
+  "phase",
+  "skip-acme-package",
+  "skip_acme_package",
   "clamav-profile",
   "clamav_profile",
 ]);
@@ -20,6 +23,8 @@ const VALUE_FLAGS = new Set([
 const BOOLEAN_FLAGS = new Set([
   "dry-run",
   "dry_run",
+  "acme-updated",
+  "acme_updated",
   "skip-guest-agent",
   "skip_guest_agent",
   "skip-apt",
@@ -72,7 +77,14 @@ export const BIND_MAINTAIN_USAGE = [
   "                               Update one DNS owner on the live primary.",
   "                               Skips options, dnscrypt, other zones, log purge,",
   "                               guest agent, disk resize, guest setup, and passwords.",
-  "  --dry-run                    With --only record, print the owner diff and write nothing.",
+  "  --only tsig [--phase prepare|acme|retire] [--acme-updated]",
+  "                               Rotate the BIND TSIG key. Default phase is prepare.",
+  "                               acme updates RFC2136 credential files.",
+  "                               retire requires --acme-updated.",
+  "  --skip-acme-package <nginx|nginx-waf>",
+  "                               With --only tsig, omit one ACME package that is not used.",
+  "                               Repeat the flag to skip both. The skip is printed in the report.",
+  "  --dry-run                    With --only record or --only tsig, print the plan and write nothing.",
   "                               Without --only, maintain exits before any host call.",
   "  --instance <letter>          Limit full maintain to one instance",
   "  --skip-guest-agent           Skip QEMU guest agent ensure",
@@ -86,7 +98,7 @@ export const BIND_MAINTAIN_USAGE = [
 ].join("\n");
 
 export const FULL_MAINTAIN_DRY_RUN_REFUSAL =
-  "--dry-run writes nothing only with --only record --zone <zone> --name <owner>. A full maintain rewrites every zone, named options, and dnscrypt-proxy, then runs guest setup that resets passwords.";
+  "--dry-run writes nothing only with --only record --zone <zone> --name <owner>, or with --only tsig. A full maintain rewrites every zone, named options, and dnscrypt-proxy, then runs guest setup that resets passwords.";
 
 /**
  * @param {string[]} argv
@@ -96,6 +108,8 @@ export function parseBindMaintainArgv(argv) {
   const errors = [];
   /** @type {Record<string, string>} */
   const flags = {};
+  /** @type {string[]} */
+  const skipAcmePackages = [];
   let help = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -120,7 +134,15 @@ export function parseBindMaintainArgv(argv) {
     if (VALUE_FLAGS.has(key)) {
       if (!hasValue || String(next).trim() === "") errors.push(`--${key} needs a value`);
       else {
-        flags[key] = String(next);
+        const value = String(next).trim();
+        flags[key] = value;
+        if (key === "skip-acme-package" || key === "skip_acme_package") {
+          if (value !== "nginx" && value !== "nginx-waf") {
+            errors.push(`--skip-acme-package must be nginx or nginx-waf`);
+          } else if (!skipAcmePackages.includes(value)) {
+            skipAcmePackages.push(value);
+          }
+        }
         i += 1;
       }
       continue;
@@ -139,12 +161,15 @@ export function parseBindMaintainArgv(argv) {
   const dryRun = flags["dry-run"] !== undefined || flags.dry_run !== undefined;
   const onlyRaw = flags.only;
   let onlyRecord = false;
+  let onlyTsig = false;
   if (onlyRaw !== undefined) {
     const only = String(onlyRaw).trim().toLowerCase();
     if (!BIND_MAINTAIN_ONLY_VALUES.includes(only)) {
-      errors.push(`unsupported --only value ${JSON.stringify(onlyRaw)} (supported: record)`);
-    } else {
+      errors.push(`unsupported --only value ${JSON.stringify(onlyRaw)} (supported: record, tsig)`);
+    } else if (only === "record") {
       onlyRecord = true;
+    } else {
+      onlyTsig = true;
     }
   }
 
@@ -155,7 +180,26 @@ export function parseBindMaintainArgv(argv) {
     errors.push("--zone and --name require --only record");
   }
 
-  if (dryRun && !onlyRecord && errors.length === 0) {
+  const phaseRaw = flags.phase ? String(flags.phase).trim().toLowerCase() : "prepare";
+  const acmeUpdated = flags["acme-updated"] !== undefined || flags.acme_updated !== undefined;
+  if (onlyTsig) {
+    if (phaseRaw !== "prepare" && phaseRaw !== "retire" && phaseRaw !== "acme") {
+      errors.push(`unsupported --phase ${JSON.stringify(flags.phase)} (supported: prepare, acme, retire)`);
+    }
+    if (phaseRaw === "retire" && !acmeUpdated) {
+      errors.push("--only tsig --phase retire requires --acme-updated");
+    }
+    if (phaseRaw !== "retire" && acmeUpdated) {
+      errors.push("--acme-updated is only valid with --only tsig --phase retire");
+    }
+  } else if (flags.phase !== undefined || acmeUpdated) {
+    errors.push("--phase and --acme-updated require --only tsig");
+  }
+  if (!onlyTsig && skipAcmePackages.length) {
+    errors.push("--skip-acme-package requires --only tsig");
+  }
+
+  if (dryRun && !onlyRecord && !onlyTsig && errors.length === 0) {
     errors.push(FULL_MAINTAIN_DRY_RUN_REFUSAL);
   }
 
@@ -166,6 +210,10 @@ export function parseBindMaintainArgv(argv) {
     help,
     dryRun,
     onlyRecord,
+    onlyTsig,
+    tsigPhase: onlyTsig ? phaseRaw : "",
+    acmeUpdated,
+    skipAcmePackages,
     zone: flags.zone ? String(flags.zone).trim() : "",
     name: flags.name ? String(flags.name).trim() : "",
   };

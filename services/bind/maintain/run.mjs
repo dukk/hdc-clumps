@@ -17,6 +17,31 @@ import {
 } from "hdc/package/bind-maintain-argv.mjs";
 import { runBindRecordMaintain } from "hdc/package/bind-record-maintain.mjs";
 import {
+  preflightBindUpload,
+  proveDnsUpdate,
+  proveSecondaryRetransfer,
+  proveSignedTransfer,
+  resolveBindSshUser,
+  runBindTsigRotate,
+  uploadOverSshStdin,
+} from "hdc/package/bind-tsig-rotate.mjs";
+import {
+  checkAcmeCredentialFiles,
+  evaluateAcmePackageLoads,
+  requireAcmeHostsForPhase,
+  runBindTsigAcme,
+} from "hdc/package/bind-tsig-acme.mjs";
+import { tryLoadClumpConfigFromClumpRoot } from "hdc/package/clump-run-config.mjs";
+import {
+  resolveNginxDeployments,
+  sshTargetFromDeployment as nginxSshTarget,
+} from "../../nginx/lib/deployments.mjs";
+import {
+  resolveNginxWafDeployments,
+  sshTargetFromDeployment as nginxWafSshTarget,
+} from "../../nginx-waf/lib/deployments.mjs";
+import { createBindVaultAccess } from "hdc/package/vault-deps.mjs";
+import {
   bindGlobalSettings,
   normalizeBindConfig,
   resolveBindDeployments,
@@ -92,6 +117,11 @@ async function main() {
 
   if (parsedArgv.onlyRecord) {
     await runRecordOnlyMaintain(parsedArgv);
+    return;
+  }
+
+  if (parsedArgv.onlyTsig) {
+    await runTsigOnlyMaintain(parsedArgv);
     return;
   }
 
@@ -449,6 +479,289 @@ async function runRecordOnlyMaintain(parsedArgv) {
     );
     process.exitCode = 1;
   }
+}
+
+/**
+ * @param {ReturnType<typeof parseBindMaintainArgv>} parsedArgv
+ */
+async function runTsigOnlyMaintain(parsedArgv) {
+  errout.write(
+    `[hdc] ${target} ${verb}: rotate BIND TSIG key phase ${parsedArgv.tsigPhase}` +
+      `${parsedArgv.dryRun ? " (dry-run, no writes)" : ""} (stderr log; JSON on stdout).\n`,
+  );
+  const cfg = ensurePackageConfig().data;
+  errout.write(`[hdc] ${target} ${verb}: config source ${ensurePackageConfig().source}\n`);
+  const normalized = normalizeBindConfig(cfg);
+  const global = bindGlobalSettings(normalized);
+  const deployments = resolveBindDeployments(cfg, parsedArgv.flags);
+  const primary = deployments.find((d) => d.role === "primary");
+  const secondary = deployments.find((d) => d.role === "secondary");
+  if (!primary || !secondary) throw new Error("TSIG rotation needs both a primary and a secondary deployment");
+  if (!global.zoneIds.length) throw new Error("TSIG rotation needs at least one zone to prove a signed transfer");
+
+  const primaryTarget = sshTarget(primary, global.primaryIp);
+  const secondaryTarget = sshTarget(secondary, global.secondaryIp);
+  const primarySession = bindHostSession(primaryTarget.user, primaryTarget.host);
+  const secondarySession = bindHostSession(secondaryTarget.user, secondaryTarget.host);
+  errout.write(
+    `[hdc] ${target} ${verb}: primary SSH ${primarySession.user}@${primarySession.host}` +
+      `${primarySession.user !== primaryTarget.user ? ` (fallback from ${primaryTarget.user})` : " (from config)"}\n`,
+  );
+  errout.write(
+    `[hdc] ${target} ${verb}: secondary SSH ${secondarySession.user}@${secondarySession.host}` +
+      `${secondarySession.user !== secondaryTarget.user ? ` (fallback from ${secondaryTarget.user})` : " (from config)"}\n`,
+  );
+
+  const primaryExec = primarySession.exec;
+  const secondaryExec = secondarySession.exec;
+  const bind = cfg.bind && typeof cfg.bind === "object" && !Array.isArray(cfg.bind) ? cfg.bind : {};
+  const configSecret = typeof bind.tsig_secret === "string" ? bind.tsig_secret : "";
+  const zone = global.zoneIds[0];
+  const vault = createBindVaultAccess();
+  const acmeLoad = loadAcmeHosts(parsedArgv.skipAcmePackages);
+  const acmeHosts = acmeLoad.hosts;
+  if (acmeLoad.skipped.length) {
+    errout.write(`[hdc] ${target} ${verb}: skipped ACME package ${acmeLoad.skipped.join(", ")}\n`);
+  }
+
+  if (parsedArgv.tsigPhase === "acme") {
+    try {
+      requireAcmeHostsForPhase(acmeLoad, "acme", acmeHosts.length);
+      preflightAcmeUploads(acmeHosts, parsedArgv.dryRun);
+      if (!parsedArgv.dryRun && typeof vault.setSecretConfirmed !== "function") {
+        throw new Error(
+          "live TSIG rotation requires vault.setSecretConfirmed; update hdc to a build that confirms Vaultwarden saves",
+        );
+      }
+      await vault.unlock({});
+      const pending = typeof vault.getSecret === "function"
+        ? String((await vault.getSecret(`${global.tsigVaultKey}_NEXT`, { optional: true })) || "").trim()
+        : "";
+      if (!pending) throw new Error(`vault ${global.tsigVaultKey}_NEXT has no pending TSIG secret`);
+      const result = await runBindTsigAcme({
+        hosts: acmeHosts,
+        secret: pending,
+        dryRun: parsedArgv.dryRun,
+        log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+      });
+      process.stdout.write(
+        `${JSON.stringify({ ok: true, target, verb, skipped_acme_packages: acmeLoad.skipped, ...result }, null, 2)}\n`,
+      );
+      process.exitCode = 0;
+    } catch (e) {
+      const msg = String(/** @type {Error} */ (e).message || e);
+      errout.write(`[hdc] ${target} ${verb}: ${msg}\n`);
+      process.stdout.write(`${JSON.stringify({ ok: false, target, verb, message: msg }, null, 2)}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  const servers = {
+    primary: {
+      label: primary.systemId,
+      role: "primary",
+      exec: primaryExec,
+      upload: primarySession.upload,
+    },
+    secondary: {
+      label: secondary.systemId,
+      role: "secondary",
+      exec: secondaryExec,
+      upload: secondarySession.upload,
+    },
+  };
+
+  try {
+    if (parsedArgv.tsigPhase === "retire") {
+      requireAcmeHostsForPhase(acmeLoad, "retire", acmeHosts.length);
+    }
+    preflightBindUpload({
+      label: primary.systemId,
+      target: { user: primarySession.user, host: primarySession.host },
+      exec: primaryExec,
+      upload: primarySession.upload,
+      dryRun: parsedArgv.dryRun,
+    });
+    preflightBindUpload({
+      label: secondary.systemId,
+      target: { user: secondarySession.user, host: secondarySession.host },
+      exec: secondaryExec,
+      upload: secondarySession.upload,
+      dryRun: parsedArgv.dryRun,
+    });
+    if (parsedArgv.tsigPhase === "retire") preflightAcmeUploads(acmeHosts, parsedArgv.dryRun);
+
+    let acmeCanonical = false;
+    if (parsedArgv.tsigPhase !== "retire") {
+      if (acmeLoad.problems.length || !acmeHosts.length) {
+        for (const problem of acmeLoad.problems) {
+          errout.write(`[hdc] ${target} ${verb}: ${problem}; ACME files are not treated as canonical\n`);
+        }
+        acmeCanonical = false;
+      } else {
+        const canonical = checkAcmeCredentialFiles({
+          hosts: acmeHosts,
+          expectName: "hdc-bind-xfer",
+        });
+        acmeCanonical = canonical.ok;
+      }
+    }
+    const result = await runBindTsigRotate({
+      phase: parsedArgv.tsigPhase,
+      acmeUpdated: parsedArgv.acmeUpdated,
+      acmeCanonical,
+      dryRun: parsedArgv.dryRun,
+      vault,
+      vaultKey: global.tsigVaultKey,
+      configSecret,
+      servers,
+      log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+      checkAcme: (expect) => checkAcmeCredentialFiles({ hosts: acmeHosts, ...expect }),
+      transfer: (keyName, secret) =>
+        proveSignedTransfer({
+          exec: secondaryExec,
+          upload: servers.secondary.upload,
+          primaryHost: global.primaryIp,
+          zone,
+          keyName,
+          secret,
+        }),
+      retransfer: () =>
+        proveSecondaryRetransfer({
+          primaryExec,
+          secondaryExec,
+          primaryHost: global.primaryIp,
+          zone,
+          waitMs: 15000,
+          intervalMs: 500,
+        }),
+      proveUpdate: (keyName, secret) =>
+        proveDnsUpdate({
+          exec: primaryExec,
+          upload: servers.primary.upload,
+          server: global.primaryIp,
+          zone,
+          keyName,
+          secret,
+        }),
+    });
+    const payload = { ok: true, target, verb, skipped_acme_packages: acmeLoad.skipped, ...result };
+    if (!parsedArgv.dryRun) {
+      runOperationReportTail({
+        clumpRoot,
+        repoRoot: root,
+        verb,
+        argv: process.argv.slice(2),
+        payload,
+        ok: true,
+        log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+        extraSections: bindReportExtraSections,
+      });
+    }
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    process.exitCode = 0;
+  } catch (e) {
+    const msg = String(/** @type {Error} */ (e).message || e);
+    errout.write(`[hdc] ${target} ${verb}: ${msg}\n`);
+    process.stdout.write(`${JSON.stringify({ ok: false, target, verb, message: msg }, null, 2)}\n`);
+    process.exitCode = 1;
+  }
+}
+
+/**
+ * Resolve the SSH user once and use it for exec and upload.
+ * @param {string} user
+ * @param {string} host
+ */
+function bindHostSession(user, host) {
+  const effective = resolveBindSshUser(user, host);
+  const exec = createConfigureExec("ssh", {
+    user: effective,
+    host,
+    useGuestSshFallback: false,
+  });
+  return {
+    user: effective,
+    host,
+    exec,
+    upload: (remotePath, content) => uploadOverSshStdin({ user: effective, host }, remotePath, content),
+  };
+}
+
+/**
+ * @param {{ label: string, user: string, host: string, exec: { run: Function }, upload: (path: string, content: string) => void }[]} hosts
+ * @param {boolean} dryRun
+ */
+function preflightAcmeUploads(hosts, dryRun) {
+  for (const host of hosts) {
+    preflightBindUpload({
+      label: host.label,
+      target: { user: host.user, host: host.host },
+      exec: host.exec,
+      upload: host.upload,
+      dryRun,
+    });
+  }
+}
+
+/**
+ * nginx and nginx-waf nodes, using each package's SSH resolution.
+ * @param {string[]} skipPackages
+ */
+function loadAcmeHosts(skipPackages) {
+  /** @type {{ label: string, user: string, host: string, exec: { run: Function }, upload: (path: string, content: string) => void }[]} */
+  const hosts = [];
+  const packages = [
+    {
+      id: "nginx",
+      root: join(clumpRoot, "..", "nginx"),
+      example: "clumps/services/nginx/config.example.json",
+      resolve: resolveNginxDeployments,
+      ssh: nginxSshTarget,
+    },
+    {
+      id: "nginx-waf",
+      root: join(clumpRoot, "..", "nginx-waf"),
+      example: "clumps/services/nginx-waf/config.example.json",
+      resolve: resolveNginxWafDeployments,
+      ssh: nginxWafSshTarget,
+    },
+  ];
+  /** @type {{ id: string, loaded: boolean, hostCount: number }[]} */
+  const rows = [];
+  for (const pkg of packages) {
+    if (skipPackages.includes(pkg.id)) {
+      rows.push({ id: pkg.id, loaded: false, hostCount: 0 });
+      continue;
+    }
+    const loaded = tryLoadClumpConfigFromClumpRoot(pkg.root, { exampleRel: pkg.example });
+    if (!loaded?.ok || !loaded.data) {
+      rows.push({ id: pkg.id, loaded: false, hostCount: 0 });
+      continue;
+    }
+    let deployments = [];
+    try {
+      deployments = pkg.resolve(loaded.data, {});
+    } catch {
+      rows.push({ id: pkg.id, loaded: false, hostCount: 0 });
+      continue;
+    }
+    rows.push({ id: pkg.id, loaded: true, hostCount: deployments.length });
+    for (const deployment of deployments) {
+      const configured = pkg.ssh(deployment);
+      const session = bindHostSession(configured.user, configured.host);
+      hosts.push({
+        label: `${pkg.id}:${deployment.systemId}`,
+        user: session.user,
+        host: session.host,
+        exec: session.exec,
+        upload: session.upload,
+      });
+    }
+  }
+  const evaluated = evaluateAcmePackageLoads(rows, skipPackages);
+  return { ...evaluated, hosts };
 }
 
 main().catch((e) => {

@@ -6,7 +6,7 @@ Authoritative DNS on Proxmox QEMU VMs: primary/secondary pair, zone files from `
 
 - **Config:** [`config.example.json`](config.example.json) → `config.json` (root lists `zones[]` via `{ "$hdc.include": "zones/<id>.json" }`; one zone object per file under `zones/`; `deployments[].proxmox.qemu.ip` for static cloud-init CIDR; no per-deployment `vmid`). Inline `zones[]` in a single file remains supported. Large `records[]` may use nested includes inside a zone file.
 - **Inventory:** [`inventory/manual/systems/vm-bind-a.json`](../../../inventory/manual/systems/vm-bind-a.json), [`vm-bind-b.json`](../../../inventory/manual/systems/vm-bind-b.json)
-- **TSIG:** Deploy auto-generates `bind.tsig_secret` in `config.json` (and syncs `HDC_BIND_TSIG_KEY` in the vault) when missing. Rotate with `--regenerate-tsig`. Manual: `dnssec-keygen -a HMAC-SHA256 -b 256 -n HOST .`
+- **TSIG:** The vault key `HDC_BIND_TSIG_KEY` (or `bind.tsig_vault_key`) is the source of truth. Deploy does not write the secret to `config.json`. A leftover `bind.tsig_secret` only warns, and is used only when the vault is empty. `--regenerate-tsig` is refused. Rotate with `--only tsig`.
 - **Forwarders (plain):** `bind.forwarders` defaults to `1.1.1.1` and `1.0.0.1` when `forward_upstream` is absent or `mode` is `plain`.
 - **Forwarders (ODoH):** Set `bind.forward_upstream.mode` to `odoh` to install **dnscrypt-proxy** on each BIND VM and forward recursive queries to Cloudflare via Oblivious DoH (RFC 9230, experimental). BIND uses `127.0.0.1:5300` locally; configure `server` (default `odoh-cloudflare`), `relay` (default `odohrelay-crypto-sx`), and `listen` in config.
 - **Cloudflare fallback:** On a forward zone, set `cloudflare_fallback` to merge records from `clumps/infrastructure/cloudflare/config.json` at deploy/maintain time. Local `records[]` override Cloudflare on conflict. Default `exclude_types: ["NS"]`. Refresh Cloudflare config after public DNS edits, then run `bind maintain`.
@@ -24,7 +24,7 @@ Authoritative DNS on Proxmox QEMU VMs: primary/secondary pair, zone files from `
 | Verb | Purpose |
 |------|---------|
 | `deploy` | Clone Ubuntu VMs, auto-allocate VMID, cloud-init static IP, install BIND (primary before secondary) |
-| `maintain` | Grow root disk when `rootfs_gb` exceeds live size; re-push dnscrypt-proxy (when ODoH) and `named.conf.options` on all nodes; re-render zones on primary; verify SOA serial; install log-purge cron; guest Linux baseline (local admin from `HDC_ADMIN_USER` + ClamAV; `--skip-admin-user`, `--skip-clamav`). `--only record` updates one owner on the live zone and skips those steps. |
+| `maintain` | Grow root disk when `rootfs_gb` exceeds live size; re-push dnscrypt-proxy (when ODoH) and `named.conf.options` on all nodes; re-render zones on primary; verify SOA serial; install log-purge cron; guest Linux baseline (local admin from `HDC_ADMIN_USER` + ClamAV; `--skip-admin-user`, `--skip-clamav`). `--only record` updates one owner on the live zone and skips those steps. `--only tsig` rotates the TSIG key and skips those steps. |
 | `query` | `named` status; per-zone `dig SOA` |
 
 ```bash
@@ -32,7 +32,32 @@ hdc run service bind deploy -- --destroy-existing
 hdc run service bind maintain --
 hdc run service bind maintain -- --only record --zone example.invalid --name projects --dry-run
 hdc run service bind maintain -- --only record --zone example.invalid --name projects
+hdc run service bind maintain -- --only tsig --dry-run
+hdc run service bind maintain -- --only tsig
+hdc run service bind maintain -- --only tsig --phase acme --dry-run
+hdc run service bind maintain -- --only tsig --phase acme
+hdc run service bind maintain -- --only tsig --phase retire --acme-updated
 ```
+
+## TSIG rotation
+
+`--only tsig` changes only `/etc/bind/hdc/tsig.key` and `/etc/bind/hdc/local.conf` on the primary and secondary. It does not rewrite zones, named options, dnscrypt-proxy, or guest passwords.
+
+BIND cannot keep two secrets under one key name. Phase one (`--only tsig`) saves a new secret to vault `HDC_BIND_TSIG_KEY_NEXT` before either server uses it, adds key `hdc-bind-xfer-next`, leaves `hdc-bind-xfer` on the old secret, and points the secondary transfer at the new key. ACME clients that still use `hdc-bind-xfer` and the old secret keep working.
+
+Between the phases, run `--only tsig --phase acme`. It finds nginx and nginx-waf nodes from their configs, and in `/etc/letsencrypt/hdc-dns-rfc2136.ini` and `hdc-dns-rfc2136-*.ini` changes only `dns_rfc2136_name` and `dns_rfc2136_secret`. The secret is sent on SSH stdin. It does not run certbot, reload nginx, or call nginx-waf maintain. Files whose key name is neither `hdc-bind-xfer` nor `hdc-bind-xfer-next` are left alone and reported. nginx and nginx-waf maintain read the current vault key and the configured name `hdc-bind-xfer`, so running them between the phases would write the old secret back.
+
+Phase two (`--only tsig --phase retire --acme-updated`) refuses to run without `--acme-updated`. It also reads the credential files, and any renewal config that names another credentials file, and refuses if a host cannot be checked or a file still holds the old secret. It puts the new secret on both key names, points transfers back at `hdc-bind-xfer`, and confirms a transfer signed with the live secret read before the change is refused. Only after that does it save the new secret to `HDC_BIND_TSIG_KEY` with a confirmed vault write, remove this run's backups, then delete `HDC_BIND_TSIG_KEY_NEXT`. Saving the vault after the servers change means a failed save can roll the servers back to the overlap state, and the pending copy stays until the main key readback matches. If the main key is already confirmed, a later failure leaves the servers retired and asks for a rerun instead of restoring the old secret. `hdc-bind-xfer-next` stays as an alias with the new secret. A later prepare refuses to replace that alias unless the ACME files have been checked and use `hdc-bind-xfer`.
+
+`--dry-run` with `--only tsig` lists the files that would change and writes nothing on any host or in the vault. Prepare dry-run also says that it will add and remove TXT `hdc-tsig-test`. BIND `check-names` rejects a leading underscore, so the reserved owner has none. A rerun reuses a pending vault secret. Each run backs up the live files on both servers before changing either, and a failure restores those backups. After a successful retire the backups are removed because they hold the old secret. Key file bytes go over SSH stdin, not the remote command line.
+
+`--only tsig --phase acme` and `--phase retire`, including `--dry-run`, stop when the nginx or nginx-waf config cannot be loaded, or when that package resolves to zero hosts. The error names the package. Pass `--skip-acme-package nginx` or `--skip-acme-package nginx-waf` only when that package is unused. The skip is printed in the report. Prepare treats a load failure as ACME files not yet back on `hdc-bind-xfer`.
+
+Uploads use the same SSH user and options as the guest exec for that host. The user is resolved once. Before a live change, rotation uploads a non-secret probe to a temporary file, reads it back, and deletes it, on both DNS servers and on the ACME hosts for that phase. `--dry-run` writes nothing: it only checks that the upload SSH command can run `true`.
+
+After retire, the ACME files still say `hdc-bind-xfer-next`. A normal nginx maintain does not rewrite them. `nginx maintain --renew-certs` rewrites `/etc/letsencrypt/hdc-dns-rfc2136.ini` only when it obtains a missing certificate, using `letsencrypt.dns.key_name` (default `hdc-bind-xfer`) and vault `HDC_BIND_TSIG_KEY`. A normal nginx-waf maintain rewrites the credential files when cert HA is enabled. Without cert HA, nginx-waf rewrites them only when it obtains or expands a certificate, using `acme.dns.key_name` (default `hdc-bind-xfer`) and the vault secret.
+
+`bind deploy` checks the live key files once, before it resolves the vault secret, changes a server, or destroys a VM. It refuses while `hdc-bind-xfer-next` is still on a server and the ACME files do not all use `hdc-bind-xfer`, and while the next key secret differs from `hdc-bind-xfer`. `test -f` skips that check only when the key file is absent (exit 1), or when the guest is being created for the first time. Any other SSH failure refuses deploy. `--destroy-existing` on an unreachable host also needs `--allow-unreachable-destroy`.
 
 ## Single-record maintain
 
@@ -52,7 +77,7 @@ NS below the apex is unreliable on these servers: they recurse with global forwa
 
 ## Common flags
 
-`--instance a|b`, `--destroy-existing`, `--skip-provision`, `--skip-install`, `--regenerate-tsig`, `--skip-disk-resize`, `--skip-log-purge`, `--skip-admin-user`, `--skip-clamav`, `--skip-guest-agent`, `--skip-apt`, `--only record --zone <zone> --name <owner>`, `--dry-run` (only with `--only record`), `--no-report`.
+`--instance a|b`, `--destroy-existing`, `--allow-unreachable-destroy`, `--skip-provision`, `--skip-install`, `--skip-disk-resize`, `--skip-log-purge`, `--skip-admin-user`, `--skip-clamav`, `--skip-guest-agent`, `--skip-apt`, `--only record --zone <zone> --name <owner>`, `--only tsig [--phase prepare|acme|retire] [--acme-updated] [--skip-acme-package nginx|nginx-waf]`, `--dry-run` (only with `--only record` or `--only tsig`), `--no-report`. `--regenerate-tsig` is refused.
 
 ## After deploy
 
