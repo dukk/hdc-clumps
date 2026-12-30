@@ -4,7 +4,7 @@ import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { stderr as errout } from "node:process";
 
-import { loadClumpConfigFromClumpRoot } from "hdc/package/clump-run-config.mjs";
+import { tryLoadClumpConfigFromClumpRoot } from "hdc/package/clump-run-config.mjs";
 import { servicesPackagesDir } from "hdc/package/clumps-root.mjs";
 import { createPackageVaultAccess } from "hdc/package/package-vault-access.mjs";
 import { fetchClusterVmResources } from "./proxmox-host-provisioner.mjs";
@@ -85,12 +85,92 @@ function deploymentsOf(data) {
  */
 export function findGuestConfig(systemId, opts = {}) {
   const servicesDir = opts.servicesDir ?? servicesPackagesDir();
-  for (const guest of listConfiguredLxcGuests({ servicesDir })) {
+  for (const guest of listConfiguredLxcGuests({ servicesDir }).guests) {
     if (guest.systemId === systemId) {
-      return { clump: guest.clump, deployment: guest.deployment, defaults: guest.defaults };
+      return {
+        clump: guest.clump,
+        deployment: guest.deployment,
+        defaults: guest.defaults,
+        cfg: guest.cfg,
+        exposedPasswords: guest.exposedPasswords,
+      };
     }
   }
   return null;
+}
+
+/**
+ * Same deep merge service deploy uses in mergeDeploymentEntry: defaults first,
+ * then the deployment entry overrides nested objects field by field.
+ * @param {Record<string, unknown>} target
+ * @param {Record<string, unknown>} source
+ */
+function deepMerge(target, source) {
+  for (const [key, val] of Object.entries(source)) {
+    if (isObject(val) && isObject(target[key])) {
+      deepMerge(/** @type {Record<string, unknown>} */ (target[key]), val);
+    } else {
+      target[key] = val;
+    }
+  }
+  return target;
+}
+
+/**
+ * @param {Record<string, unknown>} defaults
+ * @param {Record<string, unknown>} entry
+ */
+export function mergeDeploymentEntry(defaults, entry) {
+  const base = structuredClone(defaults);
+  deepMerge(base, entry);
+  return base;
+}
+
+/**
+ * Defaults the way deploy normalizes them. A deployments[] config uses cfg.defaults.
+ * A legacy deploy + proxmox config copies the flat proxmox block into defaults.
+ * @param {Record<string, unknown>} cfg
+ */
+export function defaultsForDeployMerge(cfg) {
+  if (Array.isArray(cfg.deployments) && cfg.deployments.length > 0) {
+    return isObject(cfg.defaults) ? cfg.defaults : {};
+  }
+  /** @type {Record<string, unknown>} */
+  const defaults = isObject(cfg.defaults) ? structuredClone(cfg.defaults) : {};
+  if (isObject(cfg.proxmox)) defaults.proxmox = structuredClone(cfg.proxmox);
+  return defaults;
+}
+
+/**
+ * @param {unknown} lxc
+ * @param {string[]} into
+ */
+function collectLxcPassword(lxc, into) {
+  if (!isObject(lxc)) return;
+  const password = lxc.password;
+  if (typeof password === "string" && password.length > 0 && !into.includes(password)) into.push(password);
+}
+
+/**
+ * Every plain-text root password deploy can read for this guest, including a
+ * losing defaults or legacy value. Callers must not log the return value.
+ * @param {Record<string, unknown>} cfg
+ * @param {Record<string, unknown>} deployment
+ * @param {Record<string, unknown>} defaults
+ * @param {Record<string, unknown>} merged
+ */
+export function plaintextRootPasswords(cfg, deployment, defaults, merged) {
+  /** @type {string[]} */
+  const passwords = [];
+  const depPx = isObject(deployment.proxmox) ? deployment.proxmox : null;
+  const defPx = isObject(defaults.proxmox) ? defaults.proxmox : null;
+  const cfgPx = isObject(cfg.proxmox) ? cfg.proxmox : null;
+  const mergedPx = isObject(merged.proxmox) ? merged.proxmox : null;
+  collectLxcPassword(depPx?.lxc, passwords);
+  collectLxcPassword(defPx?.lxc, passwords);
+  collectLxcPassword(cfgPx?.lxc, passwords);
+  collectLxcPassword(mergedPx?.lxc, passwords);
+  return passwords;
 }
 
 /**
@@ -101,8 +181,10 @@ export function findGuestConfig(systemId, opts = {}) {
  */
 export function listConfiguredLxcGuests(opts = {}) {
   const servicesDir = opts.servicesDir ?? servicesPackagesDir();
-  /** @type {{ clump: string; systemId: string; vmid: number; vaultKey: string; deployment: Record<string, unknown>; defaults: Record<string, unknown> }[]} */
+  /** @type {{ clump: string; systemId: string; vmid: number; vaultKey: string; deployment: Record<string, unknown>; defaults: Record<string, unknown>; cfg: Record<string, unknown>; exposedPasswords: string[] }[]} */
   const guests = [];
+  /** @type {string[]} */
+  const skipped = [];
   let names = [];
   try {
     names = readdirSync(servicesDir, { withFileTypes: true })
@@ -110,26 +192,30 @@ export function listConfiguredLxcGuests(opts = {}) {
       .map((d) => d.name);
   } catch (err) {
     if (opts.strict) throw err;
-    return guests;
+    return { guests, skipped };
   }
   for (const name of names) {
     const clumpRoot = join(servicesDir, name);
-    let loaded;
-    try {
-      loaded = loadClumpConfigFromClumpRoot(clumpRoot, {
-        exampleRel: `clumps/services/${name}/config.example.json`,
-      });
-    } catch (err) {
-      if (opts.strict) throw new Error(`${name}: cannot read service config while checking declared guests`);
+    const loaded = tryLoadClumpConfigFromClumpRoot(clumpRoot, {
+      exampleRel: `clumps/services/${name}/config.example.json`,
+    });
+    if (loaded.missing) {
+      if (!loaded.resolved?.privateRoot) {
+        throw new Error("hdc-private was not found while checking declared guests");
+      }
+      skipped.push(name);
       continue;
     }
-    const cfg = loaded?.data;
-    if (!isObject(cfg)) continue;
-    const defaults = isObject(cfg.defaults) ? cfg.defaults : cfg;
+    if (!loaded.ok || !isObject(loaded.data)) {
+      throw new Error(`${name}: cannot read service config while checking declared guests`);
+    }
+    const cfg = loaded.data;
+    const defaults = defaultsForDeployMerge(cfg);
     for (const dep of deploymentsOf(cfg)) {
-      const identity = guestIdentityFromConfig(dep, defaults);
+      const merged = mergeDeploymentEntry(defaults, dep);
+      const identity = guestIdentityFromConfig(merged, defaults);
       if (!Number.isFinite(identity.vmid) || identity.vmid <= 0) continue;
-      const systemId = String(dep.system_id ?? "").trim();
+      const systemId = String(merged.system_id ?? dep.system_id ?? "").trim();
       let vaultKey = "";
       try {
         vaultKey = lxcRootPasswordVaultKey(identity.lxc, systemId, {
@@ -145,10 +231,26 @@ export function listConfiguredLxcGuests(opts = {}) {
         vaultKey,
         deployment: dep,
         defaults: isObject(defaults) ? defaults : {},
+        cfg,
+        exposedPasswords: plaintextRootPasswords(cfg, dep, defaults, merged),
       });
     }
   }
-  return guests;
+  if (opts.strict && guests.length === 0) {
+    throw new Error("no declared guests found while checking service configs");
+  }
+  const owners = new Map();
+  for (const guest of guests) {
+    if (!guest.vaultKey) continue;
+    const previous = owners.get(guest.vaultKey);
+    if (previous) {
+      throw new Error(
+        `vault key ${guest.vaultKey} is shared by ${previous.systemId || previous.clump} and ${guest.systemId || guest.clump}`,
+      );
+    }
+    owners.set(guest.vaultKey, guest);
+  }
+  return { guests, skipped };
 }
 
 /**
@@ -156,17 +258,14 @@ export function listConfiguredLxcGuests(opts = {}) {
  * @param {Record<string, unknown>} defaults
  */
 export function guestIdentityFromConfig(deployment, defaults) {
-  const px = isObject(deployment.proxmox)
-    ? deployment.proxmox
-    : isObject(defaults.proxmox)
-      ? defaults.proxmox
-      : {};
+  const merged = mergeDeploymentEntry(isObject(defaults) ? defaults : {}, deployment);
+  const px = isObject(merged.proxmox) ? merged.proxmox : {};
   const lxc = isObject(px.lxc) ? px.lxc : {};
   const vmid = typeof lxc.vmid === "number" ? lxc.vmid : Number(lxc.vmid);
   const hostname = typeof lxc.hostname === "string" ? lxc.hostname.trim() : "";
   const hostId = typeof px.host_id === "string" ? px.host_id.trim() : "";
   const password = typeof lxc.password === "string" ? lxc.password : "";
-  return { vmid, hostname, hostId, lxc, exposedPassword: password };
+  return { vmid, hostname, hostId, lxc, exposedPassword: password, merged };
 }
 
 /**
@@ -675,16 +774,23 @@ export async function maybeRunLxcRootRotate(argv, clumpRoot, deps = {}) {
   if (!target.ok) return fail(log, target.message);
 
   let configured = [];
+  let skippedConfigs = [];
   try {
-    configured =
-      typeof deps.listConfiguredLxcGuests === "function"
-        ? deps.listConfiguredLxcGuests()
-        : listConfiguredLxcGuests({
-            ...(deps.servicesDir ? { servicesDir: String(deps.servicesDir) } : {}),
-            strict: target.mode === "explicit",
-          });
+    if (typeof deps.listConfiguredLxcGuests === "function") {
+      configured = deps.listConfiguredLxcGuests();
+    } else {
+      const listed = listConfiguredLxcGuests({
+        ...(deps.servicesDir ? { servicesDir: String(deps.servicesDir) } : {}),
+        strict: target.mode === "explicit",
+      });
+      configured = listed.guests;
+      skippedConfigs = listed.skipped;
+    }
   } catch (err) {
     return fail(log, String(err?.message || err));
+  }
+  if (skippedConfigs.length) {
+    log(`skipped service configs with no file: ${skippedConfigs.join(", ")}`);
   }
 
   let systemId = "";
@@ -692,7 +798,7 @@ export async function maybeRunLxcRootRotate(argv, clumpRoot, deps = {}) {
   let hostname = "";
   let hostId = "";
   let vaultKey = "";
-  let exposedPassword = "";
+  let exposedPasswords = [];
   let hasExposedConfig = true;
   let requestedNode = "";
 
@@ -707,7 +813,12 @@ export async function maybeRunLxcRootRotate(argv, clumpRoot, deps = {}) {
     vmid = identity.vmid;
     hostname = identity.hostname;
     hostId = identity.hostId;
-    exposedPassword = identity.exposedPassword;
+    exposedPasswords = Array.isArray(found.exposedPasswords) && found.exposedPasswords.length
+      ? found.exposedPasswords
+      : plaintextRootPasswords(found.cfg ?? {}, found.deployment ?? {}, found.defaults ?? {}, identity.merged ?? {});
+    if (identity.exposedPassword && !exposedPasswords.includes(identity.exposedPassword)) {
+      exposedPasswords = [...exposedPasswords, identity.exposedPassword];
+    }
     if (!Number.isFinite(vmid) || vmid <= 0) return fail(log, `${systemId}: config has no proxmox.lxc.vmid`);
     if (!hostname) return fail(log, `${systemId}: config proxmox.lxc.hostname is required before a root password rotate`);
     try {
@@ -791,7 +902,8 @@ export async function maybeRunLxcRootRotate(argv, clumpRoot, deps = {}) {
       live,
       resume,
       hasExposedConfig,
-      exposedPassword,
+      exposedPasswords,
+      skippedConfigs,
       log,
       targetMode: target.mode,
     });
@@ -863,8 +975,7 @@ export async function maybeRunLxcRootRotate(argv, clumpRoot, deps = {}) {
       const vaultEqualsExposed =
         hasExposedConfig &&
         vaultRead.status === "found" &&
-        exposedPassword.length > 0 &&
-        vaultRead.value === exposedPassword;
+        exposedPasswords.includes(vaultRead.value);
       const decision = rotateStateCase({
         vaultStatus: vaultRead.status,
         vaultEqualsGuest,
@@ -893,6 +1004,7 @@ export async function maybeRunLxcRootRotate(argv, clumpRoot, deps = {}) {
             vault_key: vaultKey,
             state_case: decision.case,
             action: decision.action,
+            skipped_configs: skippedConfigs,
           },
         };
       } else if (decision.action === "refuse-resume") {
@@ -1303,11 +1415,11 @@ async function stoppedDryRun(opts) {
   if (vaultRead.status === "locked" || vaultRead.status === "failed") {
     return fail(opts.log, `vault ${vaultRead.status} while reading ${opts.vaultKey}; guest was not touched`);
   }
+  const exposedPasswords = Array.isArray(opts.exposedPasswords) ? opts.exposedPasswords : [];
   const vaultEqualsExposed =
     opts.hasExposedConfig &&
     vaultRead.status === "found" &&
-    opts.exposedPassword.length > 0 &&
-    vaultRead.value === opts.exposedPassword;
+    exposedPasswords.includes(vaultRead.value);
   let decision;
   let liveCheck;
   if (vaultRead.status === "missing" || (opts.hasExposedConfig !== false && vaultEqualsExposed)) {
@@ -1351,6 +1463,7 @@ async function stoppedDryRun(opts) {
       state_case: decision.case,
       action: decision.action,
       live_run_will_check: liveCheck,
+      skipped_configs: opts.skippedConfigs ?? [],
     },
   };
 }

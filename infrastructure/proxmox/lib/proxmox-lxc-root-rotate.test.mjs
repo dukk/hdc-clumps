@@ -14,7 +14,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { createGuestSession, maybeRunLxcRootRotate, remoteBashLc, runningApplyScript } from "./proxmox-lxc-root-rotate.mjs";
+import {
+  createGuestSession,
+  guestIdentityFromConfig,
+  listConfiguredLxcGuests,
+  maybeRunLxcRootRotate,
+  remoteBashLc,
+  runningApplyScript,
+} from "./proxmox-lxc-root-rotate.mjs";
+import { defaultLxcRootPasswordVaultKey } from "./lxc-root-password.mjs";
 
 const FIXTURE = "fixture-rotate-secret-not-real";
 const SPECIAL = "fx'\"$`\\ not-real";
@@ -880,6 +888,216 @@ describe("rotate against the reviewed hdc vault methods", () => {
     const after = JSON.parse(readFileSync(bwVault, "utf8")).items ?? [];
     expect(after.some((item) => item.name === `${VAULT_KEY}_PREVIOUS` && !item.deletedDate)).toBe(false);
     rmSync(root, { recursive: true, force: true });
+  });
+});
+
+describe("declared guest config scan", () => {
+  const losing = "defaults-fixture-not-real";
+  const winning = "deployment-fixture-not-real";
+
+  async function withConfigs(files, fn) {
+    const root = mkdtempSync(join(tmpdir(), "hdc-rotate-cfg-"));
+    const servicesDir = join(root, "services");
+    const privateRoot = join(root, "private");
+    mkdirSync(join(privateRoot, "clumps", "services"), { recursive: true });
+    for (const [name, body] of Object.entries(files)) {
+      mkdirSync(join(servicesDir, name), { recursive: true });
+      if (body == null) continue;
+      const dir = join(privateRoot, "clumps", "services", name);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "config.json"), typeof body === "string" ? body : `${JSON.stringify(body, null, 2)}\n`);
+    }
+    const previous = process.env.HDC_PRIVATE_ROOT;
+    process.env.HDC_PRIVATE_ROOT = privateRoot;
+    try {
+      return await fn({ servicesDir, privateRoot, root });
+    } finally {
+      if (previous === undefined) delete process.env.HDC_PRIVATE_ROOT;
+      else process.env.HDC_PRIVATE_ROOT = previous;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  function guestConfig(overrides = {}) {
+    return {
+      schema_version: 2,
+      defaults: {
+        proxmox: {
+          host_id: "pve-d",
+          lxc: overrides.defaultPassword ? { password: overrides.defaultPassword } : {},
+          ...(overrides.defaultVaultKey ? { lxc: { password_vault_key: overrides.defaultVaultKey } } : {}),
+        },
+      },
+      deployments: [
+        {
+          system_id: overrides.systemId ?? "pi-hole-a",
+          proxmox: {
+            lxc: {
+              vmid: overrides.vmid ?? 49080,
+              hostname: overrides.hostname ?? "pi-hole-a",
+              ...(overrides.deploymentPassword ? { password: overrides.deploymentPassword } : {}),
+            },
+          },
+        },
+      ],
+    };
+  }
+
+  function realDeps(guest, servicesDir, overrides = {}) {
+    const deps = baseDeps(guest, overrides);
+    delete deps.findGuestConfig;
+    delete deps.listConfiguredLxcGuests;
+    deps.servicesDir = servicesDir;
+    return deps;
+  }
+
+  it("skips a missing config, lists it, and still refuses a declared vmid", async () => {
+    const guest = setupGuest({ vmid: 49080 });
+    await withConfigs(
+      {
+        "pi-hole": guestConfig({ vmid: 49080 }),
+        "a2a-registry": null,
+      },
+      async ({ servicesDir }) => {
+        const listed = listConfiguredLxcGuests({ servicesDir, strict: true });
+        expect(listed.skipped).toEqual(["a2a-registry"]);
+        expect(listed.guests.map((row) => row.vmid)).toEqual([49080]);
+        const deps = realDeps(guest, servicesDir, { explicit: true, liveVmid: 49081, liveName: "postfix-relay-copy", node: "pve-d" });
+        const other = setupGuest({ vmid: 49081, running: false });
+        const depsOther = realDeps(other, servicesDir, {
+          explicit: true,
+          running: false,
+          node: "pve-d",
+          liveName: "postfix-relay-copy",
+        });
+        const dry = await run(
+          ["--rotate-lxc-root", "--vmid", "49081", "--node", "pve-d", "--hostname", "postfix-relay-copy", "--vault-key", EXPLICIT_KEY, "--dry-run"],
+          depsOther,
+          other,
+        );
+        expect(dry.ok).toBe(true);
+        expect(depsOther.logs.join("\n")).toContain("a2a-registry");
+        expect(dry.result.skipped_configs).toEqual(["a2a-registry"]);
+
+        const declared = realDeps(guest, servicesDir, { explicit: true, node: "pve-d", liveName: "pi-hole-a" });
+        const refused = await run(
+          ["--rotate-lxc-root", "--vmid", "49080", "--node", "pve-d", "--hostname", "pi-hole-a", "--vault-key", EXPLICIT_KEY],
+          declared,
+          guest,
+        );
+        expect(refused.ok).toBe(false);
+        expect(refused.result.message).toMatch(/--system-id/);
+        void deps;
+      },
+    );
+  });
+
+  it("refuses a malformed config, a broken include, and a missing private repo", async () => {
+    const guest = setupGuest({ vmid: 49082 });
+    await withConfigs({ "pi-hole": "{", glances: guestConfig({ systemId: "glances-a", vmid: 49083, hostname: "glances-a" }) }, async ({ servicesDir }) => {
+      const deps = realDeps(guest, servicesDir);
+      const result = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a", "--dry-run"], deps, guest);
+      expect(result.ok).toBe(false);
+      expect(result.result.message).toMatch(/pi-hole: cannot read service config/);
+    });
+    await withConfigs(
+      {
+        "pi-hole": {
+          ...guestConfig({ vmid: 49082 }),
+          "$hdc.include": "missing-fragment.json",
+        },
+      },
+      async ({ servicesDir }) => {
+        const deps = realDeps(guest, servicesDir);
+        const result = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a", "--dry-run"], deps, guest);
+        expect(result.ok).toBe(false);
+        expect(result.result.message).toMatch(/pi-hole: cannot read service config/);
+      },
+    );
+    await withConfigs({ "pi-hole": null }, async ({ servicesDir }) => {
+      const previous = process.env.HDC_PRIVATE_ROOT;
+      process.env.HDC_PRIVATE_ROOT = join(tmpdir(), "hdc-private-missing-rotate-fixture");
+      try {
+        const deps = realDeps(guest, servicesDir, { explicit: true });
+        const result = await run(
+          ["--rotate-lxc-root", "--vmid", "49082", "--node", "pve-a", "--hostname", "pi-hole-a", "--vault-key", EXPLICIT_KEY, "--dry-run"],
+          deps,
+          guest,
+        );
+        expect(result.ok).toBe(false);
+        expect(result.result.message).toMatch(/hdc-private was not found/);
+      } finally {
+        if (previous === undefined) delete process.env.HDC_PRIVATE_ROOT;
+        else process.env.HDC_PRIVATE_ROOT = previous;
+      }
+    });
+    await withConfigs({ "pi-hole": null, glances: null }, async ({ servicesDir }) => {
+      const deps = realDeps(guest, servicesDir, { explicit: true });
+      const result = await run(
+        ["--rotate-lxc-root", "--vmid", "49082", "--node", "pve-a", "--hostname", "pi-hole-a", "--vault-key", EXPLICIT_KEY, "--dry-run"],
+        deps,
+        guest,
+      );
+      expect(result.ok).toBe(false);
+      expect(result.result.message).toMatch(/no declared guests/);
+    });
+  });
+
+  it("treats a defaults-only password as exposed and keeps the derived vault key", async () => {
+    const guest = setupGuest({ vmid: 49084 });
+    await withConfigs({ "pi-hole": guestConfig({ vmid: 49084, defaultPassword: losing }) }, async ({ servicesDir }) => {
+      const listed = listConfiguredLxcGuests({ servicesDir });
+      expect(listed.guests[0].vaultKey).toBe(defaultLxcRootPasswordVaultKey("pi-hole-a"));
+      const identity = guestIdentityFromConfig(listed.guests[0].deployment, listed.guests[0].defaults);
+      expect(identity.exposedPassword).toBe(losing);
+      expect(identity.vmid).toBe(49084);
+
+      const resumeDeps = realDeps(guest, servicesDir, { store: { [VAULT_KEY]: losing } });
+      const resumed = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a", "--resume", "--dry-run"], resumeDeps, guest, [FIXTURE, losing]);
+      expect(resumed.ok).toBe(true);
+      expect(resumed.result.state_case).toBe("vault-equals-exposed");
+      expect(resumed.result.action).toBe("refuse-resume");
+      const liveResume = realDeps(guest, servicesDir, { store: { [VAULT_KEY]: losing } });
+      const liveRefused = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a", "--resume"], liveResume, guest, [FIXTURE, losing]);
+      expect(liveRefused.ok).toBe(false);
+      expect(liveRefused.result.message).toMatch(/vault-equals-exposed/);
+
+      const genDeps = realDeps(guest, servicesDir, { store: { [VAULT_KEY]: losing } });
+      const generated = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a", "--dry-run"], genDeps, guest, [FIXTURE, losing]);
+      expect(generated.ok).toBe(true);
+      expect(generated.result.state_case).toBe("vault-equals-exposed");
+      expect(generated.result.action).toBe("generate");
+      expect(generated.result.vault_key).toBe(VAULT_KEY);
+    });
+  });
+
+  it("treats the losing defaults password as exposed and refuses a shared vault key", async () => {
+    const guest = setupGuest({ vmid: 49085 });
+    await withConfigs(
+      {
+        "pi-hole": guestConfig({ vmid: 49085, defaultPassword: losing, deploymentPassword: winning }),
+      },
+      async ({ servicesDir }) => {
+        const deps = realDeps(guest, servicesDir, { store: { [VAULT_KEY]: losing } });
+        const result = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a", "--dry-run"], deps, guest, [FIXTURE, losing, winning]);
+        expect(result.ok).toBe(true);
+        expect(result.result.state_case).toBe("vault-equals-exposed");
+      },
+    );
+    await withConfigs(
+      {
+        "pi-hole": guestConfig({ vmid: 49085, defaultVaultKey: "HDC_SHARED_LXC_ROOT" }),
+        glances: guestConfig({ systemId: "glances-a", vmid: 49086, hostname: "glances-a", defaultVaultKey: "HDC_SHARED_LXC_ROOT" }),
+      },
+      async ({ servicesDir }) => {
+        const deps = realDeps(guest, servicesDir);
+        const result = await run(["--rotate-lxc-root", "--system-id", "pi-hole-a", "--dry-run"], deps, guest);
+        expect(result.ok).toBe(false);
+        expect(result.result.message).toMatch(/pi-hole-a/);
+        expect(result.result.message).toMatch(/glances-a/);
+        expect(result.result.message).toMatch(/HDC_SHARED_LXC_ROOT/);
+      },
+    );
   });
 });
 

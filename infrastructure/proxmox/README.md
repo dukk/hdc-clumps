@@ -41,7 +41,7 @@ hdc run infrastructure proxmox maintain -- --rotate-lxc-root --system-id <system
 hdc run infrastructure proxmox maintain -- --rotate-lxc-root --vmid <id> --node <node> --hostname <live-hostname> --vault-key <KEY>
 ```
 
-The `--vmid` form is only for a guest that no service config declares. All four of `--vmid`, `--node`, `--hostname`, and `--vault-key` are required together, and they cannot be combined with `--system-id`. The live node, type, and hostname must match exactly. A VMID that a service config declares is refused; use `--system-id`. A vault key that a configured guest already uses is refused, so a copy cannot overwrite the live guest password.
+The `--vmid` form is only for a guest that no service config declares. All four of `--vmid`, `--node`, `--hostname`, and `--vault-key` are required together, and they cannot be combined with `--system-id`. The live node, type, and hostname must match exactly. A VMID that a service config declares is refused; use `--system-id`. A vault key that a configured guest already uses is refused, so a copy cannot overwrite the live guest password. The declared-guest scan skips a service only when its config file is missing, and lists those names. A malformed config, a broken `$hdc.include`, a missing hdc-private repo, or a scan that finds no declared guests is refused. Guest fields use the same defaults merge as deploy. The vault is treated as exposed when it matches any plain-text root password on that guest, including a defaults or legacy value that deploy would override. Two guests that resolve to the same vault key are refused.
 
 `--resume` never generates a new password. A normal run resumes automatically when the vault password does not match the guest, so an interrupted run does not mint a second password. When the vault password already matches the guest and is not the exposed config value, a normal run is an explicit rotate and generates a new password.
 
@@ -50,7 +50,7 @@ Configured guest:
 | Vault | Guest | Action |
 | --- | --- | --- |
 | missing | any | generate, save, then set |
-| equals the plain-text `proxmox.lxc.password` | any | treat as exposed and generate a new one |
+| equals any plain-text root password on that guest | any | treat as exposed and generate a new one |
 | differs from the guest | guest still has the old password | apply the saved vault password |
 | equals the guest, not exposed | already rotated | generate a new password, unless `--resume` |
 
