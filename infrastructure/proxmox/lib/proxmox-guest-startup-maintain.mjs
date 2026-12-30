@@ -108,7 +108,9 @@ export function deploymentStartupRow(deployment, defaults, clumpId, proxmoxCfg) 
   if (!isObject(block)) return null;
 
   const boot = parseGuestBootOptions(block, proxmoxCfg, clumpId);
-  if (!boot?.startup) return null;
+  // parseGuestBootOptions returns null when the block sets neither onboot nor startup.
+  // An explicit onboot with no startup order is a target: reconcile onboot only.
+  if (!boot) return null;
 
   /** @type {number | null} */
   let vmid = null;
@@ -357,12 +359,14 @@ export async function runProxmoxGuestStartupMaintain(opts) {
       row.vmid = vmid;
       if (vmidFilter && !vmidFilter.has(vmid)) continue;
       if (vmidFilter) matched.add(vmid);
-      const startupStr = formatProxmoxStartupString(target.boot.startup);
+      const startupStr = target.boot.startup ? formatProxmoxStartupString(target.boot.startup) : null;
       row.desired = { onboot: target.boot.onboot ?? 1, startup: startupStr };
 
       if (dryRun) {
         log(
-          `[${target.systemId}] [dry-run] would set ${target.guestType} ${vmid}: onboot=${row.desired.onboot} startup=${startupStr}`,
+          startupStr
+            ? `[${target.systemId}] [dry-run] would set ${target.guestType} ${vmid}: onboot=${row.desired.onboot} startup=${startupStr}`
+            : `[${target.systemId}] [dry-run] would set ${target.guestType} ${vmid}: onboot=${row.desired.onboot} (startup order unchanged)`,
         );
         row.ok = true;
         row.action = "dry-run";

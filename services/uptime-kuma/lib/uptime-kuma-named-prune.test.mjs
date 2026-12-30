@@ -195,7 +195,7 @@ describe("uptime-kuma named monitor prune argv", () => {
   it("rejects unknown flags, --only prune without monitors, and --monitor without --only prune", () => {
     expect(() => parseUptimeKumaMaintainArgv(["--wat"])).toThrow(/unknown flag --wat/);
     expect(() => parseUptimeKumaMaintainArgv(["--only", "prune"])).toThrow(/requires --monitor/);
-    expect(() => parseUptimeKumaMaintainArgv(["--monitor", "typotests.com"])).toThrow(/require --only prune/);
+    expect(() => parseUptimeKumaMaintainArgv(["--monitor", "typotests.com"])).toThrow(/--only prune/);
   });
 
   it("collects repeatable --monitor names", () => {

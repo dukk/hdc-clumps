@@ -42,6 +42,11 @@ import {
   runHomepageServicesLint,
 } from "hdc/package/homepage-maintain-preflight.mjs";
 import { resolveAllHomepageWidgetEnv } from "hdc/package/homepage-widget-env.mjs";
+import {
+  HOMEPAGE_DEPLOY_USAGE,
+  homepageHelpRequested,
+  printHomepageUsage,
+} from "../lib/homepage-cli-help.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const target = basename(dirname(here));
@@ -394,6 +399,12 @@ async function deployOne(deployment, flags, log, runOpts) {
 }
 
 async function main() {
+  if (homepageHelpRequested(process.argv.slice(2))) {
+    printHomepageUsage(HOMEPAGE_DEPLOY_USAGE);
+    process.exitCode = 0;
+    return;
+  }
+
   errout.write(`[hdc] ${target} ${verb}: Homepage LXC via Proxmox (stderr log; JSON on stdout).\n`);
 
   if (!existsSync(ensurePackageConfig().path)) {

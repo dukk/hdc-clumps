@@ -5,6 +5,7 @@
  * Usage: hdc run service uptime-kuma maintain -- [--instance a | --system-id uptime-kuma-a]
  *        [--skip-upgrade] [--skip-clamav] [--skip-monitors] [--skip-status-pages] [--prune] [--dry-run]
  *        [--only prune --monitor <name> [--monitor <name> ...]] [--monitor-id <id>]
+ *        [--only monitors --monitor 67,96 --monitor-action pause|resume|delete [--confirm-delete] [--dry-run]]
  */
 import { basename, dirname, join } from "node:path";
 import { existsSync } from "node:fs";
@@ -88,6 +89,7 @@ async function main() {
     monitor_sync: result.monitor_sync ?? null,
     status_page_sync: result.status_page_sync ?? null,
     ...(result.named_prune ? { named_prune: result.named_prune } : {}),
+    ...(result.monitor_action ? { monitor_action: result.monitor_action } : {}),
     ...(result.message ? { message: result.message } : {}),
     ...(dryRun ? { dry_run: true } : {}),
   };

@@ -27,6 +27,11 @@ import {
   parseHomepageMonitorTargetsFromYaml,
   probeHomepageMonitorTargets,
 } from "hdc/package/homepage-sitemonitor-probe.mjs";
+import {
+  HOMEPAGE_QUERY_USAGE,
+  homepageHelpRequested,
+  printHomepageUsage,
+} from "../lib/homepage-cli-help.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const packageRoot = join(here, "..");
@@ -60,6 +65,12 @@ function loadCfg() {
 }
 
 async function main() {
+  if (homepageHelpRequested(process.argv.slice(2))) {
+    printHomepageUsage(HOMEPAGE_QUERY_USAGE);
+    process.exitCode = 0;
+    return;
+  }
+
   const rel = relative(root, ensurePackageConfig().path).replace(/\\/g, "/");
   const loaded = loadCfg();
   const cfg = loaded.ok && isObject(loaded.data) ? loaded.data : null;

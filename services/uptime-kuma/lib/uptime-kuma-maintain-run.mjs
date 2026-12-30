@@ -3,6 +3,7 @@ import { ensureGuestLinuxBaseline } from "hdc/package/guest-linux-baseline.mjs";
 import { provisionLogFromConsole } from "hdc/package/host-provisioner.mjs";
 import { parseUptimeKumaMaintainArgv } from "./uptime-kuma-maintain-argv.mjs";
 import { runNamedMonitorPrune } from "./uptime-kuma-named-prune.mjs";
+import { runMonitorAction } from "./uptime-kuma-monitor-action.mjs";
 import { createConfigureExec } from "../../postfix-relay/lib/postfix-relay-configure.mjs";
 import { resolveUptimeKumaDeployments } from "./deployments.mjs";
 import { maintainUptimeKumaInCt, maintainUptimeKumaOverSsh } from "./uptime-kuma-maintain.mjs";
@@ -206,6 +207,35 @@ export async function runUptimeKumaMaintain(opts) {
   const runSync = typeof deps.runUptimeKumaSync === "function" ? deps.runUptimeKumaSync : runUptimeKumaSync;
   const namedPrune =
     typeof deps.runNamedMonitorPrune === "function" ? deps.runNamedMonitorPrune : runNamedMonitorPrune;
+  const monitorAction =
+    typeof deps.runMonitorAction === "function" ? deps.runMonitorAction : runMonitorAction;
+
+  if (parsed.monitorAction) {
+    opts.log(
+      `monitor action ${parsed.monitorAction}: ids ${parsed.actionMonitorIds.join(",")}${dryRun ? " (dry-run)" : ""}; skipping upgrade, guest baseline, notifications, tags, groups, status pages, and other monitors`,
+    );
+    const actionResult = await monitorAction({
+      cfg: opts.cfg,
+      flags,
+      monitorIds: parsed.actionMonitorIds,
+      action: parsed.monitorAction,
+      dryRun,
+      vaultAccess: opts.vaultAccess,
+      log: opts.log,
+      deps,
+    });
+    return {
+      ok: actionResult.ok !== false,
+      count: Array.isArray(actionResult.results) ? actionResult.results.length : 0,
+      instances: [],
+      monitor_action: actionResult,
+      monitor_sync: null,
+      status_page_sync: null,
+      flags,
+      dry_run: dryRun,
+      message: actionResult.message,
+    };
+  }
 
   if (parsed.namedPrune) {
     opts.log(
