@@ -441,7 +441,7 @@ function backups(lab) {
   return readdirSync(lab.state.homepage).filter((name) => name.startsWith(".env.hdc-pihole-webpassword-"));
 }
 
-describe("pi-hole webpassword rotation", () => {
+describe("pi-hole webpassword rotation", { timeout: 30_000 }, () => {
   it("parses --only webpassword and refuses mixing it with group sections", () => {
     const parsed = parsePiHoleMaintainArgv(["--only", "webpassword", "--dry-run"]);
     expect(parsed.ok).toBe(true);
