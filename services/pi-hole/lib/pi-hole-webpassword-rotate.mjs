@@ -353,6 +353,7 @@ function composePresentCheck(composePath) {
 export function homepagePreflightScript(composePath, keyNames) {
   return [
     "set -euo pipefail",
+    SHELL_PATH_EXPORT,
     ...composePresentCheck(composePath),
     'ENV="$COMPOSE/.env"',
     'test -d "$COMPOSE"',
@@ -390,6 +391,7 @@ export function homepagePreflightScript(composePath, keyNames) {
 export function homepageWriteScript(composePath, backupName, keyNames) {
   return [
     "set -euo pipefail",
+    SHELL_PATH_EXPORT,
     ...composePresentCheck(composePath),
     'ENV="$COMPOSE/.env"',
     'test -f "$ENV"',
@@ -439,6 +441,7 @@ export function homepageWriteScript(composePath, backupName, keyNames) {
 export function homepageRecreateScript(composePath) {
   return [
     "set -euo pipefail",
+    SHELL_PATH_EXPORT,
     ...composePresentCheck(composePath),
     'cd "$COMPOSE"',
     "docker compose up -d --no-deps --force-recreate homepage",
@@ -455,6 +458,7 @@ export function homepageRecreateScript(composePath) {
 export function homepageVerifyScript(composePath, keyNames) {
   return [
     "set -euo pipefail",
+    SHELL_PATH_EXPORT,
     ...composePresentCheck(composePath),
     'ENV="$COMPOSE/.env"',
     'test -f "$ENV"',
@@ -464,7 +468,10 @@ export function homepageVerifyScript(composePath, keyNames) {
     'TMP="$(mktemp -d)"',
     "trap 'rm -rf \"$TMP\"' EXIT",
     "ready=0",
-    "for _ in $(seq 1 30); do",
+    // Bound the wait by elapsed time so the script finishes inside the SSH timeout.
+    // Each round can spend 2s in curl plus 1s of sleep.
+    "deadline=$((SECONDS + 45))",
+    'while test "$SECONDS" -lt "$deadline"; do',
     '  running="$(docker inspect -f "{{.State.Running}}" homepage 2>/dev/null || true)"',
     '  health="$(docker inspect -f "{{if .State.Health}}{{.State.Health.Status}}{{end}}" homepage 2>/dev/null || true)"',
     '  if test "$running" = true && { test -z "$health" || test "$health" = healthy; }; then ready=1; break; fi',
@@ -496,15 +503,48 @@ export function homepageVerifyScript(composePath, keyNames) {
 }
 
 /**
+ * List leftover homepage password backups. Prints file names only.
  * @param {string} composePath
- * @param {string} backupName
  */
-export function homepageDeleteBackupScript(composePath, backupName) {
+export function homepageListBackupsScript(composePath) {
   return [
     "set -euo pipefail",
-    `BACKUP=${shellQuote(`${composePath}/${backupName}`)}`,
-    'rm -f "$BACKUP"',
-    'printf "backup=deleted\\n"',
+    SHELL_PATH_EXPORT,
+    `COMPOSE=${shellQuote(composePath)}`,
+    'test -d "$COMPOSE"',
+    "shopt -s nullglob",
+    'for backup in "$COMPOSE"/.env.hdc-pihole-webpassword-*; do',
+    '  printf "%s\\n" "${backup##*/}"',
+    "done",
+  ].join("\n");
+}
+
+/**
+ * Delete every homepage password backup in the compose directory.
+ * @param {string} composePath
+ */
+export function homepageDeleteBackupsScript(composePath) {
+  return [
+    "set -euo pipefail",
+    SHELL_PATH_EXPORT,
+    `COMPOSE=${shellQuote(composePath)}`,
+    'test -d "$COMPOSE"',
+    "shopt -s nullglob",
+    "count=0",
+    'for backup in "$COMPOSE"/.env.hdc-pihole-webpassword-*; do',
+    '  rm -f -- "$backup"',
+    "  count=$((count + 1))",
+    "done",
+    "left=0",
+    'for backup in "$COMPOSE"/.env.hdc-pihole-webpassword-*; do',
+    "  left=$((left + 1))",
+    '  printf "%s\\n" "${backup##*/}" >&2',
+    "done",
+    'if test "$left" != 0; then',
+    '  echo "homepage password backups remain" >&2',
+    "  exit 8",
+    "fi",
+    'printf "backups_removed=%s\\n" "$count"',
   ].join("\n");
 }
 
@@ -562,9 +602,17 @@ export function sshWithStdin(ssh, remoteCommand, stdinText, opts = {}) {
         timedOut,
       });
     });
+    // SSH can exit before it reads stdin. An unhandled EPIPE would kill the process
+    // before the close code can be reported.
+    child.stdin?.on("error", () => {});
     child.stdin?.end(stdinText ?? "");
   });
 }
+
+/** Recreate can take longer than the default SSH timeout. */
+export const HOMEPAGE_RECREATE_TIMEOUT_MS = 180_000;
+/** Verify waits up to 45s, plus inspect and compare. Kept above that worst case. */
+export const HOMEPAGE_VERIFY_TIMEOUT_MS = 90_000;
 
 /**
  * @param {number} vmid
@@ -1012,8 +1060,26 @@ export async function rotatePiHoleWebPassword(opts) {
   ];
 
   if (dryRun) {
+    const listed = await sshImpl(
+      homepageSsh,
+      pctBashLc(homepageVmid, homepageListBackupsScript(homepageCompose)),
+      "",
+      { timeoutMs },
+    );
+    if (listed.timedOut || listed.status !== 0) {
+      return fail(`homepage backup list failed: ${redactText(listed.stderr || "backup list did not finish", secrets)}`);
+    }
+    const existingBackups = String(listed.stdout || "")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith(".env.hdc-pihole-webpassword-"));
     log("dry-run: no host, vault, or homepage write");
     for (const line of planned) log(`would: ${line}`);
+    if (existingBackups.length) {
+      log(`existing homepage backups: ${existingBackups.join(", ")}`);
+    } else {
+      log("existing homepage backups: none");
+    }
     for (const consumer of PASSWORD_CONSUMERS) log(`consumer ${consumer.id}: ${consumer.detail}`);
     return {
       ok: true,
@@ -1023,7 +1089,12 @@ export async function rotatePiHoleWebPassword(opts) {
       would_change: planned,
       consumers: PASSWORD_CONSUMERS,
       hosts: hostStates,
-      homepage: { system_id: homepage.systemId, compose_dir: homepageCompose, keys: keyNames },
+      homepage: {
+        system_id: homepage.systemId,
+        compose_dir: homepageCompose,
+        keys: keyNames,
+        backups: existingBackups,
+      },
     };
   }
 
@@ -1220,7 +1291,7 @@ export async function rotatePiHoleWebPassword(opts) {
       pctBashLc(homepageVmid, homepageRecreateScript(homepageCompose)),
       "",
       {
-        timeoutMs,
+        timeoutMs: Math.max(timeoutMs, HOMEPAGE_RECREATE_TIMEOUT_MS),
         onChild: (child) => {
           activeChild = child;
         },
@@ -1233,7 +1304,7 @@ export async function rotatePiHoleWebPassword(opts) {
           homepageSsh,
           pctBashLc(homepageVmid, homepageVerifyScript(homepageCompose, keyNames)),
           `${nextPassword}\n`,
-          { timeoutMs },
+          { timeoutMs: Math.max(timeoutMs, HOMEPAGE_VERIFY_TIMEOUT_MS) },
         );
     if (interrupted || recreated.timedOut || recreated.status !== 0 || verified.timedOut || verified.status !== 0 || !/^match$/m.test(verified.stdout || "")) {
       return fail(
@@ -1275,17 +1346,38 @@ export async function rotatePiHoleWebPassword(opts) {
 
     const backupGone = await sshImpl(
       homepageSsh,
-      pctBashLc(homepageVmid, homepageDeleteBackupScript(homepageCompose, backupName)),
+      pctBashLc(homepageVmid, homepageDeleteBackupsScript(homepageCompose)),
       "",
       { timeoutMs },
     );
-    if (backupGone.timedOut || backupGone.status !== 0) {
-      return fail(`rotation finished but the homepage backup is still at ${backupPath}`, {
-        ...stateReport(),
-        pending_key_deleted: true,
-      });
+    const removedMatch = /backups_removed=(\d+)/.exec(backupGone.stdout || "");
+    if (backupGone.timedOut || backupGone.status !== 0 || !removedMatch) {
+      const left = await sshImpl(
+        homepageSsh,
+        pctBashLc(homepageVmid, homepageListBackupsScript(homepageCompose)),
+        "",
+        { timeoutMs },
+      );
+      const remaining = String(left.stdout || "")
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.startsWith(".env.hdc-pihole-webpassword-"))
+        .map((name) => `${homepageCompose}/${name}`);
+      const files = remaining.length ? remaining.join(", ") : backupPath;
+      return fail(
+        `rotation itself is finished, but homepage backup delete failed. Delete ${files}. A rerun would start a new rotation.`,
+        {
+          ...stateReport(),
+          rerun_safe: false,
+          pending_key_deleted: true,
+          rotation_finished: true,
+          homepage_backup: files,
+        },
+      );
     }
+    const removedCount = Number(removedMatch[1]);
     backupPath = "";
+    log(`removed ${removedCount} homepage password backup${removedCount === 1 ? "" : "s"}`);
     log("web password rotation finished");
     return {
       ok: true,

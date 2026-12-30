@@ -19,6 +19,7 @@ import {
   piHoleSetPasswordScript,
   probePiHolePassword,
   rotatePiHoleWebPassword,
+  sshWithStdin,
 } from "./pi-hole-webpassword-rotate.mjs";
 import { parsePiHoleMaintainArgv } from "./pi-hole-argv.mjs";
 
@@ -277,7 +278,8 @@ async function makeLab(opts = {}) {
   }
 
   const recorder = (name, realPath) => `#!/bin/bash
-printf '%s' "${name}" >> "$HDC_FAKE_PROC_LOG"
+resolved="$(readlink -f "$0")"
+printf '%s %s' "${name}" "$resolved" >> "$HDC_FAKE_PROC_LOG"
 for arg in "$@"; do printf ' %s' "$arg" >> "$HDC_FAKE_PROC_LOG"; done
 printf '\\n' >> "$HDC_FAKE_PROC_LOG"
 exec ${realPath} "$@"
@@ -372,6 +374,10 @@ if (vmid === "120") {
   if (process.env.HDC_FAKE_DOCKER_FAIL === "1") env.HDC_FAKE_DOCKER_FAIL = "1";
 }
 const rewritten = script.replaceAll("/opt/homepage", process.env.HDC_FAKE_HOMEPAGE);
+if (process.env.HDC_FAKE_BACKUP_DELETE_FAIL === "1" && rewritten.includes("backups_removed=")) {
+  process.stderr.write("backup delete failed\\n");
+  process.exit(1);
+}
 if (process.env.HDC_FAKE_SLEEP_B === "1" && vmid === "112" && rewritten.includes("PATCH")) {
   spawnSync("sleep", ["30"]);
 }
@@ -406,6 +412,7 @@ process.exit(result.status ?? 1);
     delete process.env.HDC_FAKE_SLEEP_B;
     delete process.env.HDC_FAKE_DOCKER_FAIL;
     delete process.env.HDC_FAKE_SSH_255_B;
+    delete process.env.HDC_FAKE_BACKUP_DELETE_FAIL;
     delete process.env.HDC_FAKE_CORE;
   });
 
@@ -439,6 +446,16 @@ function assertNoSecret(text, secrets) {
 
 function backups(lab) {
   return readdirSync(lab.state.homepage).filter((name) => name.startsWith(".env.hdc-pihole-webpassword-"));
+}
+
+function assertLabTools(lab) {
+  const log = readFileSync(lab.state.procLog, "utf8");
+  const lines = log.split("\n").filter((line) => /^(docker|curl) /.test(line));
+  expect(lines.length).toBeGreaterThan(0);
+  for (const line of lines) {
+    const resolved = line.split(" ")[1] || "";
+    expect(resolved.startsWith(`${lab.bin}/`), line).toBe(true);
+  }
 }
 
 describe("pi-hole webpassword rotation", { timeout: 30_000 }, () => {
@@ -498,8 +515,13 @@ describe("pi-hole webpassword rotation", { timeout: 30_000 }, () => {
     assertNoSecret(argv, [OLD, NEXT]);
     assertNoSecret(logs.join("\n"), [OLD, NEXT]);
     assertNoSecret(JSON.stringify(result), [OLD, NEXT]);
-    expect(readFileSync(lab.state.procLog, "utf8")).toMatch(/^curl -K -$/m);
+    expect(readFileSync(lab.state.procLog, "utf8")).toMatch(/^curl \S+ -K -$/m);
     expect(readFileSync(lab.state.procLog, "utf8")).not.toMatch(/setpassword/);
+    assertLabTools(lab);
+    expect(homepagePreflightScript("/opt/homepage", ["HOMEPAGE_VAR_PIHOLE_A_KEY"])).toContain("HDC_ROTATE_BIN");
+    expect(homepageWriteScript("/opt/homepage", ".env.hdc-pihole-webpassword-1", ["HOMEPAGE_VAR_PIHOLE_A_KEY"])).toContain("HDC_ROTATE_BIN");
+    expect(homepageRecreateScript("/opt/homepage")).toContain("HDC_ROTATE_BIN");
+    expect(homepageVerifyScript("/opt/homepage", ["HOMEPAGE_VAR_PIHOLE_A_KEY"])).toContain("HDC_ROTATE_BIN");
     expect(argv).toContain("UserKnownHostsFile=");
     expect(argv).toContain("BatchMode=yes");
   });
@@ -642,7 +664,59 @@ describe("pi-hole webpassword rotation", { timeout: 30_000 }, () => {
     expect(existsSync(lab.state.dockerLog) ? readFileSync(lab.state.dockerLog, "utf8") : "").not.toMatch(/force-recreate|restart/);
     expect(lab.apiA.openSessions()).toBe(0);
     expect(lab.apiB.openSessions()).toBe(0);
+    expect(result.homepage.backups).toEqual([]);
     assertNoSecret(logs.join("\n") + JSON.stringify(result), [OLD, NEXT]);
+  });
+
+  it("reports leftover homepage backups in dry-run and removes every backup after success", async () => {
+    const lab = await makeLab();
+    const leftover = ".env.hdc-pihole-webpassword-111";
+    writeFileSync(join(lab.state.homepage, leftover), "OLD-BACKUP-CONTENT\n", { mode: 0o600 });
+    const vault = vaultWith({ HDC_PIHOLE_WEBPASSWORD: OLD });
+    const dry = await runRotate(lab, vault, { dryRun: true });
+    expect(dry.result.ok).toBe(true);
+    expect(dry.result.homepage.backups).toEqual([leftover]);
+    expect(dry.logs.join("\n")).toContain(leftover);
+    expect(existsSync(join(lab.state.homepage, leftover))).toBe(true);
+    assertNoSecret(dry.logs.join("\n") + JSON.stringify(dry.result), [OLD, NEXT, "OLD-BACKUP-CONTENT"]);
+
+    const live = await runRotate(lab, vault);
+    expect(live.result.ok).toBe(true);
+    expect(backups(lab)).toEqual([]);
+    expect(live.logs.join("\n")).toMatch(/removed 2 homepage password backups/);
+  });
+
+  it("reports rerun_safe false when backup delete fails after the rotation finished", async () => {
+    const lab = await makeLab();
+    process.env.HDC_FAKE_BACKUP_DELETE_FAIL = "1";
+    const vault = vaultWith({ HDC_PIHOLE_WEBPASSWORD: OLD });
+    const { result, logs } = await runRotate(lab, vault);
+    expect(result.ok).toBe(false);
+    expect(result.rerun_safe).toBe(false);
+    expect(result.rotation_finished).toBe(true);
+    expect(result.pending_key_deleted).toBe(true);
+    expect(vault.store.HDC_PIHOLE_WEBPASSWORD).toBe(NEXT);
+    expect(vault.store.HDC_PIHOLE_WEBPASSWORD_NEXT).toBeUndefined();
+    expect(result.message).toMatch(/rotation itself is finished/);
+    expect(result.message).toMatch(/\.env\.hdc-pihole-webpassword-/);
+    expect(backups(lab).length).toBe(1);
+    expect(result.message).toContain(backups(lab)[0]);
+    assertNoSecret(logs.join("\n") + JSON.stringify(result), [OLD, NEXT]);
+  });
+
+  it("does not crash when SSH exits before reading stdin", async () => {
+    const result = await sshWithStdin(
+      { user: "root", host: "example.invalid" },
+      "true",
+      `${"x".repeat(1024 * 1024)}\n`,
+      {
+        spawnImpl: () =>
+          spawn("bash", ["-lc", "exec 0<&-; exit 255"], {
+            stdio: ["pipe", "pipe", "pipe"],
+          }),
+      },
+    );
+    expect(result.status).toBe(255);
   });
 
   it("refuses a live run when setSecretConfirmed is missing", async () => {

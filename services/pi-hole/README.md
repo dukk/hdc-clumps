@@ -40,7 +40,7 @@ Order:
 2. Save the new password to `<KEY>_NEXT` with a confirmed vault write. The main key still holds the old password.
 3. Set the password on each Pi-hole through the local API and confirm the new password logs in and the old password is refused.
 4. Write only the homepage `HOMEPAGE_VAR_PIHOLE_*_KEY` lines, recreate the homepage container, and verify both the `.env` file and the running container environment.
-5. Save the new password to the main key, delete the pending key, then delete the homepage `.env` backup.
+5. Save the new password to the main key, delete the pending key, then delete every homepage `.env.hdc-pihole-webpassword-*` backup and report how many were removed.
 
 The pending key is written first so a crash still leaves the new password in the vault. The main key stays on the old value until both Pi-holes and homepage accept the new password. A rerun reuses `<KEY>_NEXT`. If the homepage `.env` was written but the container was not recreated, the rerun recreates it and compares the container environment, not only the file.
 
@@ -50,7 +50,7 @@ A wrong password is only HTTP 401 with `session.valid` false. HTTP 400 is not tr
 
 If one host fails, the report says for each host whether the new password works, the old password works, or the state is unknown. Neither password is printed. After a timeout or an SSH exit 255, the guest command may still finish, so the run polls for a few seconds. If the new password still does not work, the state is `unknown, may still change; rerun`.
 
-The homepage backup is mode 600, or the original `.env` mode when that mode is stricter. It holds the old widget password and the other homepage secrets. If recreate or verification fails after the Pi-holes already have the new password, the backup is kept and named in the failure, and the `.env` is left on the new password. Restoring the old homepage password at that point would make the widget use a password the Pi-holes reject. The backup is deleted only after the main key is saved and the pending key is deleted. A pending-key delete succeeds only when Vaultwarden reports the delete, or a fresh vault read returns exactly `missing`. A failed read is not treated as gone.
+The homepage backup is mode 600, or the original `.env` mode when that mode is stricter. It holds the old widget password and the other homepage secrets. If recreate or verification fails after the Pi-holes already have the new password, the backup is kept and named in the failure, and the `.env` is left on the new password. Restoring the old homepage password at that point would make the widget use a password the Pi-holes reject. Every matching backup is deleted only after the main key is saved and the pending key is deleted, including backups left by an earlier failed run. `--dry-run` lists existing backup names and does not delete them. If that delete fails, the rotation itself is finished, `rerun_safe` is false, and the report names the files to delete, because a rerun would start a new rotation. A pending-key delete succeeds only when Vaultwarden reports the delete, or a fresh vault read returns exactly `missing`. A failed read is not treated as gone.
 
 Ctrl-C reports the hosts, whether homepage was updated, whether the main key was saved, and the backup path when one remains.
 
