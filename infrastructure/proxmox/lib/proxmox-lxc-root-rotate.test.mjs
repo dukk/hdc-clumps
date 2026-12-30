@@ -21,6 +21,7 @@ import {
   maybeRunLxcRootRotate,
   remoteBashLc,
   runningApplyScript,
+  sshWithStdin,
 } from "./proxmox-lxc-root-rotate.mjs";
 import { defaultLxcRootPasswordVaultKey } from "./lxc-root-password.mjs";
 
@@ -375,6 +376,28 @@ function pctLog(guest) {
   const path = join(guest.state, "pct.log");
   return existsSync(path) ? readFileSync(path, "utf8") : "";
 }
+
+describe("sshWithStdin", () => {
+  it("returns the close code when SSH exits before reading stdin", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hdc-lxc-ssh-"));
+    const sshPath = join(dir, "ssh");
+    writeFileSync(sshPath, "#!/bin/bash\nexec 0<&-; exit 255\n");
+    chmodSync(sshPath, 0o755);
+    const pathWas = process.env.PATH;
+    process.env.PATH = `${dir}:${pathWas ?? ""}`;
+    try {
+      const result = await sshWithStdin(
+        { user: "root", host: "example.invalid" },
+        "true",
+        `${"x".repeat(1024 * 1024)}\n`,
+      );
+      expect(result.status).toBe(255);
+    } finally {
+      process.env.PATH = pathWas;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("rotate remote quoting", () => {
   it("keeps script newlines and does not JSON-quote the remote command", () => {

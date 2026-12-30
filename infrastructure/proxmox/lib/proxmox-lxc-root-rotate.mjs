@@ -756,6 +756,7 @@ export function sshWithStdin(ssh, script, stdinText, opts = {}) {
         timedOut,
       });
     });
+    child.stdin.on("error", () => {});
     child.stdin.end(stdinText ?? "");
   });
 }
