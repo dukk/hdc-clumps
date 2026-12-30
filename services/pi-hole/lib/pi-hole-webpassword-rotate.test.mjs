@@ -933,7 +933,7 @@ describe("pi-hole webpassword rotation", { timeout: 30_000 }, () => {
   it("reads core v6.4.2 from the live pihole -v text and ignores Latest", async () => {
     const lab = await makeLab();
     const printed = await runBash(
-      "pihole -v",
+      'PATH="$HDC_ROTATE_BIN:$PATH"; pihole -v',
       "",
       childEnv({ PATH: `${lab.bin}:${process.env.PATH}`, HDC_ROTATE_BIN: lab.bin }),
     );
@@ -959,7 +959,7 @@ describe("pi-hole webpassword rotation", { timeout: 30_000 }, () => {
     const lab = await makeLab({
       versions: LIVE_VERSIONS.replace("GITHUB_CORE_VERSION=v6.7", "GITHUB_CORE_VERSION=v6.8.1"),
     });
-    const printed = await runBash("pihole -v", "", childEnv({
+    const printed = await runBash('PATH="$HDC_ROTATE_BIN:$PATH"; pihole -v', "", childEnv({
       PATH: `${lab.bin}:${process.env.PATH}`,
       HDC_ROTATE_BIN: lab.bin,
     }));
@@ -978,7 +978,7 @@ describe("pi-hole webpassword rotation", { timeout: 30_000 }, () => {
     const lab = await makeLab({
       versions: LIVE_VERSIONS.replace("WEB_BRANCH=master", "WEB_BRANCH=development"),
     });
-    const printed = await runBash("pihole -v", "", childEnv({
+    const printed = await runBash('PATH="$HDC_ROTATE_BIN:$PATH"; pihole -v', "", childEnv({
       PATH: `${lab.bin}:${process.env.PATH}`,
       HDC_ROTATE_BIN: lab.bin,
     }));
