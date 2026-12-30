@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, statSync, readdirSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -27,6 +28,78 @@ const OLD = "OldWebPasswordValue1";
 const NEXT = "NextWebPasswordValue2";
 const FIXTURE_DIR = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 
+/** @type {Map<string, string | undefined>} */
+const inheritedSecretEnv = new Map();
+/** @type {Record<string, string>} */
+let fixtureEnv = {};
+
+function isInheritedSecretEnv(key) {
+  return key.startsWith("HDC_") || key.startsWith("BW_") || key.startsWith("VAULTWARDEN_");
+}
+
+function isTestOwnedEnv(key) {
+  return key === "HDC_ROTATE_BIN" || key === "HDC_ROTATE_API" || key === "HDC_PIHOLE_VERSIONS" || key.startsWith("HDC_FAKE_");
+}
+
+function hideInheritedSecretEnv() {
+  inheritedSecretEnv.clear();
+  for (const key of Object.keys(process.env)) {
+    if (!isInheritedSecretEnv(key)) continue;
+    inheritedSecretEnv.set(key, process.env[key]);
+    delete process.env[key];
+  }
+  fixtureEnv = {};
+}
+
+function restoreInheritedSecretEnv() {
+  for (const key of Object.keys(process.env)) {
+    if (isInheritedSecretEnv(key)) delete process.env[key];
+  }
+  for (const [key, value] of inheritedSecretEnv) {
+    if (value !== undefined) process.env[key] = value;
+  }
+  inheritedSecretEnv.clear();
+  fixtureEnv = {};
+}
+
+/** Child env keeps the test fixture variables and drops the caller's HDC_*, BW_*, and VAULTWARDEN_* values. */
+function childEnv(extra = {}) {
+  /** @type {NodeJS.ProcessEnv} */
+  const env = { ...process.env, ...fixtureEnv, ...extra };
+  for (const key of Object.keys(env)) {
+    if (!isInheritedSecretEnv(key)) continue;
+    if (key.startsWith("HDC_FAKE_") && Object.prototype.hasOwnProperty.call(process.env, key)) continue;
+    if (Object.prototype.hasOwnProperty.call(fixtureEnv, key)) continue;
+    if (Object.prototype.hasOwnProperty.call(extra, key) && isTestOwnedEnv(key)) continue;
+    delete env[key];
+  }
+  return env;
+}
+
+function packageHooksUrl() {
+  const starts = [dirname(fileURLToPath(import.meta.url))];
+  if (process.argv[1]) starts.push(dirname(process.argv[1]));
+  for (const start of starts) {
+    let dir = start;
+    for (let i = 0; i < 10; i++) {
+      const candidate = join(dir, "apps/hdc-cli/lib/package/register-package-hooks.mjs");
+      if (existsSync(candidate)) return pathToFileURL(candidate).href;
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  const require = createRequire(import.meta.url);
+  for (const start of starts) {
+    try {
+      return pathToFileURL(require.resolve("hdc/package/register-package-hooks.mjs", { paths: [start] })).href;
+    } catch {
+      // The next start directory may sit beside the hdc checkout.
+    }
+  }
+  throw new Error("hdc package hooks were not found beside this test");
+}
+
 /** Live `pihole -v` cache from both Pi-holes. Latest is newer than the installed core. */
 const LIVE_VERSIONS = [
   "CORE_VERSION=v6.4.2",
@@ -44,12 +117,16 @@ const LIVE_VERSIONS = [
 /** @type {Array<() => Promise<void> | void>} */
 const cleanups = [];
 
+beforeEach(() => {
+  hideInheritedSecretEnv();
+});
+
 afterEach(async () => {
   while (cleanups.length) {
     const fn = cleanups.pop();
     await fn?.();
   }
-  delete process.env.HDC_ROTATE_BIN;
+  restoreInheritedSecretEnv();
 });
 
 function piholeCfg(systemIds = ["pi-hole-a", "pi-hole-b"]) {
@@ -390,6 +467,10 @@ if (!quoted.startsWith("'") || !quoted.endsWith("'")) {
 const script = quoted.slice(1, -1).replace(/'\\\\''/g, "'");
 const stdin = readFileSync(0);
 const env = { ...process.env, HDC_ROTATE_BIN: process.env.HDC_ROTATE_BIN, PATH: process.env.HDC_ROTATE_BIN + ":" + process.env.PATH };
+for (const key of Object.keys(env)) {
+  if ((key.startsWith("HDC_") || key.startsWith("BW_") || key.startsWith("VAULTWARDEN_")) && key !== "HDC_ROTATE_BIN" && key !== "HDC_ROTATE_API" && key !== "HDC_PIHOLE_VERSIONS" && !key.startsWith("HDC_FAKE_")) delete env[key];
+}
+if (process.env.HDC_FAKE_VERSIONS) env.HDC_PIHOLE_VERSIONS = process.env.HDC_FAKE_VERSIONS;
 if (vmid === "110") {
   env.HDC_FAKE_PW_FILE = process.env.HDC_FAKE_PW_A;
   env.HDC_ROTATE_API = process.env.HDC_FAKE_API_A;
@@ -438,9 +519,27 @@ process.exit(result.status ?? 1);
   process.env.HDC_FAKE_API_A = apiA.url;
   process.env.HDC_FAKE_API_B = apiB.url;
   process.env.HDC_PIHOLE_VERSIONS = state.versions;
+  process.env.HDC_FAKE_VERSIONS = state.versions;
   process.env.HDC_FAKE_VERSION_SH = join(FIXTURE_DIR, "pihole-v6.4.2-version.sh");
   process.env.HDC_FAKE_UTILS = join(FIXTURE_DIR, "pihole-v6.4.2-utils.sh");
   process.env.HDC_FAKE_UPDATECHECKER = state.updatechecker;
+  fixtureEnv = {
+    HDC_ROTATE_BIN: bin,
+    HDC_FAKE_ARGV_LOG: state.argvLog,
+    HDC_FAKE_PROC_LOG: state.procLog,
+    HDC_FAKE_PW_A: state.a,
+    HDC_FAKE_PW_B: state.b,
+    HDC_FAKE_HOMEPAGE: state.homepage,
+    HDC_FAKE_CONTAINER_ENV: state.containerEnv,
+    HDC_FAKE_DOCKER_LOG: state.dockerLog,
+    HDC_FAKE_API_A: apiA.url,
+    HDC_FAKE_API_B: apiB.url,
+    HDC_PIHOLE_VERSIONS: state.versions,
+    HDC_FAKE_VERSIONS: state.versions,
+    HDC_FAKE_VERSION_SH: join(FIXTURE_DIR, "pihole-v6.4.2-version.sh"),
+    HDC_FAKE_UTILS: join(FIXTURE_DIR, "pihole-v6.4.2-utils.sh"),
+    HDC_FAKE_UPDATECHECKER: state.updatechecker,
+  };
   writeFileSync(state.argvLog, "");
   writeFileSync(state.procLog, "");
   cleanups.push(() => {
@@ -451,6 +550,7 @@ process.exit(result.status ?? 1);
     delete process.env.HDC_FAKE_BACKUP_DELETE_FAIL;
     delete process.env.HDC_FAKE_PIHOLE_V5;
     delete process.env.HDC_PIHOLE_VERSIONS;
+    delete process.env.HDC_FAKE_VERSIONS;
     delete process.env.HDC_FAKE_VERSION_SH;
     delete process.env.HDC_FAKE_UTILS;
     delete process.env.HDC_FAKE_UPDATECHECKER;
@@ -753,6 +853,7 @@ describe("pi-hole webpassword rotation", { timeout: 30_000 }, () => {
         spawnImpl: () =>
           spawn("bash", ["-lc", "exec 0<&-; exit 255"], {
             stdio: ["pipe", "pipe", "pipe"],
+            env: childEnv(),
           }),
       },
     );
@@ -813,12 +914,28 @@ describe("pi-hole webpassword rotation", { timeout: 30_000 }, () => {
     expect(readFileSync(lab.state.a, "utf8")).toBe(OLD);
   });
 
+  it("does not inherit caller HDC, BW, or Vaultwarden variables", async () => {
+    const lab = await makeLab();
+    process.env.HDC_PIHOLE_VERSIONS = join(lab.root, "caller-versions-missing");
+    process.env.HDC_PRIVATE_ROOT = join(lab.root, "caller-private");
+    process.env.BW_SESSION = "caller-bw-session";
+    process.env.VAULTWARDEN_URL = "https://vault.example.invalid";
+    const pre = await runBash(piHolePreflightScript(), "", childEnv({
+      PATH: `${lab.bin}:${process.env.PATH}`,
+      HDC_ROTATE_BIN: lab.bin,
+    }));
+    expect(pre.status, pre.stderr).toBe(0);
+    expect(pre.stdout.trim()).toBe("core=v6.4.2");
+    const { result } = await runRotate(lab, vaultWith({ HDC_PIHOLE_WEBPASSWORD: OLD }), { dryRun: true });
+    expect(result.ok, result.message).toBe(true);
+  });
+
   it("reads core v6.4.2 from the live pihole -v text and ignores Latest", async () => {
     const lab = await makeLab();
     const printed = await runBash(
       "pihole -v",
       "",
-      { ...process.env, PATH: `${lab.bin}:${process.env.PATH}`, HDC_ROTATE_BIN: lab.bin },
+      childEnv({ PATH: `${lab.bin}:${process.env.PATH}`, HDC_ROTATE_BIN: lab.bin }),
     );
     expect(printed.status, printed.stderr).toBe(0);
     expect(printed.stdout).toBe(
@@ -829,11 +946,10 @@ describe("pi-hole webpassword rotation", { timeout: 30_000 }, () => {
         "",
       ].join("\n"),
     );
-    const pre = await runBash(piHolePreflightScript(), "", {
-      ...process.env,
+    const pre = await runBash(piHolePreflightScript(), "", childEnv({
       PATH: `${lab.bin}:${process.env.PATH}`,
       HDC_ROTATE_BIN: lab.bin,
-    });
+    }));
     expect(pre.status, pre.stderr).toBe(0);
     expect(pre.stdout.trim()).toBe("core=v6.4.2");
     expect(pre.stdout).not.toContain("v6.7");
@@ -843,18 +959,16 @@ describe("pi-hole webpassword rotation", { timeout: 30_000 }, () => {
     const lab = await makeLab({
       versions: LIVE_VERSIONS.replace("GITHUB_CORE_VERSION=v6.7", "GITHUB_CORE_VERSION=v6.8.1"),
     });
-    const printed = await runBash("pihole -v", "", {
-      ...process.env,
+    const printed = await runBash("pihole -v", "", childEnv({
       PATH: `${lab.bin}:${process.env.PATH}`,
       HDC_ROTATE_BIN: lab.bin,
-    });
+    }));
     expect(printed.status, printed.stderr).toBe(0);
     expect(printed.stdout).toContain("Core version is v6.4.2 (Latest: v6.8.1)");
-    const pre = await runBash(piHolePreflightScript(), "", {
-      ...process.env,
+    const pre = await runBash(piHolePreflightScript(), "", childEnv({
       PATH: `${lab.bin}:${process.env.PATH}`,
       HDC_ROTATE_BIN: lab.bin,
-    });
+    }));
     expect(pre.status, pre.stderr).toBe(0);
     expect(pre.stdout.trim()).toBe("core=v6.4.2");
     expect(pre.stdout).not.toContain("v6.8.1");
@@ -864,30 +978,27 @@ describe("pi-hole webpassword rotation", { timeout: 30_000 }, () => {
     const lab = await makeLab({
       versions: LIVE_VERSIONS.replace("WEB_BRANCH=master", "WEB_BRANCH=development"),
     });
-    const printed = await runBash("pihole -v", "", {
-      ...process.env,
+    const printed = await runBash("pihole -v", "", childEnv({
       PATH: `${lab.bin}:${process.env.PATH}`,
       HDC_ROTATE_BIN: lab.bin,
-    });
+    }));
     expect(printed.stdout).toContain("Core\n");
     expect(printed.stdout).toContain("    Version is v6.4.2 (Latest: v6.7)");
     expect(printed.stdout).toContain("    Version is v6.5 (Latest: v6.6.2)");
-    const pre = await runBash(piHolePreflightScript(), "", {
-      ...process.env,
+    const pre = await runBash(piHolePreflightScript(), "", childEnv({
       PATH: `${lab.bin}:${process.env.PATH}`,
       HDC_ROTATE_BIN: lab.bin,
-    });
+    }));
     expect(pre.status, pre.stderr).toBe(0);
     expect(pre.stdout.trim()).toBe("core=v6.4.2");
   });
 
   it("refuses an unreadable or N/A core version", async () => {
     const lab = await makeLab({ versions: LIVE_VERSIONS.replace("CORE_VERSION=v6.4.2", "CORE_VERSION=null") });
-    const pre = await runBash(piHolePreflightScript(), "", {
-      ...process.env,
+    const pre = await runBash(piHolePreflightScript(), "", childEnv({
       PATH: `${lab.bin}:${process.env.PATH}`,
       HDC_ROTATE_BIN: lab.bin,
-    });
+    }));
     expect(pre.status).not.toBe(0);
     expect(pre.stderr).toMatch(/unsupported Pi-hole core N\/A/);
   });
@@ -927,7 +1038,7 @@ describe("pi-hole webpassword rotation", { timeout: 30_000 }, () => {
       process.execPath,
       [
         "--import",
-        `data:text/javascript,import { registerPackageHooks } from ${JSON.stringify(pathToFileURL(join(process.cwd(), "apps/hdc-cli/lib/package/register-package-hooks.mjs")).href)}; registerPackageHooks();`,
+        `data:text/javascript,import { registerPackageHooks } from ${JSON.stringify(packageHooksUrl())}; registerPackageHooks();`,
         "--input-type=module",
         "-e",
         `
@@ -953,8 +1064,8 @@ describe("pi-hole webpassword rotation", { timeout: 30_000 }, () => {
         `,
       ],
       {
-        cwd: process.cwd(),
-        env: process.env,
+        cwd: lab.root,
+        env: childEnv(),
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
@@ -994,8 +1105,7 @@ describe("pi-hole webpassword rotation", { timeout: 30_000 }, () => {
 
   it("executes the generated scripts directly", async () => {
     const lab = await makeLab();
-    const env = {
-      ...process.env,
+    const env = childEnv({
       HDC_ROTATE_BIN: lab.bin,
       HDC_ROTATE_API: lab.apiA.url,
       HDC_FAKE_PW_FILE: lab.state.a,
@@ -1004,7 +1114,7 @@ describe("pi-hole webpassword rotation", { timeout: 30_000 }, () => {
       HDC_FAKE_CONTAINER_ENV: lab.state.containerEnv,
       HDC_FAKE_PROC_LOG: lab.state.procLog,
       PATH: `${lab.bin}:${process.env.PATH}`,
-    };
+    });
     const pre = await runBash(piHolePreflightScript(), "", env);
     expect(pre.status, pre.stderr).toBe(0);
     expect(pre.stdout.trim()).toBe("core=v6.4.2");
