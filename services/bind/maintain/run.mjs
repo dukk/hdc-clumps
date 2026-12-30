@@ -31,6 +31,11 @@ import {
   requireAcmeHostsForPhase,
   runBindTsigAcme,
 } from "hdc/package/bind-tsig-acme.mjs";
+import {
+  SKIPPED_ACME_HOST_WARNING,
+  assertSkippedAcmeHostsAreOff,
+  matchSkipAcmeHosts,
+} from "hdc/package/bind-acme-skip.mjs";
 import { tryLoadClumpConfigFromClumpRoot } from "hdc/package/clump-run-config.mjs";
 import {
   resolveNginxDeployments,
@@ -499,6 +504,19 @@ async function runTsigOnlyMaintain(parsedArgv) {
   if (!primary || !secondary) throw new Error("TSIG rotation needs both a primary and a secondary deployment");
   if (!global.zoneIds.length) throw new Error("TSIG rotation needs at least one zone to prove a signed transfer");
 
+  const skipHostIds = parsedArgv.skipAcmeHosts ?? [];
+  /** @type {string[]} */
+  let skippedAcmeHosts = [];
+  if (skipHostIds.length) {
+    const declared = listDeclaredAcmeHosts(parsedArgv.skipAcmePackages);
+    const matched = matchSkipAcmeHosts(skipHostIds, declared.hosts);
+    if (!matched.ok) throw new Error(matched.errors.join("; "));
+    assertSkippedAcmeHostsAreOff(matched.matched);
+    skippedAcmeHosts = matched.matched.map((host) => host.systemId);
+    errout.write(`[hdc] ${target} ${verb}: skipped ACME host ${skippedAcmeHosts.join(", ")}\n`);
+    errout.write(`[hdc] ${target} ${verb}: ${SKIPPED_ACME_HOST_WARNING}\n`);
+  }
+
   const primaryTarget = sshTarget(primary, global.primaryIp);
   const secondaryTarget = sshTarget(secondary, global.secondaryIp);
   const primarySession = bindHostSession(primaryTarget.user, primaryTarget.host);
@@ -518,7 +536,7 @@ async function runTsigOnlyMaintain(parsedArgv) {
   const configSecret = typeof bind.tsig_secret === "string" ? bind.tsig_secret : "";
   const zone = global.zoneIds[0];
   const vault = createBindVaultAccess();
-  const acmeLoad = loadAcmeHosts(parsedArgv.skipAcmePackages);
+  const acmeLoad = loadAcmeHosts(parsedArgv.skipAcmePackages, skippedAcmeHosts);
   const acmeHosts = acmeLoad.hosts;
   if (acmeLoad.skipped.length) {
     errout.write(`[hdc] ${target} ${verb}: skipped ACME package ${acmeLoad.skipped.join(", ")}\n`);
@@ -544,9 +562,27 @@ async function runTsigOnlyMaintain(parsedArgv) {
         dryRun: parsedArgv.dryRun,
         log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
       });
-      process.stdout.write(
-        `${JSON.stringify({ ok: true, target, verb, skipped_acme_packages: acmeLoad.skipped, ...result }, null, 2)}\n`,
-      );
+      const payload = {
+        ok: true,
+        target,
+        verb,
+        skipped_acme_packages: acmeLoad.skipped,
+        skipped_acme_hosts: skippedAcmeHosts,
+        ...result,
+      };
+      if (!parsedArgv.dryRun) {
+        runOperationReportTail({
+          clumpRoot,
+          repoRoot: root,
+          verb,
+          argv: process.argv.slice(2),
+          payload,
+          ok: true,
+          log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+          extraSections: bindReportExtraSections,
+        });
+      }
+      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
       process.exitCode = 0;
     } catch (e) {
       const msg = String(/** @type {Error} */ (e).message || e);
@@ -646,7 +682,14 @@ async function runTsigOnlyMaintain(parsedArgv) {
           secret,
         }),
     });
-    const payload = { ok: true, target, verb, skipped_acme_packages: acmeLoad.skipped, ...result };
+    const payload = {
+      ok: true,
+      target,
+      verb,
+      skipped_acme_packages: acmeLoad.skipped,
+      skipped_acme_hosts: skippedAcmeHosts,
+      ...result,
+    };
     if (!parsedArgv.dryRun) {
       runOperationReportTail({
         clumpRoot,
@@ -695,24 +738,55 @@ function bindHostSession(user, host) {
  */
 function preflightAcmeUploads(hosts, dryRun) {
   for (const host of hosts) {
-    preflightBindUpload({
-      label: host.label,
-      target: { user: host.user, host: host.host },
-      exec: host.exec,
-      upload: host.upload,
-      dryRun,
-    });
+    try {
+      preflightBindUpload({
+        label: host.label,
+        target: { user: host.user, host: host.host },
+        exec: host.exec,
+        upload: host.upload,
+        dryRun,
+      });
+    } catch (e) {
+      const msg = String(/** @type {Error} */ (e).message || e);
+      throw new Error(
+        `${msg}; pass --skip-acme-host ${host.systemId} only if that host is switched off`,
+      );
+    }
   }
 }
 
 /**
- * nginx and nginx-waf nodes, using each package's SSH resolution.
+ * nginx and nginx-waf system ids from config. Does not open SSH.
  * @param {string[]} skipPackages
  */
-function loadAcmeHosts(skipPackages) {
-  /** @type {{ label: string, user: string, host: string, exec: { run: Function }, upload: (path: string, content: string) => void }[]} */
+function listDeclaredAcmeHosts(skipPackages) {
+  /** @type {{ systemId: string, packageId: string, user: string, host: string }[]} */
   const hosts = [];
-  const packages = [
+  for (const pkg of acmePackages()) {
+    if (skipPackages.includes(pkg.id)) continue;
+    const loaded = tryLoadClumpConfigFromClumpRoot(pkg.root, { exampleRel: pkg.example });
+    if (!loaded?.ok || !loaded.data) continue;
+    let deployments = [];
+    try {
+      deployments = pkg.resolve(loaded.data, {});
+    } catch {
+      continue;
+    }
+    for (const deployment of deployments) {
+      const configured = pkg.ssh(deployment);
+      hosts.push({
+        systemId: deployment.systemId,
+        packageId: pkg.id,
+        user: configured.user,
+        host: configured.host,
+      });
+    }
+  }
+  return { hosts };
+}
+
+function acmePackages() {
+  return [
     {
       id: "nginx",
       root: join(clumpRoot, "..", "nginx"),
@@ -728,6 +802,17 @@ function loadAcmeHosts(skipPackages) {
       ssh: nginxWafSshTarget,
     },
   ];
+}
+
+/**
+ * nginx and nginx-waf nodes, using each package's SSH resolution.
+ * @param {string[]} skipPackages
+ * @param {string[]} [skipHosts]
+ */
+function loadAcmeHosts(skipPackages, skipHosts = []) {
+  /** @type {{ label: string, systemId: string, user: string, host: string, exec: { run: Function }, upload: (path: string, content: string) => void }[]} */
+  const hosts = [];
+  const packages = acmePackages();
   /** @type {{ id: string, loaded: boolean, hostCount: number }[]} */
   const rows = [];
   for (const pkg of packages) {
@@ -749,10 +834,12 @@ function loadAcmeHosts(skipPackages) {
     }
     rows.push({ id: pkg.id, loaded: true, hostCount: deployments.length });
     for (const deployment of deployments) {
+      if (skipHosts.includes(deployment.systemId)) continue;
       const configured = pkg.ssh(deployment);
       const session = bindHostSession(configured.user, configured.host);
       hosts.push({
         label: `${pkg.id}:${deployment.systemId}`,
+        systemId: deployment.systemId,
         user: session.user,
         host: session.host,
         exec: session.exec,

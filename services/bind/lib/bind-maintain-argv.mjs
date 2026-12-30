@@ -16,6 +16,8 @@ const VALUE_FLAGS = new Set([
   "phase",
   "skip-acme-package",
   "skip_acme_package",
+  "skip-acme-host",
+  "skip_acme_host",
   "clamav-profile",
   "clamav_profile",
 ]);
@@ -84,6 +86,10 @@ export const BIND_MAINTAIN_USAGE = [
   "  --skip-acme-package <nginx|nginx-waf>",
   "                               With --only tsig, omit one ACME package that is not used.",
   "                               Repeat the flag to skip both. The skip is printed in the report.",
+  "  --skip-acme-host <system-id>",
+  "                               With --only tsig --phase acme or retire, skip one ACME host",
+  "                               that is switched off. Repeatable. The id must match one nginx",
+  "                               or nginx-waf system id. A reachable host is refused.",
   "  --dry-run                    With --only record or --only tsig, print the plan and write nothing.",
   "                               Without --only, maintain exits before any host call.",
   "  --instance <letter>          Limit full maintain to one instance",
@@ -110,6 +116,8 @@ export function parseBindMaintainArgv(argv) {
   const flags = {};
   /** @type {string[]} */
   const skipAcmePackages = [];
+  /** @type {string[]} */
+  const skipAcmeHosts = [];
   let help = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -142,6 +150,9 @@ export function parseBindMaintainArgv(argv) {
           } else if (!skipAcmePackages.includes(value)) {
             skipAcmePackages.push(value);
           }
+        }
+        if (key === "skip-acme-host" || key === "skip_acme_host") {
+          if (!skipAcmeHosts.includes(value)) skipAcmeHosts.push(value);
         }
         i += 1;
       }
@@ -198,6 +209,9 @@ export function parseBindMaintainArgv(argv) {
   if (!onlyTsig && skipAcmePackages.length) {
     errors.push("--skip-acme-package requires --only tsig");
   }
+  if (skipAcmeHosts.length && (!onlyTsig || (phaseRaw !== "acme" && phaseRaw !== "retire"))) {
+    errors.push("--skip-acme-host requires --only tsig --phase acme or --phase retire");
+  }
 
   if (dryRun && !onlyRecord && !onlyTsig && errors.length === 0) {
     errors.push(FULL_MAINTAIN_DRY_RUN_REFUSAL);
@@ -214,6 +228,7 @@ export function parseBindMaintainArgv(argv) {
     tsigPhase: onlyTsig ? phaseRaw : "",
     acmeUpdated,
     skipAcmePackages,
+    skipAcmeHosts,
     zone: flags.zone ? String(flags.zone).trim() : "",
     name: flags.name ? String(flags.name).trim() : "",
   };

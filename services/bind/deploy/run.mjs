@@ -5,6 +5,7 @@ import { resolveGuestSshUser } from "hdc/package/guest-ssh-resolve.mjs";
  *
  * Usage: hdc run service bind deploy -- [--instance a|b] [--destroy-existing] [--allow-unreachable-destroy] [--skip-provision] [--reboot]
  *   [--regenerate-tsig]  Refused. Rotate with maintain --only tsig.
+ *   [--skip-acme-host <system-id>]  Skip one ACME host that is switched off. Repeatable.
  */
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,6 +27,12 @@ import {
   resolveBindSshUser,
 } from "hdc/package/bind-tsig-rotate.mjs";
 import { checkAcmeCredentialFiles, evaluateAcmePackageLoads } from "hdc/package/bind-tsig-acme.mjs";
+import {
+  SKIPPED_ACME_HOST_WARNING,
+  assertSkippedAcmeHostsAreOff,
+  matchSkipAcmeHosts,
+  parseSkipAcmeHostArgv,
+} from "hdc/package/bind-acme-skip.mjs";
 import { tryLoadClumpConfigFromClumpRoot } from "hdc/package/clump-run-config.mjs";
 import {
   resolveNginxDeployments,
@@ -83,6 +90,8 @@ function ensurePackageConfig() {
 const root = repoRoot();
 const proxmoxRoot = join(root, "clumps", "infrastructure", "proxmox");
 /** Set once by the deploy preflight, before any VM is changed or destroyed. */
+/** @type {string[]} */
+let deploySkippedAcmeHosts = [];
 let deployAcmeCanonical = false;
 
 /** @param {unknown} v */
@@ -481,7 +490,49 @@ function deploySkipAcmePackages() {
   return skipped;
 }
 
-function loadDeployAcmeHosts() {
+function listDeclaredDeployAcmeHosts(skipPackages) {
+  /** @type {{ systemId: string, packageId: string, user: string, host: string }[]} */
+  const hosts = [];
+  const packages = [
+    {
+      id: "nginx",
+      root: join(clumpRoot, "..", "nginx"),
+      example: "clumps/services/nginx/config.example.json",
+      resolve: resolveNginxDeployments,
+      ssh: nginxSshTarget,
+    },
+    {
+      id: "nginx-waf",
+      root: join(clumpRoot, "..", "nginx-waf"),
+      example: "clumps/services/nginx-waf/config.example.json",
+      resolve: resolveNginxWafDeployments,
+      ssh: nginxWafSshTarget,
+    },
+  ];
+  for (const pkg of packages) {
+    if (skipPackages.includes(pkg.id)) continue;
+    const loaded = tryLoadClumpConfigFromClumpRoot(pkg.root, { exampleRel: pkg.example });
+    if (!loaded?.ok || !loaded.data) continue;
+    let deployments = [];
+    try {
+      deployments = pkg.resolve(loaded.data, {});
+    } catch {
+      continue;
+    }
+    for (const deployment of deployments) {
+      const configured = pkg.ssh(deployment);
+      hosts.push({
+        systemId: deployment.systemId,
+        packageId: pkg.id,
+        user: configured.user,
+        host: configured.host,
+      });
+    }
+  }
+  return hosts;
+}
+
+function loadDeployAcmeHosts(skipHosts = []) {
   const skipPackages = deploySkipAcmePackages();
   /** @type {{ label: string, exec: { run: Function } }[]} */
   const hosts = [];
@@ -523,6 +574,7 @@ function loadDeployAcmeHosts() {
     }
     rows.push({ id: pkg.id, loaded: true, hostCount: deployments.length });
     for (const deployment of deployments) {
+      if (skipHosts.includes(deployment.systemId)) continue;
       const configured = pkg.ssh(deployment);
       const effective = resolveBindSshUser(configured.user, configured.host);
       hosts.push({
@@ -548,6 +600,18 @@ async function assertDeploySafeBeforeChanges(deployments, global, flags) {
   const destroyExisting = flagGet(flags, "destroy-existing") !== undefined;
   const allowUnreachableDestroy = flagGet(flags, "allow-unreachable-destroy") !== undefined;
   const skipProvision = flagGet(flags, "skip-provision") !== undefined;
+  const skipHostArgv = parseSkipAcmeHostArgv(process.argv.slice(2));
+  if (skipHostArgv.errors.length) throw new Error(skipHostArgv.errors.join("; "));
+  deploySkippedAcmeHosts = [];
+  if (skipHostArgv.ids.length) {
+    const declared = listDeclaredDeployAcmeHosts(deploySkipAcmePackages());
+    const matched = matchSkipAcmeHosts(skipHostArgv.ids, declared);
+    if (!matched.ok) throw new Error(matched.errors.join("; "));
+    assertSkippedAcmeHostsAreOff(matched.matched);
+    deploySkippedAcmeHosts = matched.matched.map((host) => host.systemId);
+    errout.write(`[hdc] ${target} ${verb}: skipped ACME host ${deploySkippedAcmeHosts.join(", ")}\n`);
+    errout.write(`[hdc] ${target} ${verb}: ${SKIPPED_ACME_HOST_WARNING}\n`);
+  }
   /** @type {{ label: string, exec: { run: Function } }[]} */
   const live = [];
   for (const deployment of deployments) {
@@ -604,7 +668,7 @@ async function assertDeploySafeBeforeChanges(deployments, global, flags) {
     deployAcmeCanonical = true;
     return;
   }
-  const acme = loadDeployAcmeHosts();
+  const acme = loadDeployAcmeHosts(deploySkippedAcmeHosts);
   if (acme.problems.length || !acme.hosts.length) {
     const detail = acme.problems.length ? acme.problems.join("; ") : "no ACME hosts were found";
     throw new Error(`live hdc-bind-xfer-next is present and ACME files could not be checked: ${detail}`);
@@ -705,7 +769,7 @@ async function main() {
   }
 
   const ok = results.every((r) => r.ok);
-  const payload = { ok, target, verb, count: results.length, results };
+  const payload = { ok, target, verb, count: results.length, results, skipped_acme_hosts: deploySkippedAcmeHosts };
   runOperationReportTail({
     clumpRoot,
     repoRoot: root,
