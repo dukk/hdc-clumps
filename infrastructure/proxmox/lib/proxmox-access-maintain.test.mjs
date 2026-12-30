@@ -134,6 +134,84 @@ describe("access planning", () => {
     expect(plan.commands.join("\n")).not.toMatch(/acl delete|PVEAuditor|Administrator/);
   });
 
+  function aclSpec(path, role) {
+    return accessSpecFromConfig({
+      provision: {
+        access: {
+          roles: [],
+          users: [{ userid: "squeaky@pve", manage_user: false }],
+          acls: [{ path, userid: "squeaky@pve", role, propagate: true }],
+        },
+      },
+    });
+  }
+
+  it("refuses Administrator on /vms/100", () => {
+    const plan = planAccessChanges(
+      aclSpec("/vms/100", "Administrator"),
+      liveBase({
+        roles: [{ roleid: "Administrator", privs: "Permissions.Modify,Sys.Modify,VM.Audit", special: 1 }],
+      }),
+    );
+    expect(plan.ok).toBe(false);
+    expect(plan.commands).toEqual([]);
+    expect(plan.errors.join("\n")).toMatch(/Administrator/);
+    expect(plan.errors.join("\n")).toMatch(/Permissions\.Modify|Sys\.Modify/);
+  });
+
+  it("refuses PVEAdmin on /nodes/x", () => {
+    const plan = planAccessChanges(
+      aclSpec("/nodes/x", "PVEAdmin"),
+      liveBase({
+        roles: [{ roleid: "PVEAdmin", privs: "Sys.Audit,Sys.Console,VM.Audit", special: 1 }],
+      }),
+    );
+    expect(plan.ok).toBe(false);
+    expect(plan.commands).toEqual([]);
+    expect(plan.errors.join("\n")).toMatch(/PVEAdmin/);
+    expect(plan.errors.join("\n")).toMatch(/Sys\.Audit/);
+  });
+
+  it("refuses a live custom role that has Sys.Modify", () => {
+    const plan = planAccessChanges(
+      aclSpec("/vms/100", "LabAdmin"),
+      liveBase({
+        roles: [{ roleid: "LabAdmin", privs: "VM.Audit,Sys.Modify", special: 0 }],
+      }),
+    );
+    expect(plan.ok).toBe(false);
+    expect(plan.commands).toEqual([]);
+    expect(plan.errors.join("\n")).toMatch(/LabAdmin/);
+    expect(plan.errors.join("\n")).toMatch(/Sys\.Modify/);
+  });
+
+  it("allows PVEVMUser", () => {
+    const plan = planAccessChanges(
+      aclSpec("/vms/100", "PVEVMUser"),
+      liveBase({
+        roles: [
+          {
+            roleid: "PVEVMUser",
+            privs: "VM.Audit,VM.Backup,VM.Config.CDROM,VM.Console,VM.PowerMgmt",
+            special: 1,
+          },
+        ],
+      }),
+    );
+    expect(plan.ok).toBe(true);
+    expect(plan.commands).toEqual([
+      accessAclModifyCommand("/vms/100", "users", "squeaky@pve", "PVEVMUser", true),
+    ]);
+  });
+
+  it("refuses an ACL role that exists neither in config nor live", () => {
+    const plan = planAccessChanges(aclSpec("/vms/100", "NoSuchRole"), liveBase());
+    expect(plan.ok).toBe(false);
+    expect(plan.commands).toEqual([]);
+    expect(plan.errors.join("\n")).toMatch(/NoSuchRole/);
+    expect(plan.errors.join("\n")).toMatch(/neither in config nor/);
+  });
+
   it("refuses a bad ACL path", () => {
     const spec = accessSpecFromConfig({
       provision: {
@@ -311,10 +389,14 @@ process.exit(2);
 
   const ssh = `#!/usr/bin/env node
 import { spawnSync } from "node:child_process";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+const bin = dirname(fileURLToPath(import.meta.url));
 const remote = process.argv.at(-1) || "";
 const match = remote.match(/^bash -lc '(.*)'$/s);
-const script = match ? match[1].replace(/'\\\\''/g, "'") : remote;
-const result = spawnSync("bash", ["-lc", script], { encoding: "utf8", env: process.env });
+const inner = match ? match[1].replace(/'\\\\''/g, "'") : remote;
+const script = "export PATH=" + JSON.stringify(bin) + ":\\"$PATH\\"; " + inner;
+const result = spawnSync("bash", ["-c", script], { encoding: "utf8", env: process.env });
 process.stdout.write(result.stdout || "");
 process.stderr.write(result.stderr || "");
 process.exit(result.status ?? 1);
