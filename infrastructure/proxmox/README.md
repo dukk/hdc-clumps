@@ -13,7 +13,7 @@ HDC automation for Proxmox VE hypervisors: API provisioning (LXC/QEMU), host mai
 | Verb | Purpose |
 |------|---------|
 | `deploy` | Subcommands: create LXC, clone QEMU VM, list templates |
-| `maintain` | Host hygiene: templates, firewall, API token, service accounts, upgrades, scheduled backups, replication, HA, pvestatd drop-in, storage nodes, guest startup order, guest package tags, guest-agent report. `--only` limits the run to `ha`, `storage`, and/or `pvestatd` |
+| `maintain` | Host hygiene: templates, firewall, API token, service accounts, access roles and ACLs, upgrades, scheduled backups, replication, HA, pvestatd drop-in, storage nodes, guest startup order, guest package tags, guest-agent report. `--only` limits the run to `ha`, `storage`, `pvestatd`, and/or `access` |
 | `query` | Cluster/guest snapshot (JSON on stdout); `--import-hardware --yes` upserts `operations/inventory/systems/pve-*.json` with `hardware[]` (API + SSH; OEM MSDM/SLIC presence) |
 
 ```bash
@@ -112,7 +112,7 @@ Maintain `verify-templates` writes a report under `clumps/infrastructure/proxmox
 
 ## Scoped maintain (`--only`)
 
-`--only` takes a comma-separated list of `ha`, `storage`, and `pvestatd`. Every other maintain step is skipped (backups, firewall, Postfix, local-lvm growth, baseline, and the rest). Prune runs only for a selected scope, and only when `--no-prune` is absent. An unknown scope is an error. `--only` does not combine with `--thin-overmap`, `--backups`, `--migrate`, `--repair-console`, or `--regen-cloudinit`, or with `--skip-*` for a scope that is included.
+`--only` takes a comma-separated list of `ha`, `storage`, `pvestatd`, and `access`. Every other maintain step is skipped (backups, firewall, Postfix, local-lvm growth, baseline, and the rest). Prune runs only for a selected scope, and only when `--no-prune` is absent. An unknown scope is an error. `--only` does not combine with `--thin-overmap`, `--backups`, `--migrate`, `--repair-console`, or `--regen-cloudinit`, or with `--skip-*` for a scope that is included.
 
 Dry-run first:
 
@@ -125,6 +125,9 @@ hdc run infrastructure proxmox maintain -- --only storage
 
 hdc run infrastructure proxmox maintain -- --only pvestatd --dry-run
 hdc run infrastructure proxmox maintain -- --only pvestatd
+
+hdc run infrastructure proxmox maintain -- --only access --no-prune --dry-run
+hdc run infrastructure proxmox maintain -- --only access --no-prune
 ```
 
 | Scope | What it does |
@@ -132,8 +135,21 @@ hdc run infrastructure proxmox maintain -- --only pvestatd
 | `ha` | Ensures HA resources and PVE 9 node-affinity rules from config. With prune (the default), deletes hdc-managed HA resources whose sid is not in config, and deletes HA rules (PVE 9) or HA groups (older PVE) whose id is not in `provision.ha.groups`. `--only ha` still prunes when that desired list and the group map are both empty. Dry-run prints `would remove ha resource <sid>` and `would remove rule <id>` and does not delete. |
 | `storage` | Ensures the NAS storage ids from config (API) and sets `nodes` on `local-lvm-data` with `pvesm set`. Does not grow LVM, remove storage, or remove volumes. |
 | `pvestatd` | Installs the restart drop-in on each selected hypervisor, runs `systemctl daemon-reload` only when the file changed, and `systemctl start pvestatd` only when the unit is inactive or failed. A running pvestatd is not restarted. |
+| `access` | Ensures custom roles and additive ACLs from `provision.access` on one node per cluster. Does not create users, set passwords, change groups, or remove ACL entries. |
 
-A maintain run without `--only` still runs every existing step, and also the pvestatd drop-in and the `local-lvm-data` node restriction.
+A maintain run without `--only` still runs every existing step, and also the pvestatd drop-in, the `local-lvm-data` node restriction, and `provision.access` when that block is present.
+
+## Access roles and ACLs
+
+`provision.access` grants existing users a custom role on a path. The Lab Ops example creates `HDCVMOperator` with the PVE 9.0.2+ `PVEVMUser` privileges plus `VM.Snapshot` and `VM.Snapshot.Rollback`, and grants it on `/vms/100` to `squeaky@pve` with propagate true. That role can view, console, power, back up, and snapshot the guest. It does not include hardware privileges (`VM.Config.CPU`, `VM.Config.Memory`, `VM.Config.Disk`, `VM.Config.Network`, `VM.Config.HWType`, `VM.Config.Options`).
+
+Maintain reads `pveum role list`, `pveum user list`, and `pveum acl list` with `--output-format json`, then issues a command only when a role is missing or its privileges differ, or when the ACL entry is missing or has a different propagate flag. A second run prints `access: no changes.` Role writes reuse the same `pveum role add` / `pveum role modify -privs` commands as the API token step. ACL writes are `pveum acl modify <path> --users|--groups <id> --roles <role> --propagate 0|1`. Other ACL entries, including another role for the same user on the same path, stay in place.
+
+`manage_user` must be `false`. The step does not create a user, set a password, or change groups. If a referenced user is missing, it stops before any write. Built-in roles (`PVE*`, `Administrator`, `NoAccess`) are refused. Custom role privileges starting with `Permissions.`, `Sys.`, `Realm.`, `User.`, `Group.`, `Pool.Allocate`, or `Datastore.Allocate` are refused. Paths `/` and `/access` are refused. A `/vms/<id>` path whose VMID is absent from the cluster is a warning, and the ACL is still planned.
+
+The step runs once per cluster, on the first configured member, because `/etc/pve` is shared. `--dry-run` prints each planned `pveum` command and does not write. No API token or vault key is required for this step.
+
+Flags: `--skip-access`, `--only access`, `--dry-run`.
 
 ## Scheduled backups
 

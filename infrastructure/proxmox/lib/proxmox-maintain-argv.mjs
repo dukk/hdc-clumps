@@ -5,7 +5,7 @@
  */
 
 /** Scopes `--only` accepts. Anything else is an error. */
-export const MAINTAIN_ONLY_SCOPES = Object.freeze(["ha", "storage", "pvestatd"]);
+export const MAINTAIN_ONLY_SCOPES = Object.freeze(["ha", "storage", "pvestatd", "access"]);
 
 /** Flags that take a value. */
 export const MAINTAIN_VALUE_FLAGS = Object.freeze([
@@ -64,6 +64,7 @@ export const MAINTAIN_BOOLEAN_FLAGS = Object.freeze([
   "skip-mail-relay",
   "skip-templates",
   "skip-pvestatd",
+  "skip-access",
   "no-report",
   "no-discord-notify",
   "thin-overmap",
@@ -92,12 +93,13 @@ const SKIP_FLAG_FOR_SCOPE = Object.freeze({
   ha: "skip-ha",
   storage: "skip-storage",
   pvestatd: "skip-pvestatd",
+  access: "skip-access",
 });
 
 export const PROXMOX_MAINTAIN_USAGE =
   "hdc run infrastructure proxmox maintain -- " +
-  "[--dry-run] [--only ha|storage|pvestatd[,…]] [--no-prune] [--no-discord-notify] [--no-report] " +
-  "[--skip-ha] [--skip-storage] [--skip-pvestatd] [--skip-* …]";
+  "[--dry-run] [--only ha|storage|pvestatd|access[,…]] [--no-prune] [--no-discord-notify] [--no-report] " +
+  "[--skip-ha] [--skip-storage] [--skip-pvestatd] [--skip-access] [--skip-* …]";
 
 /**
  * @param {string} raw
@@ -109,7 +111,7 @@ export function parseOnlyScopes(raw) {
     .map((s) => s.trim())
     .filter(Boolean);
   if (!parts.length) {
-    return { ok: false, scopes: null, errors: ["--only needs a comma-separated scope list (ha, storage, pvestatd)"] };
+    return { ok: false, scopes: null, errors: ["--only needs a comma-separated scope list (ha, storage, pvestatd, access)"] };
   }
   /** @type {string[]} */
   const errors = [];
