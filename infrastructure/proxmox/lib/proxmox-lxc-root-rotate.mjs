@@ -837,6 +837,13 @@ export async function maybeRunLxcRootRotate(argv, clumpRoot, deps = {}) {
     requestedNode = target.node;
     hasExposedConfig = false;
     systemId = `ct-${vmid}`;
+    if (typeof deps.authorize !== "function") {
+      try {
+        hostId = resolveHostIdForNode(clumpRoot, target.node);
+      } catch (err) {
+        return fail(log, String(err?.message || err));
+      }
+    }
     const declared = configured.find((guest) => Number(guest.vmid) === vmid);
     if (declared) {
       return fail(log, `CT ${vmid} is declared by service config ${declared.systemId || declared.clump}; use --system-id`);
@@ -889,10 +896,18 @@ export async function maybeRunLxcRootRotate(argv, clumpRoot, deps = {}) {
   const guard = await readGuestGuards({ deps, auth, node: live.node, vmid, row: live.row, log, label: systemId });
   if (!guard.ok) return guard.result;
 
+  let sshHostId = hostId;
+  if (typeof deps.sshForNode !== "function") {
+    try {
+      sshHostId = resolveHostIdForNode(clumpRoot, live.node);
+    } catch (err) {
+      return fail(log, String(err?.message || err));
+    }
+  }
   const ssh =
     typeof deps.sshForNode === "function"
       ? deps.sshForNode(live.node)
-      : resolvePveSshForHost(clumpRoot, nodeHostId(clumpRoot, live.node, hostId));
+      : resolvePveSshForHost(clumpRoot, sshHostId);
 
   if (dryRun && !guard.running) {
     return stoppedDryRun({
@@ -1470,24 +1485,43 @@ async function stoppedDryRun(opts) {
 }
 
 /**
- * @param {string} clumpRoot
- * @param {string} liveNode
- * @param {string} fallbackHostId
+ * Node name for a configured host. A host with no pve_node uses its id, same as proxmox-config.
+ * @param {Record<string, unknown>} host
  */
-function nodeHostId(clumpRoot, liveNode, fallbackHostId) {
-  try {
-    const loaded = loadProxmoxPackageConfig(clumpRoot);
-    const clusters = Array.isArray(loaded.data?.clusters) ? loaded.data.clusters : [];
-    for (const cl of clusters) {
-      if (!isObject(cl) || !Array.isArray(cl.hosts)) continue;
-      for (const h of cl.hosts) {
-        if (isObject(h) && String(h.pve_node ?? h.node ?? "") === liveNode && typeof h.id === "string") return h.id;
-      }
+function configuredNodeName(host) {
+  const pveNode = typeof host.pve_node === "string" ? host.pve_node.trim() : "";
+  if (pveNode) return pveNode;
+  const node = typeof host.node === "string" ? host.node.trim() : "";
+  if (node) return node;
+  return typeof host.id === "string" ? host.id.trim() : "";
+}
+
+/**
+ * Resolve the config host id for a Proxmox node name. Refuses an unknown or ambiguous node.
+ * A single matching host is returned even when it is marked down, so authorize can report that.
+ * @param {string} clumpRoot
+ * @param {string} node
+ */
+export function resolveHostIdForNode(clumpRoot, node) {
+  const want = String(node ?? "").trim();
+  const loaded = loadProxmoxPackageConfig(clumpRoot);
+  const clusters = Array.isArray(loaded.data?.clusters) ? loaded.data.clusters : [];
+  /** @type {string[]} */
+  const matches = [];
+  for (const cl of clusters) {
+    if (!isObject(cl) || !Array.isArray(cl.hosts)) continue;
+    for (const host of cl.hosts) {
+      if (!isObject(host) || typeof host.id !== "string" || !host.id.trim()) continue;
+      if (configuredNodeName(host) === want) matches.push(host.id.trim());
     }
-  } catch {
-    // Fall back to the config host id only for SSH lookup after the live node is known.
   }
-  return fallbackHostId;
+  if (!want || matches.length === 0) {
+    throw new Error(`no configured Proxmox host has node ${want || "(empty)"}`);
+  }
+  if (matches.length > 1) {
+    throw new Error(`node ${want} is ambiguous: ${matches.join(", ")}`);
+  }
+  return matches[0];
 }
 
 /**
