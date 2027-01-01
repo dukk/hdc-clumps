@@ -48,19 +48,27 @@ That example has no `folders` and no `must_change_password`. Both stay optional 
 "shares":[{"name":"rips","description":"ARM rips","nfs":[{"client":"192.0.2.70","access":"rw","squash":"root_squash","security":"sys"}]}]
 ```
 
-The public example uses `192.0.2.70`. The live ARM client belongs in hdc-private. NFS updates add or refresh only the listed clients and keep every other rule. Maintain creates `arm/raw`, `arm/transcode`, and `arm/completed` under `rips` when they are missing.
+The public example uses `192.0.2.70`. The live ARM client belongs in hdc-private. NFS updates add a listed client only when that client is absent. Every existing rule is kept unchanged, including a listed client whose live privilege differs. Maintain creates `arm/raw`, `arm/transcode`, and `arm/completed` under `rips` when they are missing.
 
-New users get the vault password. An existing user's password changes only with `--reset-password <name>`. The password is sent on SSH stdin into a mode-600 temp file, applied with `synouser --filesetpw`, and the file is deleted. It is never placed on a command line, in logs, or in dry-run output. The `--filesetpw` file layout is not in the official CLI guide; this package writes one tab-separated `username` and password line.
+Share access is `ro` or `rw`. `none` is rejected, so maintain never revokes a share permission. A change from `rw` to `ro` removes the write grant and then adds read-only.
 
-Users `admin`, `root`, and `guest` are refused. Adding anyone to `administrators` is refused. Maintain never deletes or disables a user, never deletes a share, and never changes a user who is not in `users[]`.
+New users get the vault password. An existing user's password changes only with `--reset-password <name>`. The password is sent on SSH stdin, as the SSH user, into a mode-700 temp directory. A later root command reads that file and calls `SYNO.Core.User` `set` with `password`. The directory is shredded afterward. The password is not placed on the SSH command line, in logs, or in dry-run output. The root helper on the NAS passes it to `synowebapi` as an API parameter, which is how `SYNO.Core.User` `set` accepts a password. `synouser --filesetpw` is not used: DSM help names the flag, and no source documents the file layout. A new user is created only after the NAS password step can run. If the password set fails after `synouser --add`, maintain stops and says to set the password in DSM or rerun with `--reset-password`.
 
-User home is turned on only when `user_home.enabled` is true. It is never turned off. `home: true` does not by itself enable the service.
+Users `admin`, `root`, and `guest` are refused. Adding anyone to `administrators` is refused. User names are compared with DSM without regard to case. Maintain never deletes or disables a user, never deletes a share, and never changes a user who is not in `users[]`.
 
-`password_policy.force_change_after_admin_reset` is applied only when that field is set. Justin has not approved turning it on. When the field is absent, the policy is left unchanged. DSM documents this as a global Advanced setting, not a per-user `synouser` flag.
+`home: true` turns user home on when it is off. The location is `user_home.location` when set, otherwise the volume that hosts the `Media` share. Dry-run prints that location. User home is never turned off. `user_home.enabled` can also turn the service on.
 
-Share permission and folder ACLs are both checked by DSM. A read-only share permission does not reliably allow writes just because a subfolder has a write ACE. Dylan's example grants `rw` on `Media`. A folder write ACE is for a path inside a share the user can already write.
+`password_policy.force_change_after_admin_reset` is applied only when that field is set. Justin has not approved turning it on. When the field is absent, the policy is left unchanged. DSM documents this as a global Advanced setting. `must_change_password` is logged and not applied per user, because no per-user DSM flag was found.
 
-CLI notes: the Synology CLI Administrator Guide documents `synouser --add`, `synogroup --member` (the member list is replaced, so this package reads members and writes the union), and `synoshare --setuser`. DSM 7 `synouser --modify` takes name, description, expired, and email, and does not take a password. NFS rules on DSM 7.2+ use `SYNO.Core.FileServ.NFS.SharePrivilege` load/save; save replaces the rule list, so the package loads, merges, and saves.
+Share permission and folder ACLs are both checked by DSM. A read-only share permission does not reliably allow writes just because a subfolder has a write ACE. Dylan's example grants `rw` on `Media`. A folder write ACE is for a path inside a share the user can already write. If the path already has a deny ACE for that user, maintain skips the allow ACE and warns.
+
+API notes:
+
+- `SYNO.Core.Group` `list` does not return members. Members are read with `SYNO.Core.Group.Member` `list` (`group`, `ingroup=true`, `data.users[].name`). A missing or empty member list stops the group change. The user is added with `SYNO.Core.Group.Member` `change` and `add_member`, which does not replace the other members. `synogroup --member` replaces the list and is not used.
+- `SYNO.Core.Share.Permission` uses `list`. The response is `data.items[]` with `is_writable`, `is_readonly`, and `is_deny`.
+- NFS load returns `rule`. Save sends `rule=` and replaces the rule set, so maintain loads, adds missing clients, and saves the union.
+- `SYNO.Core.User.Home` `set` needs `enable` and `location` as a volume name such as `volume1`. String parameters are JSON-quoted for `synowebapi`.
+- The Synology CLI Administrator Guide documents `synouser --add` and `synoshare --setuser`. `synoshare --setuser` with `=` replaces the whole list and is not used. DSM 7 `synouser --modify` takes name, description, expired, and email, and does not take a password.
 
 ## Docker / Container Manager
 

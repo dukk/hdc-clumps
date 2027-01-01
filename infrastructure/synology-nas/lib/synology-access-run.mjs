@@ -1,13 +1,19 @@
 import {
   buildCollectScript,
+  findUser,
+  homeLocationName,
   normalizeShares,
   normalizeUsers,
   parseCollectOutput,
   passwordApplyScript,
+  passwordCleanupCommand,
+  passwordPreflightScript,
   passwordWriteScript,
   planShare,
   planUser,
   redactSecrets,
+  sameUserName,
+  userHomeEnableCommand,
   volumeFromSharePath,
 } from "./synology-users-shares.mjs";
 import { synologyRemoteExec, synologyRemoteExecStdin } from "./synology-ssh.mjs";
@@ -46,20 +52,71 @@ function collectState(opts, script) {
 }
 
 /**
+ * @param {ReturnType<typeof accessConfigFromDeployment>} cfg
+ * @param {ReturnType<typeof parseCollectOutput>} state
+ */
+function homeEnableNeeded(cfg, state) {
+  if (state.userHomeEnabled) return false;
+  if (cfg.userHome?.enabled === true) return true;
+  return cfg.users.some((user) => user.home);
+}
+
+/**
+ * @param {ReturnType<typeof accessConfigFromDeployment>} cfg
+ * @param {ReturnType<typeof parseCollectOutput>} state
+ */
+function resolveHomeLocation(cfg, state) {
+  const configured =
+    typeof cfg.userHome?.location === "string" && cfg.userHome.location.trim()
+      ? cfg.userHome.location.trim()
+      : "";
+  if (configured) {
+    return { location: homeLocationName(configured), source: "user_home.location", mediaPath: state.mediaPath || "" };
+  }
+  const mediaPath = state.mediaPath || "";
+  const volume = volumeFromSharePath(mediaPath);
+  if (!volume) {
+    throw new Error("user home is off and the Media share volume was not detected");
+  }
+  return { location: homeLocationName(volume), source: "Media share volume", mediaPath };
+}
+
+/**
  * @param {object} opts
  * @param {string} user
  * @param {string} password
+ * @param {{ created?: boolean }} [info]
  */
-function setUserPassword(opts, user, password) {
+function setUserPassword(opts, user, password, info = {}) {
   const written = synologyRemoteExecStdin(opts.execOpts, passwordWriteScript(), password);
   if (written.status !== 0) {
     throw new Error(`password file write failed for ${user}`);
   }
-  const filePath = written.stdout.trim().split(/\r?\n/).filter(Boolean).pop() || "";
-  const applied = synologyRemoteExec(opts.execOpts, passwordApplyScript(user, filePath));
+  const dirPath = written.stdout.trim().split(/\r?\n/).filter(Boolean).pop() || "";
+  let applied;
+  try {
+    applied = synologyRemoteExec(opts.execOpts, passwordApplyScript(user, dirPath));
+  } catch (e) {
+    try {
+      synologyRemoteExec(opts.execOpts, passwordCleanupCommand(dirPath));
+    } catch {
+      // The path check failed; nothing safe to delete.
+    }
+    throw e;
+  }
   if (applied.status !== 0) {
-    synologyRemoteExec(opts.execOpts, `rm -f '${filePath.replace(/'/g, "")}'`);
-    throw new Error(`password apply failed for ${user}`);
+    try {
+      synologyRemoteExec(opts.execOpts, passwordCleanupCommand(dirPath));
+    } catch {
+      // Apply script trap also removes the directory.
+    }
+    const detail = redactSecrets((applied.stderr || applied.stdout || "").trim(), [password]);
+    if (info.created) {
+      throw new Error(
+        `password was not set for new user ${user}. The account exists and may have an empty password. Set the password in DSM for ${user}, or rerun maintain --only users --reset-password ${user}. ${detail}`.trim(),
+      );
+    }
+    throw new Error(`password apply failed for ${user}: ${detail}`.trim());
   }
 }
 
@@ -72,7 +129,7 @@ export async function runSynologyUsersMaintain(opts) {
   if (!cfg.users.length) {
     throw new Error(`${deployment.systemId}: users[] is empty`);
   }
-  if (resetPassword && !cfg.users.some((u) => u.name === resetPassword)) {
+  if (resetPassword && !cfg.users.some((u) => sameUserName(u.name, resetPassword))) {
     throw new Error(`--reset-password ${resetPassword} is not a configured user`);
   }
 
@@ -91,17 +148,16 @@ export async function runSynologyUsersMaintain(opts) {
 
   /** @type {string[]} */
   const notes = [];
-  if (cfg.userHome?.enabled === true && !state.userHomeEnabled) {
-    const location =
-      typeof cfg.userHome.location === "string" && cfg.userHome.location.trim()
-        ? cfg.userHome.location.trim().replace(/^\//, "")
-        : "";
-    if (!location) {
-      throw new Error("user_home.enabled requires user_home.location such as volume1");
-    }
-    notes.push(`enable user home on ${location}`);
-  } else if (cfg.users.some((u) => u.home) && !state.userHomeEnabled && cfg.userHome?.enabled !== true) {
-    notes.push("home:true is set, but user home stays off unless user_home.enabled is true");
+  let homePlan = null;
+  if (homeEnableNeeded(cfg, state)) {
+    homePlan = resolveHomeLocation(cfg, state);
+    notes.push(
+      `enable user home on ${homePlan.location} (${homePlan.source}${homePlan.mediaPath ? `; Media path ${homePlan.mediaPath}` : ""})`,
+    );
+    say(
+      log,
+      `${deployment.systemId}: user home location ${homePlan.location} from ${homePlan.source}${homePlan.mediaPath ? `; detected Media share path ${homePlan.mediaPath}` : ""}`,
+    );
   }
 
   if (cfg.passwordPolicy && typeof cfg.passwordPolicy.force_change_after_admin_reset === "boolean") {
@@ -129,26 +185,64 @@ export async function runSynologyUsersMaintain(opts) {
 
   for (const note of notes) say(log, `${deployment.systemId}: ${note}`);
   for (const plan of plans) {
-    if (!plan.actions.length) {
+    const pending = plan.actions.filter((a) => a.kind !== "acl-skip");
+    if (!pending.length && !plan.actions.length) {
       say(log, `${deployment.systemId}: ${plan.user} already matches config`);
-      continue;
     }
     for (const action of plan.actions) {
+      if (action.kind === "acl-skip") {
+        say(log, `${deployment.systemId}: WARN ${action.detail}`);
+        continue;
+      }
       say(log, `${deployment.systemId}: ${dryRun ? "dry-run " : ""}${action.detail}`);
       say(log, `${deployment.systemId}: ${dryRun ? "would run" : "run"}: ${action.command}`);
     }
   }
-
-  if (dryRun) {
-    return { ok: true, dry_run: true, changed: plans.some((p) => p.actions.length) || notes.some((n) => n.startsWith("enable") || n.startsWith("set password")), notes, plans };
+  if (homePlan) {
+    const cmd = userHomeEnableCommand(homePlan.location);
+    say(log, `${deployment.systemId}: ${dryRun ? "dry-run enable" : "enable"} user home on ${homePlan.location}`);
+    say(log, `${deployment.systemId}: ${dryRun ? "would run" : "run"}: ${cmd}`);
   }
 
-  if (cfg.userHome?.enabled === true && !state.userHomeEnabled) {
-    const location = String(cfg.userHome.location).trim().replace(/^\//, "");
-    const cmd = `/usr/syno/bin/synowebapi --exec api=SYNO.Core.User.Home method=set version=1 enable=true location=${JSON.stringify(JSON.stringify(location))} force=true`;
-    say(log, `${deployment.systemId}: enabling user home on ${location}`);
+  if (dryRun) {
+    return {
+      ok: true,
+      dry_run: true,
+      changed: plans.some((p) => p.actions.some((a) => a.kind !== "acl-skip")) || Boolean(homePlan) || notes.some((n) => n.startsWith("set password")),
+      notes,
+      plans,
+      user_home_location: homePlan?.location || null,
+    };
+  }
+
+  const needsAnyPassword = plans.some((p) => p.actions.some((a) => a.kind === "set-password"));
+  if (needsAnyPassword) {
+    const preflight = synologyRemoteExec(opts.execOpts, passwordPreflightScript());
+    if (preflight.status !== 0) {
+      throw new Error(
+        `password step cannot run on the NAS (synowebapi and python3 are required); no user was created: ${(preflight.stderr || preflight.stdout).trim()}`,
+      );
+    }
+  }
+
+  if (homePlan) {
+    const cmd = userHomeEnableCommand(homePlan.location);
+    say(log, `${deployment.systemId}: enabling user home on ${homePlan.location}`);
     const r = synologyRemoteExec(opts.execOpts, cmd);
-    if (r.status !== 0) throw new Error(`user home enable failed: ${(r.stderr || r.stdout).trim()}`);
+    const body = `${r.stdout || ""}\n${r.stderr || ""}`;
+    if (r.status !== 0 || !/"success"\s*:\s*true/.test(body)) {
+      throw new Error(`user home enable failed: ${body.trim()}`);
+    }
+    let enabled = false;
+    for (let i = 0; i < 15; i++) {
+      const home = collectState(opts, buildCollectScript({}));
+      if (home.userHomeEnabled) {
+        enabled = true;
+        break;
+      }
+      synologyRemoteExec(opts.execOpts, "sleep 2");
+    }
+    if (!enabled) throw new Error("user home enable did not turn the service on");
   }
 
   if (cfg.passwordPolicy && typeof cfg.passwordPolicy.force_change_after_admin_reset === "boolean") {
@@ -165,33 +259,48 @@ export async function runSynologyUsersMaintain(opts) {
   const secrets = [];
   for (const user of cfg.users) {
     const plan = plans.find((p) => p.user === user.name);
+    const needsPassword = plan?.actions.some((a) => a.kind === "set-password");
+    const creating = plan?.actions.some((a) => a.kind === "create-user");
+    let password = "";
+    if (needsPassword) {
+      password = String((await vault.getSecret(user.passwordVaultKey, { optional: true })) ?? "");
+      if (!password) {
+        throw new Error(
+          creating
+            ? `vault key ${user.passwordVaultKey} is empty; user ${user.name} was not created`
+            : `vault key ${user.passwordVaultKey} is empty`,
+        );
+      }
+      secrets.push(password);
+    }
     for (const action of plan?.actions ?? []) {
-      if (action.kind === "set-password") continue;
+      if (action.kind === "set-password" || action.kind === "acl-skip") continue;
       const r = synologyRemoteExec(opts.execOpts, action.command);
       if (r.status !== 0) {
         throw new Error(`${action.detail} failed: ${redactSecrets((r.stderr || r.stdout).trim(), secrets)}`);
       }
     }
-    const needsPassword = plan?.actions.some((a) => a.kind === "set-password");
     if (needsPassword) {
-      const password = String((await vault.getSecret(user.passwordVaultKey, { optional: true })) ?? "");
-      if (!password) throw new Error(`vault key ${user.passwordVaultKey} is empty`);
-      secrets.push(password);
       say(log, `${deployment.systemId}: setting password for ${user.name} from vault ${user.passwordVaultKey}`);
-      setUserPassword(opts, user.name, password);
+      setUserPassword(opts, findUser(state, user.name)?.name || user.name, password, { created: Boolean(creating) });
     }
   }
 
   const after = collectState(opts, buildCollectScript({ shareNames, aclPaths, groupNames }));
   const remaining = cfg.users.flatMap((user) =>
-    planUser(user, after, { resetPassword: undefined }).filter((a) => a.kind !== "set-password"),
+    planUser(user, after, { resetPassword: undefined }).filter((a) => a.kind !== "set-password" && a.kind !== "acl-skip"),
   );
+  const homeStillOff = homeEnableNeeded(cfg, after);
   return {
-    ok: remaining.length === 0,
+    ok: remaining.length === 0 && !homeStillOff,
     dry_run: false,
-    changed: plans.some((p) => p.actions.length),
-    remaining: remaining.map((a) => a.detail),
+    changed: plans.some((p) => p.actions.some((a) => a.kind !== "acl-skip")) || Boolean(homePlan),
+    remaining: [
+      ...remaining.map((a) => a.detail),
+      ...(homeStillOff ? ["user home is still off"] : []),
+    ],
     notes,
+    user_home_location: homePlan?.location || null,
   };
 }
 
@@ -271,7 +380,7 @@ export async function runSynologySharesMaintain(opts) {
       if (r.status !== 0 && action.kind === "create-share") {
         say(log, `${deployment.systemId}: synoshare --add failed; trying SYNO.Core.Share create`);
         const share = cfg.shares.find((s) => s.name === plan.share);
-        const fallback = `/usr/syno/bin/synowebapi --exec api=SYNO.Core.Share method=create version=1 name=${JSON.stringify(JSON.stringify(plan.share))} vol_path=${JSON.stringify(JSON.stringify(plan.volume))} desc=${JSON.stringify(JSON.stringify(share?.description || plan.share))}`;
+        const fallback = `/usr/syno/bin/synowebapi --exec api=SYNO.Core.Share method=create version=1 name=${shellQuoteJson(plan.share)} vol_path=${shellQuoteJson(plan.volume)} desc=${shellQuoteJson(share?.description || plan.share)}`;
         r = synologyRemoteExec(opts.execOpts, fallback);
       }
       if (r.status !== 0) {
@@ -295,6 +404,13 @@ export async function runSynologySharesMaintain(opts) {
 }
 
 /**
+ * @param {string} value
+ */
+function shellQuoteJson(value) {
+  return `'${JSON.stringify(value).replace(/'/g, `'\\''`)}'`;
+}
+
+/**
  * @param {string} text
  */
 function parseMedia(text) {
@@ -308,16 +424,22 @@ function parseMedia(text) {
 export function querySynologyUsers(opts) {
   let state = collectState(opts, buildCollectScript({ shareNames: opts.shareNames ?? [] }));
   const shareNames = [...state.shares.keys()];
-  if (shareNames.length) {
-    state = collectState(opts, buildCollectScript({ shareNames }));
+  const groupNames = [...state.groups.keys()];
+  if (shareNames.length || groupNames.length) {
+    state = collectState(opts, buildCollectScript({ shareNames, groupNames }));
   }
   return {
     users: [...state.users.values()],
-    groups: [...state.groups.entries()].map(([name, members]) => ({ name, members })),
+    groups: [...state.groups.entries()].map(([name, group]) => ({
+      name,
+      members: group.readable ? group.members : null,
+    })),
     shares: [...state.shares.values()].map((share) => ({
       name: share.name,
       path: share.path,
-      permissions: [...share.permissions.entries()].map(([name, access]) => ({ name, access })),
+      permissions: share.permissionsReadable
+        ? [...share.permissions.entries()].map(([name, access]) => ({ name, access }))
+        : null,
     })),
     user_home_enabled: state.userHomeEnabled,
   };

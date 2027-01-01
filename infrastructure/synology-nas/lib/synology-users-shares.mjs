@@ -1,24 +1,39 @@
 /**
  * Synology DSM users and shares planning.
  *
- * CLI sources:
- * - Synology CLI Administrator Guide: synouser --add/--modify, synogroup --member
- *   (member list is replaced), synoshare --add/--setuser.
- * - DSM 7.1.1 synouser help: --enum, --get, --setpw, --filesetpw, --modify without a password.
- * - synoshare --get / --enum are widely used on DSM; the official PDF synopsis omits them.
- * - NFS on DSM 7.2+: SYNO.Core.FileServ.NFS.SharePrivilege load/save. save replaces the
- *   rule list, so this module loads, merges listed clients, and saves the union.
- * - Folder ACLs: synoacltool -get / -add. Allow ACE only.
- *
- * Password file layout for --filesetpw is not in the official guide. This code writes
- * one tab-separated line `username<TAB>password`. That layout is unverified on the NAS.
+ * Sources for the shapes this module reads and writes:
+ * - SYNO.Core.Group list does not return members. Members:
+ *   SYNO.Core.Group.Member list v1 group=<name> ingroup=true, data.users[].name
+ *   (N4S4/synology-api core_group.py; synology-nas-cli DSM-API-NOTES.md).
+ *   Add one member without replacing the list:
+ *   SYNO.Core.Group.Member change add_member=[...] remove_member=[]
+ *   (N4S4/synology-api core_group.py). synogroup --member replaces the list
+ *   (Synology CLI Administrator Guide) and is not used.
+ * - NFS: SYNO.Core.FileServ.NFS.SharePrivilege load returns data.rule;
+ *   save takes rule= and replaces the rule set
+ *   (SynologyOpenSource/synology-csi pkg/dsm/webapi/share.go).
+ * - Share permissions: SYNO.Core.Share.Permission method=list,
+ *   data.items[] with is_writable, is_readonly, is_deny
+ *   (synology-csi share.go; N4S4/synology-api core_share.py).
+ * - Passwords: synouser --filesetpw is named in DSM help, but no source
+ *   documents the file layout. Passwords are set with SYNO.Core.User set
+ *   password= (N4S4/synology-api core_user.py). As root, synowebapi --exec
+ *   can call SYNO.Core.User set (synology-nas-cli DSM-API-NOTES.md).
+ * - User home: SYNO.Core.User.Home set enable + location (volume name such
+ *   as volume1). requestFormat JSON, so string values are quoted
+ *   (iamjairo/SYNO-synology-dsm-api users.md).
+ * - CLI: synouser --add/--modify, synoshare --add/--setuser.
+ *   synoshare --setuser with "=" replaces the whole list and is not used.
+ * - must_change_password: Synology documents only the global Advanced
+ *   setting "Force password change after the administrator resets user
+ *   password". No per-user flag was found.
  */
 
 export const REFUSED_USER_NAMES = new Set(["admin", "root", "guest"]);
 export const REFUSED_GROUP_NAMES = new Set(["administrators"]);
 export const RIPS_SUBDIRS = ["arm/raw", "arm/transcode", "arm/completed"];
 
-const ACCESS_VALUES = new Set(["ro", "rw", "none"]);
+const ACCESS_VALUES = new Set(["ro", "rw"]);
 const SQUASH_VALUES = new Set(["no_mapping", "root_squash", "all_squash"]);
 
 /** @param {unknown} v */
@@ -27,10 +42,26 @@ function isObject(v) {
 }
 
 /**
+ * @param {string} a
+ * @param {string} b
+ */
+export function sameUserName(a, b) {
+  return String(a || "").trim().toLowerCase() === String(b || "").trim().toLowerCase();
+}
+
+/**
  * @param {string} s
  */
 export function shellQuote(s) {
   return `'${String(s).replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * JSON requestFormat value, then shell-quoted for the remote command.
+ * @param {unknown} value
+ */
+export function synoJsonArg(value) {
+  return shellQuote(JSON.stringify(value));
 }
 
 /**
@@ -96,6 +127,18 @@ export function volumeFromSharePath(sharePath) {
 }
 
 /**
+ * DSM user-home location is the volume name, such as volume1, without a slash.
+ * @param {string} volume
+ */
+export function homeLocationName(volume) {
+  const v = String(volume || "").trim().replace(/\/+$/, "");
+  if (!v) return "";
+  if (v.startsWith("/volume")) return v.slice(1);
+  if (v.startsWith("volume")) return v;
+  throw new Error(`user home location must look like volume1: ${JSON.stringify(volume)}`);
+}
+
+/**
  * @param {unknown} volume
  * @returns {string}
  */
@@ -140,7 +183,8 @@ export function normalizeNfsRule(rule) {
 }
 
 /**
- * Keep every existing rule. Add or refresh only listed clients.
+ * Keep every existing rule unchanged. Add a configured client only when it is absent.
+ * A listed client that already exists with a different privilege is left alone and reported.
  * @param {Record<string, unknown>[]} current
  * @param {ReturnType<typeof normalizeNfsRule>[]} desired
  */
@@ -148,37 +192,36 @@ export function mergeNfsRules(current, desired) {
   const merged = current.map((rule) => ({ ...rule }));
   /** @type {string[]} */
   const changes = [];
+  /** @type {string[]} */
+  const conflicts = [];
   for (const want of desired) {
     const idx = merged.findIndex((rule) => String(rule.client || "") === want.client);
-    const next = {
-      client: want.client,
-      privilege: want.access,
-      root_squash: nfsRootSquash(want.squash),
-      security_flavor: {
-        sys: true,
-        kerberos: false,
-        kerberos_integrity: false,
-        kerberos_privacy: false,
-      },
-      async: false,
-      insecure: false,
-      crossmnt: false,
-    };
     if (idx < 0) {
-      merged.push(next);
+      merged.push({
+        client: want.client,
+        privilege: want.access,
+        root_squash: nfsRootSquash(want.squash),
+        security_flavor: {
+          sys: true,
+          kerberos: false,
+          kerberos_integrity: false,
+          kerberos_privacy: false,
+        },
+        async: false,
+        insecure: false,
+        crossmnt: false,
+      });
       changes.push(`add nfs ${want.client} ${want.access}`);
       continue;
     }
     const cur = merged[idx];
-    const same =
-      String(cur.privilege || "") === next.privilege &&
-      String(cur.root_squash || "") === next.root_squash;
-    if (!same) {
-      merged[idx] = { ...cur, ...next };
-      changes.push(`refresh nfs ${want.client} ${want.access}`);
+    if (String(cur.privilege || "") !== want.access) {
+      conflicts.push(
+        `nfs client ${want.client} already exists with privilege ${JSON.stringify(cur.privilege)}; leaving the existing rule unchanged`,
+      );
     }
   }
-  return { rules: merged, changes };
+  return { rules: merged, changes, conflicts };
 }
 
 /**
@@ -188,6 +231,34 @@ export function mergeNfsRules(current, desired) {
 export function aclAce(user, access) {
   const perms = access === "rw" ? "rwxpdDaARWc" : "r-x---a-R-c";
   return `user:${user}:allow:${perms}:fd--`;
+}
+
+/**
+ * @param {string} aclText
+ * @param {string} user
+ */
+export function aclHasDeny(aclText, user) {
+  const want = String(user || "").trim().toLowerCase();
+  for (const line of String(aclText || "").split(/\r?\n/)) {
+    const m = line.match(/user:([^:]+):deny:/i);
+    if (m && m[1].trim().toLowerCase() === want) return true;
+  }
+  return false;
+}
+
+/**
+ * @param {string} aclText
+ * @param {string} user
+ * @param {"ro" | "rw"} access
+ */
+export function aclHasAllow(aclText, user, access) {
+  const ace = aclAce(user, access).toLowerCase();
+  const prefix = `user:${String(user).trim().toLowerCase()}:allow:`;
+  for (const line of String(aclText || "").split(/\r?\n/)) {
+    const lower = line.toLowerCase();
+    if (lower.includes(ace) || lower.includes(prefix)) return true;
+  }
+  return false;
 }
 
 /**
@@ -211,8 +282,11 @@ export function normalizeUsers(users) {
           const share = typeof s.share === "string" ? s.share.trim() : "";
           const access = typeof s.access === "string" ? s.access.trim() : "";
           if (!share) throw new Error(`users[${i}].shares[${j}] needs share`);
+          if (access === "none") {
+            throw new Error(`users[${i}].shares[${j}].access none is rejected; this tool never revokes access`);
+          }
           if (!ACCESS_VALUES.has(access)) {
-            throw new Error(`users[${i}].shares[${j}].access must be ro, rw, or none`);
+            throw new Error(`users[${i}].shares[${j}].access must be ro or rw`);
           }
           return { share, access };
         })
@@ -266,6 +340,28 @@ export function normalizeShares(shares) {
 }
 
 /**
+ * @param {ReturnType<typeof parseCollectOutput>} state
+ * @param {string} name
+ */
+export function findUser(state, name) {
+  for (const user of state.users.values()) {
+    if (sameUserName(user.name, name)) return user;
+  }
+  return null;
+}
+
+/**
+ * @param {Map<string, string>} permissions
+ * @param {string} name
+ */
+export function permissionFor(permissions, name) {
+  for (const [key, access] of permissions.entries()) {
+    if (sameUserName(key, name)) return access;
+  }
+  return "";
+}
+
+/**
  * @param {string} text
  */
 export function parseCollectOutput(text) {
@@ -298,7 +394,7 @@ export function parseCollectOutput(text) {
     }
   }
 
-  /** @type {Map<string, string[]>} */
+  /** @type {Map<string, { members: string[], readable: boolean, exists: boolean }>} */
   const groups = new Map();
   const groupRows = Array.isArray(groupsJson?.data?.groups)
     ? groupsJson.data.groups
@@ -307,20 +403,40 @@ export function parseCollectOutput(text) {
       : [];
   for (const row of groupRows) {
     if (!row || typeof row.name !== "string") continue;
-    const members = Array.isArray(row.users)
-      ? row.users.map(String)
-      : Array.isArray(row.members)
-        ? row.members.map(String)
-        : [];
-    groups.set(row.name, members);
+    // SYNO.Core.Group list does not return members. Ignore any members field.
+    groups.set(row.name, { members: [], readable: false, exists: true });
   }
   for (const [key, body] of sections) {
-    if (!key.startsWith("GROUP ")) continue;
-    const name = key.slice("GROUP ".length);
-    if (!groups.has(name)) groups.set(name, bracketNames(body));
+    if (key.startsWith("GROUP_MEMBERS ")) {
+      const name = key.slice("GROUP_MEMBERS ".length);
+      const existing = groups.get(name) || { members: [], readable: false, exists: false };
+      const parsed = parseJsonSection(body);
+      const rows = Array.isArray(parsed?.data?.users) ? parsed.data.users : null;
+      if (parsed && parsed.success !== false && rows) {
+        existing.members = rows
+          .map((row) => (row && typeof row.name === "string" ? row.name : ""))
+          .filter(Boolean);
+        existing.readable = true;
+        existing.exists = true;
+      }
+      groups.set(name, existing);
+    }
+    if (key.startsWith("GROUP ") && !key.startsWith("GROUP_MEMBERS ")) {
+      const name = key.slice("GROUP ".length);
+      const existing = groups.get(name) || { members: [], readable: false, exists: false };
+      if (!existing.readable) {
+        const members = bracketNames(body).filter((n) => n.toLowerCase() !== name.toLowerCase());
+        if (members.length) {
+          existing.members = members;
+          existing.readable = true;
+          existing.exists = true;
+        }
+      }
+      groups.set(name, existing);
+    }
   }
 
-  /** @type {Map<string, { name: string, path: string, permissions: Map<string, string> }>} */
+  /** @type {Map<string, { name: string, path: string, permissions: Map<string, string>, permissionsReadable: boolean }>} */
   const shares = new Map();
   const shareRows = Array.isArray(sharesJson?.data?.shares)
     ? sharesJson.data.shares
@@ -335,48 +451,55 @@ export function parseCollectOutput(text) {
         : typeof row.path === "string"
           ? row.path
           : "";
-    shares.set(row.name, { name: row.name, path, permissions: new Map() });
+    shares.set(row.name, { name: row.name, path, permissions: new Map(), permissionsReadable: false });
   }
   for (const [key, body] of sections) {
     if (key.startsWith("SHARE_GET ")) {
       const name = key.slice("SHARE_GET ".length);
       const path = parseSharePath(body) || "";
-      const existing = shares.get(name) || { name, path: "", permissions: new Map() };
+      const existing = shares.get(name) || {
+        name,
+        path: "",
+        permissions: new Map(),
+        permissionsReadable: false,
+      };
       if (path) existing.path = path;
       shares.set(name, existing);
     }
     if (key.startsWith("SHARE_PERMS ")) {
       const name = key.slice("SHARE_PERMS ".length);
-      const existing = shares.get(name) || { name, path: "", permissions: new Map() };
+      const existing = shares.get(name) || {
+        name,
+        path: "",
+        permissions: new Map(),
+        permissionsReadable: false,
+      };
       const parsed = parseJsonSection(body);
-      const rows = Array.isArray(parsed?.data?.permissions)
-        ? parsed.data.permissions
-        : Array.isArray(parsed?.permissions)
-          ? parsed.permissions
-          : [];
-      for (const row of rows) {
-        if (!row || row.is_group) continue;
-        const uname = typeof row.name === "string" ? row.name : "";
-        const perm = String(row.permission || row.access || "").toLowerCase();
-        if (!uname) continue;
-        existing.permissions.set(uname, perm === "rw" || perm === "write" ? "rw" : perm === "ro" || perm === "read" ? "ro" : "none");
+      const rows = Array.isArray(parsed?.data?.items) ? parsed.data.items : null;
+      const total = typeof parsed?.data?.total === "number" ? parsed.data.total : null;
+      if (parsed && parsed.success !== false && rows && (total == null || total <= rows.length)) {
+        existing.permissionsReadable = true;
+        for (const row of rows) {
+          if (!row || typeof row.name !== "string" || !row.name) continue;
+          existing.permissions.set(row.name, accessFromPermissionItem(row));
+        }
       }
       shares.set(name, existing);
     }
   }
 
-  /** @type {Map<string, Record<string, unknown>[]>} */
+  /** @type {Map<string, { rules: Record<string, unknown>[], readable: boolean }>} */
   const nfs = new Map();
   for (const [key, body] of sections) {
     if (!key.startsWith("NFS ")) continue;
     const name = key.slice("NFS ".length);
     const parsed = parseJsonSection(body);
-    const rules = Array.isArray(parsed?.data?.rules)
-      ? parsed.data.rules
-      : Array.isArray(parsed?.rules)
-        ? parsed.rules
-        : [];
-    nfs.set(name, rules.filter(isObject));
+    const data = parsed?.data && isObject(parsed.data) ? parsed.data : parsed;
+    const rules = Array.isArray(data?.rule) ? data.rule.filter(isObject) : null;
+    nfs.set(name, {
+      rules: rules || [],
+      readable: Boolean(parsed && parsed.success !== false && rules),
+    });
   }
 
   /** @type {Map<string, string>} */
@@ -409,6 +532,16 @@ export function parseCollectOutput(text) {
     forceChangeAfterAdminReset: forceChange,
     mediaPath: parseSharePath(sections.get("SHARE_GET Media") || "") || shares.get("Media")?.path || "",
   };
+}
+
+/**
+ * @param {Record<string, unknown>} row
+ */
+function accessFromPermissionItem(row) {
+  if (row.is_deny === true) return "deny";
+  if (row.is_writable === true) return "rw";
+  if (row.is_readonly === true) return "ro";
+  return "none";
 }
 
 /**
@@ -488,7 +621,7 @@ export function buildCollectScript(opts = {}) {
     "/usr/syno/sbin/synouser --enum local 2>/dev/null",
     'echo "END USERS_CLI"',
     'echo "BEGIN GROUPS_JSON"',
-    `/usr/syno/bin/synowebapi --exec api=SYNO.Core.Group method=list version=1 additional=${shellQuote('["members"]')} 2>/dev/null`,
+    "/usr/syno/bin/synowebapi --exec api=SYNO.Core.Group method=list version=1 2>/dev/null",
     'echo "END GROUPS_JSON"',
     'echo "BEGIN SHARES_JSON"',
     "/usr/syno/bin/synowebapi --exec api=SYNO.Core.Share method=list version=1 2>/dev/null",
@@ -509,16 +642,21 @@ export function buildCollectScript(opts = {}) {
     lines.push(`echo ${shellQuote(`END SHARE_GET ${name}`)}`);
     lines.push(`echo ${shellQuote(`BEGIN SHARE_PERMS ${name}`)}`);
     lines.push(
-      `/usr/syno/bin/synowebapi --exec api=SYNO.Core.Share.Permission method=get version=1 name=${shellQuote(JSON.stringify(name))} 2>/dev/null`,
+      `/usr/syno/bin/synowebapi --exec api=SYNO.Core.Share.Permission method=list version=1 name=${synoJsonArg(name)} user_group_type=${synoJsonArg("local_user")} offset=0 limit=1000 2>/dev/null`,
     );
     lines.push(`echo ${shellQuote(`END SHARE_PERMS ${name}`)}`);
     lines.push(`echo ${shellQuote(`BEGIN NFS ${name}`)}`);
     lines.push(
-      `/usr/syno/bin/synowebapi --exec api=SYNO.Core.FileServ.NFS.SharePrivilege method=load version=1 share_name=${shellQuote(JSON.stringify(name))} 2>/dev/null`,
+      `/usr/syno/bin/synowebapi --exec api=SYNO.Core.FileServ.NFS.SharePrivilege method=load version=1 share_name=${synoJsonArg(name)} 2>/dev/null`,
     );
     lines.push(`echo ${shellQuote(`END NFS ${name}`)}`);
   }
   for (const group of groupNames) {
+    lines.push(`echo ${shellQuote(`BEGIN GROUP_MEMBERS ${group}`)}`);
+    lines.push(
+      `/usr/syno/bin/synowebapi --exec api=SYNO.Core.Group.Member method=list version=1 group=${synoJsonArg(group)} ingroup=true 2>/dev/null`,
+    );
+    lines.push(`echo ${shellQuote(`END GROUP_MEMBERS ${group}`)}`);
     lines.push(`echo ${shellQuote(`BEGIN GROUP ${group}`)}`);
     lines.push(`/usr/syno/sbin/synogroup --get ${shellQuote(group)} 2>/dev/null`);
     lines.push(`echo ${shellQuote(`END GROUP ${group}`)}`);
@@ -537,45 +675,97 @@ export function buildCollectScript(opts = {}) {
 }
 
 /**
- * @param {string} user
+ * Confirm the NAS can set a password before a user is created.
+ */
+export function passwordPreflightScript() {
+  return [
+    "# HDC_SYNO_PW_PREFLIGHT",
+    "set -euo pipefail",
+    "test -x /usr/syno/bin/synowebapi",
+    "test -x /bin/python3",
+    "/bin/python3 -c 'import json,subprocess'",
+  ].join("\n");
+}
+
+/**
+ * Write the vault password as the SSH user. No sudo: stdin must not carry the sudo password.
  */
 export function passwordWriteScript() {
   return [
     "# HDC_SYNO_PW_WRITE",
     "set -euo pipefail",
     "umask 077",
-    "tmp=$(mktemp /tmp/hdc-syno-pw.XXXXXX)",
-    'chmod 600 "$tmp"',
-    'cat > "$tmp"',
-    'printf "%s\\n" "$tmp"',
+    "dir=$(mktemp -d /tmp/hdc-syno-pw.XXXXXX)",
+    'chmod 700 "$dir"',
+    'cat > "$dir/password"',
+    'chmod 600 "$dir/password"',
+    'printf "%s\\n" "$dir"',
   ].join("\n");
 }
 
 /**
- * Apply a password from a mode-600 file, then delete the file.
- * The password is not an argument.
- * @param {string} user
- * @param {string} filePath
+ * @param {string} dirPath
  */
-export function passwordApplyScript(user, filePath) {
-  refuseUserName(user);
-  if (!/^\/tmp\/hdc-syno-pw\.[A-Za-z0-9._-]+$/.test(filePath)) {
+export function assertPasswordDir(dirPath) {
+  if (!/^\/tmp\/hdc-syno-pw\.[A-Za-z0-9._-]+$/.test(dirPath)) {
     throw new Error("password temp path rejected");
   }
+  return dirPath;
+}
+
+/**
+ * Remove a password directory. The path is shell-quoted, not stripped.
+ * @param {string} dirPath
+ */
+export function passwordCleanupCommand(dirPath) {
+  assertPasswordDir(dirPath);
+  return `rm -rf ${shellQuote(dirPath)}`;
+}
+
+/**
+ * Set the password from the mode-600 file through SYNO.Core.User set, then shred the directory.
+ * The password is read on the NAS and is not an argument of this script.
+ * @param {string} user
+ * @param {string} dirPath
+ */
+export function passwordApplyScript(user, dirPath) {
+  refuseUserName(user);
+  assertPasswordDir(dirPath);
+  const py = [
+    "import json, subprocess, sys",
+    "user = sys.argv[1]",
+    "path = sys.argv[2]",
+    "pw = open(path, encoding='utf-8').read()",
+    "if pw.endswith('\\n'):",
+    "    pw = pw[:-1]",
+    "cmd = ['/usr/syno/bin/synowebapi', '--exec', 'api=SYNO.Core.User', 'method=set', 'version=1', 'name=' + json.dumps(user), 'password=' + json.dumps(pw)]",
+    "r = subprocess.run(cmd, capture_output=True, text=True)",
+    "out = (r.stdout or '') + (r.stderr or '')",
+    "ok = r.returncode == 0 and ('\"success\":true' in out.replace(' ', '') or '\"success\": true' in out)",
+    "sys.exit(0 if ok else 1)",
+  ].join("\n");
   return [
     "# HDC_SYNO_PW_APPLY",
     "set -euo pipefail",
-    `src=${shellQuote(filePath)}`,
-    "umask 077",
-    'line=$(mktemp /tmp/hdc-syno-pwline.XXXXXX)',
-    'chmod 600 "$line"',
-    "cleanup() { rm -f \"$src\" \"$line\"; }",
+    `dir=${shellQuote(dirPath)}`,
+    'src="$dir/password"',
+    "cleanup() {",
+    '  if command -v shred >/dev/null 2>&1; then shred -u "$src" >/dev/null 2>&1 || true; fi',
+    '  rm -rf "$dir"',
+    "}",
     "trap cleanup EXIT",
-    `printf '%s\\t' ${shellQuote(user)} > "$line"`,
-    'cat "$src" >> "$line"',
-    'printf "\\n" >> "$line"',
-    '/usr/syno/sbin/synouser --filesetpw "$line"',
+    'test -f "$src"',
+    `/bin/python3 -c ${shellQuote(py)} ${shellQuote(user)} "$src"`,
   ].join("\n");
+}
+
+/**
+ * @param {string} location volume name such as volume2
+ */
+export function userHomeEnableCommand(location) {
+  const loc = homeLocationName(location);
+  if (!loc) throw new Error("user home location is empty");
+  return `/usr/syno/bin/synowebapi --exec api=SYNO.Core.User.Home method=set version=1 enable=true location=${synoJsonArg(loc)} force=true`;
 }
 
 /**
@@ -586,7 +776,8 @@ export function passwordApplyScript(user, filePath) {
 export function planUser(user, state, opts = {}) {
   /** @type {{ kind: string, command: string, detail: string }[]} */
   const actions = [];
-  const current = state.users.get(user.name);
+  const current = findUser(state, user.name);
+  const dsmName = current?.name || user.name;
   if (!current) {
     actions.push({
       kind: "create-user",
@@ -595,7 +786,7 @@ export function planUser(user, state, opts = {}) {
     });
     actions.push({
       kind: "set-password",
-      command: `synouser --filesetpw <root-only temp file> for ${user.name}`,
+      command: `SYNO.Core.User set password from a root-only temp file for ${user.name}`,
       detail: `set password for new user ${user.name} from vault ${user.passwordVaultKey}`,
     });
   } else {
@@ -606,65 +797,84 @@ export function planUser(user, state, opts = {}) {
       const email = user.email || current.email || "";
       actions.push({
         kind: "modify-user",
-        command: `/usr/syno/sbin/synouser --modify ${shellQuote(user.name)} ${shellQuote(desc)} 0 ${shellQuote(email)}`,
-        detail: `update listed fields for ${user.name}`,
+        command: `/usr/syno/sbin/synouser --modify ${shellQuote(dsmName)} ${shellQuote(desc)} 0 ${shellQuote(email)}`,
+        detail: `update listed fields for ${dsmName}`,
       });
     }
-    if (opts.resetPassword && opts.resetPassword === user.name) {
+    if (opts.resetPassword && sameUserName(opts.resetPassword, user.name)) {
       actions.push({
         kind: "set-password",
-        command: `synouser --filesetpw <root-only temp file> for ${user.name}`,
-        detail: `reset password for ${user.name} from vault ${user.passwordVaultKey}`,
+        command: `SYNO.Core.User set password from a root-only temp file for ${dsmName}`,
+        detail: `reset password for ${dsmName} from vault ${user.passwordVaultKey}`,
       });
     }
   }
 
   for (const group of user.groups) {
-    const members = state.groups.get(group) || [];
-    if (!members.includes(user.name)) {
-      const next = [...members, user.name];
+    const live = state.groups.get(group);
+    if (!live || !live.exists) {
+      throw new Error(`group ${group} was not found; refusing to change membership`);
+    }
+    if (!live.readable) {
+      throw new Error(`could not read members of group ${group}; refusing to change membership`);
+    }
+    if (live.members.length === 0) {
+      throw new Error(`group ${group} exists but its member list parsed empty; refusing to change membership`);
+    }
+    if (!live.members.some((member) => sameUserName(member, user.name))) {
       actions.push({
         kind: "group-add",
-        command: `/usr/syno/sbin/synogroup --member ${shellQuote(group)} ${next.map(shellQuote).join(" ")}`,
-        detail: `add ${user.name} to ${group}; existing members kept`,
+        command: `/usr/syno/bin/synowebapi --exec api=SYNO.Core.Group.Member method=change version=1 group=${synoJsonArg(group)} add_member=${synoJsonArg([dsmName])} remove_member=${synoJsonArg([])}`,
+        detail: `add ${dsmName} to ${group}; existing members kept`,
       });
     }
   }
 
   for (const share of user.shares) {
-    const live = state.shares.get(share.share);
-    const have = live?.permissions.get(user.name) || "none";
-    if (have !== share.access) {
-      const level = share.access === "rw" ? "RW" : share.access === "ro" ? "RO" : "NA";
-      const cmds = [];
-      if (have === "rw") cmds.push(`/usr/syno/sbin/synoshare --setuser ${shellQuote(share.share)} RW - ${shellQuote(user.name)}`);
-      if (have === "ro") cmds.push(`/usr/syno/sbin/synoshare --setuser ${shellQuote(share.share)} RO - ${shellQuote(user.name)}`);
-      if (have === "none" && live?.permissions.has(user.name)) {
-        cmds.push(`/usr/syno/sbin/synoshare --setuser ${shellQuote(share.share)} NA - ${shellQuote(user.name)}`);
-      }
-      cmds.push(`/usr/syno/sbin/synoshare --setuser ${shellQuote(share.share)} ${level} + ${shellQuote(user.name)}`);
-      actions.push({
-        kind: "share-perm",
-        command: cmds.join(" && "),
-        detail: `share ${share.share} ${user.name} ${have} -> ${share.access}`,
-      });
+    const live = [...state.shares.values()].find((row) => row.name === share.share) || state.shares.get(share.share);
+    if (!live) {
+      throw new Error(`share ${share.share} was not found; refusing to change permissions`);
     }
+    if (!live.permissionsReadable) {
+      throw new Error(`could not read permissions for share ${share.share}; refusing to change them`);
+    }
+    const have = permissionFor(live.permissions, user.name) || "none";
+    if (have === share.access) continue;
+    const cmds = [];
+    if (have === "rw") {
+      cmds.push(`/usr/syno/sbin/synoshare --setuser ${shellQuote(share.share)} RW - ${shellQuote(dsmName)}`);
+    }
+    if (have === "ro") {
+      cmds.push(`/usr/syno/sbin/synoshare --setuser ${shellQuote(share.share)} RO - ${shellQuote(dsmName)}`);
+    }
+    if (have === "deny") {
+      cmds.push(`/usr/syno/sbin/synoshare --setuser ${shellQuote(share.share)} NA - ${shellQuote(dsmName)}`);
+    }
+    const level = share.access === "rw" ? "RW" : "RO";
+    cmds.push(`/usr/syno/sbin/synoshare --setuser ${shellQuote(share.share)} ${level} + ${shellQuote(dsmName)}`);
+    actions.push({
+      kind: "share-perm",
+      command: cmds.join(" && "),
+      detail: `share ${share.share} ${dsmName} ${have} -> ${share.access}`,
+    });
   }
 
   for (const folder of user.folders) {
-    const ace = aclAce(user.name, folder.access);
     const live = state.acls.get(folder.path) || "";
-    if (!live.includes(ace) && !live.includes(`user:${user.name}:allow:`)) {
+    if (aclHasDeny(live, user.name)) {
       actions.push({
-        kind: "acl-add",
-        command: `/usr/syno/bin/synoacltool -add ${shellQuote(folder.path)} ${shellQuote(ace)}`,
-        detail: `add allow ACE for ${user.name} on ${folder.path}`,
+        kind: "acl-skip",
+        command: "",
+        detail: `skip allow ACE for ${user.name} on ${folder.path}: a deny ACE for that user is already present`,
       });
-    } else if (!live.includes(ace)) {
+      continue;
+    }
+    if (!aclHasAllow(live, user.name, folder.access)) {
+      const ace = aclAce(dsmName, folder.access);
       actions.push({
         kind: "acl-add",
         command: `/usr/syno/bin/synoacltool -add ${shellQuote(folder.path)} ${shellQuote(ace)}`,
-        detail: `add allow ACE for ${user.name} on ${folder.path}; existing ACEs kept`,
+        detail: `add allow ACE for ${dsmName} on ${folder.path}`,
       });
     }
   }
@@ -699,14 +909,21 @@ export function planShare(share, state, detect = {}) {
     });
   }
   if (share.nfs.length) {
-    const current = state.nfs.get(share.name) || [];
+    const loaded = state.nfs.get(share.name);
+    if (live && (!loaded || !loaded.readable)) {
+      throw new Error(`could not read NFS rules for share ${share.name}; refusing to save NFS rules`);
+    }
+    const current = loaded?.rules || [];
     const merged = mergeNfsRules(current, share.nfs);
+    if (merged.conflicts.length) {
+      throw new Error(merged.conflicts.join("; "));
+    }
     if (merged.changes.length) {
       const payload = JSON.stringify(merged.rules);
       actions.push({
         kind: "nfs-merge",
-        command: `/usr/syno/bin/synowebapi --exec api=SYNO.Core.FileServ.NFS.SharePrivilege method=save version=1 share_name=${shellQuote(JSON.stringify(share.name))} rules=${shellQuote(payload)}`,
-        detail: `${merged.changes.join("; ")}; unlisted NFS rules kept`,
+        command: `/usr/syno/bin/synowebapi --exec api=SYNO.Core.FileServ.NFS.SharePrivilege method=save version=1 share_name=${synoJsonArg(share.name)} rule=${shellQuote(payload)}`,
+        detail: `${merged.changes.join("; ")}; existing NFS rules kept`,
       });
     }
   }
