@@ -20,7 +20,8 @@ export const OCTOPI_FLASH_USAGE = `Usage: octopi flash --disk <number> [--system
   --expected-model <s>    Override flash.expected_model
   --expected-size <bytes> Override flash.expected_size_bytes
   --dry-run               Print disk identity and the files that would be written. Secrets are redacted.
-  --yes                   Required for a live flash. The selected disk is erased.
+  --firstboot-only        Rewrite only the boot-partition files on an already-flashed card.
+  --yes                   Required for a live flash or a live first-boot rewrite.
   --help, -h              Show this help and exit
 Live flash is Windows only and requires an elevated shell.`;
 

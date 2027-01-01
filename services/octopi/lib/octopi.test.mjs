@@ -6,10 +6,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
-import { deployApiPlan, settingsPatch } from "./octopi-api.mjs";
+import { createOctoSession, deployApiPlan, settingsPatch } from "./octopi-api.mjs";
 import { normalizeDeployment, selectDeployment } from "./octopi-config.mjs";
 import { deployOctopi } from "./octopi-deploy.mjs";
-import { evaluateDisk, normalizeDisk } from "./octopi-disk.mjs";
+import { diskIdentityKey, diskSummary, evaluateDisk, normalizeDisk } from "./octopi-disk.mjs";
+import { opensslStatus } from "./octopi-flash.mjs";
 import { redactFirstBoot, renderFirstBoot } from "./octopi-firstboot.mjs";
 import { deploySshPlan, sshArgv } from "./octopi-ssh.mjs";
 import { readExistingSecret, resolveWifiSecrets, reuseOrCreateSecret } from "./octopi-vault.mjs";
@@ -108,6 +109,42 @@ describe("USB card reader identity", () => {
     expect(
       evaluateDisk(readerDisk({ Size: 300 * 1024 * 1024 * 1024 }), { ...expected, expectedSizeBytes: 300 * 1024 * 1024 * 1024 }, { systemDrive: "C" }).ok,
     ).toBe(false);
+  });
+
+  it("records removable media and refuses a non-removable non-USB disk", () => {
+    const usb = evaluateDisk(readerDisk({ IsRemovable: false, MediaType: "Fixed hard disk media" }), expected, { systemDrive: "C" });
+    expect(usb.ok).toBe(true);
+    expect(diskSummary(readerDisk({ IsRemovable: false, MediaType: "Fixed hard disk media" })).isRemovable).toBe(false);
+    const sd = evaluateDisk(
+      readerDisk({ BusType: "SD", IsRemovable: false, MediaType: "Fixed hard disk media" }),
+      expected,
+      { systemDrive: "C" },
+    );
+    expect(sd.ok).toBe(false);
+    expect(sd.reasons.join(" ")).toMatch(/not removable/);
+  });
+
+  it("refuses a system or OneDrive volume that has no drive letter", () => {
+    const system = evaluateDisk(
+      readerDisk({ volumes: [{ DriveLetter: "", FileSystemLabel: "System", Path: "C:\\", AccessPaths: ["C:\\"], IsSystem: true }] }),
+      expected,
+      { systemDrive: "C" },
+    );
+    expect(system.ok).toBe(false);
+    const oneDrive = evaluateDisk(
+      readerDisk({
+        volumes: [{ DriveLetter: "", FileSystemLabel: "Data", Path: "C:\\Users\\ops\\OneDrive", AccessPaths: ["C:\\Users\\ops\\OneDrive\\"] }],
+      }),
+      expected,
+      { systemDrive: "C", oneDrivePath: "C:\\Users\\ops\\OneDrive" },
+    );
+    expect(oneDrive.ok).toBe(false);
+  });
+
+  it("detects a disk identity change between checks", () => {
+    const first = readerDisk();
+    const second = readerDisk({ Size: 31200000001 });
+    expect(diskIdentityKey(first)).not.toBe(diskIdentityKey(second));
   });
 
   it("refuses a serial mismatch even when the model matches", () => {
@@ -244,6 +281,29 @@ describe("interfaces and host", () => {
     expect(deployment.wifi.pskVaultKey).toBe("HDC_UNIFI_SSID_EXAMPLE_A");
     expect(() => normalizeDeployment({ ...example, network: "wifi" })).toThrow(/interfaces replaces network/);
     expect(() => normalizeDeployment({ ...example, ip: "192.0.2.80" })).toThrow(/host is the SSH and API target/);
+    const named = normalizeDeployment({ ...example, dns_name: "octopi-mk3.example.invalid" });
+    expect(named.dnsName).toBe("octopi-mk3.example.invalid");
+    expect(named.host).toBe("192.0.2.80");
+    expect(() => normalizeDeployment({ ...example, dns_name: "not a host" })).toThrow(/FQDN/);
+    expect(() =>
+      normalizeDeployment({
+        ...example,
+        interfaces: [{ name: "wlan0", type: "wifi", wifi: { ssid: "example-iot", psk_vault_key: "HDC_UNIFI_SSID_EXAMPLE_A", country: "gb" } }],
+      }),
+    ).toThrow(/two-letter uppercase/);
+    expect(
+      normalizeDeployment({
+        ...example,
+        interfaces: [{ name: "wlan0", type: "wifi", wifi: { ssid: "example-iot", psk_vault_key: "HDC_UNIFI_SSID_EXAMPLE_A", country: "GB" } }],
+      }).wifi.country,
+    ).toBe("GB");
+    expect(() => normalizeDeployment({ ...example, ssh: { user: "octopi", key_path: "%USERPROFILE%\\.ssh\\id_ed25519" } })).toThrow(/\.pub/);
+    expect(() =>
+      normalizeDeployment({
+        ...example,
+        interfaces: [{ name: "wlan1", type: "wifi", wifi: { ssid: "example-iot", psk_vault_key: "HDC_UNIFI_SSID_EXAMPLE_A", country: "US" } }],
+      }),
+    ).toThrow(/wlan0/);
   });
 
   it("skips Wi-Fi when only ethernet is listed", async () => {
@@ -356,19 +416,24 @@ describe("admin password vault", () => {
         }
       },
     };
-    const reply = (status, payload) => ({
+    const reply = (status, payload, cookies = []) => ({
       ok: status >= 200 && status < 300,
       status,
+      headers: { getSetCookie: () => cookies, get: () => null },
       text: async () => (payload == null ? "" : JSON.stringify(payload)),
     });
     const fetchImpl = async (url, init = {}) => {
       events.push(`fetch:${String(url)}`);
       const body = typeof init.body === "string" ? init.body : "";
+      if (String(url) === "http://192.0.2.80/" || String(url) === "http://192.0.2.80") {
+        return reply(200, null, ["csrf_token_P80=csrf-test-token; Path=/"]);
+      }
       if (String(url).endsWith("/api/version")) return reply(200, { server: "2.0.3" });
       if (String(url).includes("/plugin/corewizard/acl")) {
         expect(events[0]).toBe("store:HDC_OCTOPI_MK3_ADMIN_PASSWORD");
         expect(storedPassword.length).toBeGreaterThan(16);
         expect(body).toContain(storedPassword);
+        expect(init.headers["X-CSRF-Token"]).toBe("csrf-test-token");
         return reply(204, null);
       }
       if (String(url).includes("/api/plugin/appkeys") && init.method === "POST") {
@@ -393,6 +458,97 @@ describe("admin password vault", () => {
     expect(events).toContain("store:HDC_OCTOPI_MK3_API_KEY");
     expect(logs.join("\n")).not.toContain("app-key-value");
     expect(JSON.stringify(result)).not.toContain("app-key-value");
+  });
+
+  it("sends the OctoPrint CSRF cookie back on the first-admin and app-key posts", async () => {
+    const session = createOctoSession("http://192.0.2.80", async (url, init = {}) => {
+      const method = String(init.method ?? "GET").toUpperCase();
+      if (String(url).endsWith("/") && method === "GET") {
+        return {
+          ok: true,
+          status: 200,
+          headers: { getSetCookie: () => ["session=abc; Path=/", "csrf_token_P80=csrf-test-token; Path=/"] },
+          text: async () => "<html></html>",
+        };
+      }
+      const token = init.headers?.["X-CSRF-Token"];
+      const cookie = init.headers?.Cookie || "";
+      if (method === "POST" && (token !== "csrf-test-token" || !cookie.includes("csrf_token_P80=csrf-test-token"))) {
+        return { ok: false, status: 400, headers: { getSetCookie: () => [] }, text: async () => "CSRF validation failed" };
+      }
+      return { ok: true, status: 204, headers: { getSetCookie: () => [] }, text: async () => "" };
+    });
+    await session.refresh();
+    const fetchImpl = session.wrap(async (url, init = {}) => {
+      const method = String(init.method ?? "GET").toUpperCase();
+      const token = init.headers?.["X-CSRF-Token"];
+      if (method === "POST" && token !== "csrf-test-token") {
+        return { ok: false, status: 400, text: async () => "CSRF validation failed" };
+      }
+      return { ok: true, status: 204, text: async () => "" };
+    });
+    const denied = await fetchImpl("http://192.0.2.80/plugin/corewizard/acl", { method: "POST", headers: {} });
+    expect(denied.status).toBe(204);
+    const bare = await session.wrap(async (_url, init = {}) => {
+      if (!init.headers?.["X-CSRF-Token"]) {
+        return { ok: false, status: 400, text: async () => "CSRF validation failed" };
+      }
+      return { ok: true, status: 200, text: async () => "" };
+    })("http://192.0.2.80/api/plugin/appkeys", { method: "POST" });
+    expect(bare.status).toBe(200);
+
+    const deployment = normalizeDeployment(example);
+    const vault = {
+      async getSecret() {
+        return "";
+      },
+      async setSecretConfirmed() {},
+    };
+    const seen = [];
+    const csrfFetch = async (url, init = {}) => {
+      const method = String(init.method ?? "GET").toUpperCase();
+      seen.push({ url: String(url), method, token: init.headers?.["X-CSRF-Token"] || "", cookie: init.headers?.Cookie || "" });
+      if (String(url) === "http://192.0.2.80/" && method === "GET") {
+        return {
+          ok: true,
+          status: 200,
+          headers: { getSetCookie: () => ["csrf_token_P80=csrf-test-token; Path=/"] },
+          text: async () => "",
+        };
+      }
+      if (method !== "GET" && init.headers?.["X-CSRF-Token"] !== "csrf-test-token") {
+        return { ok: false, status: 400, headers: { getSetCookie: () => [] }, text: async () => "CSRF validation failed" };
+      }
+      if (String(url).endsWith("/api/version")) {
+        return { ok: true, status: 200, headers: { getSetCookie: () => [] }, text: async () => JSON.stringify({ server: "2.0.3" }) };
+      }
+      if (String(url).includes("/plugin/corewizard/acl")) {
+        return { ok: true, status: 204, headers: { getSetCookie: () => [] }, text: async () => "" };
+      }
+      if (String(url).includes("/api/plugin/appkeys") && method === "POST") {
+        return { ok: true, status: 200, headers: { getSetCookie: () => [] }, text: async () => JSON.stringify({ api_key: "app-key-value" }) };
+      }
+      if (String(url).includes("/api/plugin/appkeys")) {
+        return { ok: false, status: 404, headers: { getSetCookie: () => [] }, text: async () => "" };
+      }
+      if (String(url).includes("/api/printerprofiles/") && method === "GET") {
+        return { ok: false, status: 404, headers: { getSetCookie: () => [] }, text: async () => "" };
+      }
+      return { ok: true, status: 200, headers: { getSetCookie: () => [] }, text: async () => "{}" };
+    };
+    const result = await deployOctopi({
+      deployment,
+      vault,
+      dryRun: false,
+      log: () => {},
+      fetchImpl: csrfFetch,
+    });
+    expect(result.ok).toBe(true);
+    const acl = seen.find((row) => row.url.includes("/plugin/corewizard/acl"));
+    const appkeys = seen.find((row) => row.url.includes("/api/plugin/appkeys") && row.method === "POST");
+    expect(acl?.token).toBe("csrf-test-token");
+    expect(acl?.cookie).toContain("csrf_token_P80=csrf-test-token");
+    expect(appkeys?.token).toBe("csrf-test-token");
   });
 });
 
@@ -476,6 +632,7 @@ describe("flash script refusals", () => {
           ...process.env,
           HDC_PRIVATE_ROOT: root,
           HDC_UNIFI_SSID_EXAMPLE_A: "existing-passphrase",
+          HDC_OCTOPI_MK3_PI_PASSWORD: "existing-pi-password",
         },
       },
     );
@@ -486,6 +643,55 @@ describe("flash script refusals", () => {
     expect(result.stdout).toContain("[redacted]");
     expect(result.stdout).toContain("wlan0");
     expect(result.stdout).toContain("eth0");
+    expect(result.stdout).toContain("openssl");
+    expect(result.stdout).toContain("HDC_OCTOPI_MK3_PI_PASSWORD");
+    expect(result.stdout).not.toContain("dry-run-password");
+    expect(result.stdout).not.toContain("existing-pi-password");
+    expect(result.stderr).not.toContain("existing-pi-password");
+    expect(opensslStatus().present).toBe(true);
+  });
+
+  it("dry-run firstboot-only keeps the disk checks and does not claim an image write", () => {
+    const root = mkdtempSync(join(tmpdir(), "hdc-octopi-"));
+    const dir = join(root, "clumps", "services", "octopi");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "config.json"), `${JSON.stringify({ schema_version: 1, deployments: [example] }, null, 2)}\n`);
+    const fixture = join(root, "disk.json");
+    writeFileSync(
+      fixture,
+      JSON.stringify({
+        Number: 1,
+        SerialNumber: "",
+        Size: 31200000000,
+        BusType: "USB",
+        FriendlyName: "NORELSYS 1081CS0",
+        Model: "NORELSYS 1081CS0",
+        IsBoot: false,
+        IsSystem: false,
+        IsRemovable: false,
+        MediaType: "Fixed hard disk media",
+        volumes: [{ DriveLetter: "D", FileSystemLabel: "boot" }],
+        systemDrive: "C",
+      }),
+    );
+    const result = spawnSync(
+      process.execPath,
+      ["--import", hooksUrl(), join(packageRoot, "flash", "run.mjs"), "--disk", "1", "--dry-run", "--firstboot-only", "--disk-json", fixture],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HDC_PRIVATE_ROOT: root,
+          HDC_UNIFI_SSID_EXAMPLE_A: "existing-passphrase",
+          HDC_OCTOPI_MK3_PI_PASSWORD: "existing-pi-password",
+        },
+      },
+    );
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("\"firstbootOnly\": true");
+    expect(result.stdout).toContain("\"isRemovable\": false");
+    expect(result.stderr).not.toContain("existing-passphrase");
+    expect(result.stdout).not.toContain("existing-pi-password");
   });
 
   it("uses the same entrypoint shape as deploy", () => {

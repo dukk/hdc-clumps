@@ -25,12 +25,18 @@ export function normalizeDisk(raw) {
     model: text(raw.model ?? raw.Model),
     isBoot: flag(raw.isBoot ?? raw.IsBoot),
     isSystem: flag(raw.isSystem ?? raw.IsSystem),
+    isRemovable: flag(raw.isRemovable ?? raw.IsRemovable),
+    mediaType: text(raw.mediaType ?? raw.MediaType),
     volumes: volumes.map((vol) => {
       const row = vol && typeof vol === "object" ? /** @type {Record<string, unknown>} */ (vol) : {};
+      const access = Array.isArray(row.accessPaths ?? row.AccessPaths) ? (row.accessPaths ?? row.AccessPaths) : [];
       return {
         driveLetter: text(row.driveLetter ?? row.DriveLetter).replace(":", "").toUpperCase(),
         label: text(row.label ?? row.FileSystemLabel),
         path: text(row.path ?? row.Path),
+        accessPaths: access.map((item) => text(item)).filter(Boolean),
+        isSystem: flag(row.isSystem ?? row.IsSystem),
+        isBoot: flag(row.isBoot ?? row.IsBoot),
       };
     }),
   };
@@ -50,21 +56,33 @@ export function evaluateDisk(disk, expected, env = {}) {
   if (bus !== "USB" && bus !== "SD") {
     reasons.push(`BusType ${disk.busType || "(empty)"} is not USB or SD`);
   }
+  if (bus !== "USB" && !disk.isRemovable) {
+    reasons.push("disk is not removable");
+  }
   if (disk.isBoot) reasons.push("disk is the boot disk");
   if (disk.isSystem) reasons.push("disk is the system disk");
   if (disk.size > MAX_FLASH_BYTES) reasons.push("disk is larger than 256 GB");
 
   const systemDrive = text(env.systemDrive).replace(":", "").toUpperCase() || "C";
   const oneDriveLetter = text(env.oneDriveLetter).replace(":", "").toUpperCase();
+  const oneDrivePath = text(env.oneDrivePath);
   for (const vol of disk.volumes) {
+    const paths = [vol.path, ...(vol.accessPaths || [])].filter(Boolean);
+    if (vol.isSystem) reasons.push("disk holds a system volume");
     if (vol.driveLetter && vol.driveLetter === systemDrive) {
       reasons.push(`disk holds the Windows volume ${vol.driveLetter}:`);
     }
     if (oneDriveLetter && vol.driveLetter === oneDriveLetter) {
       reasons.push(`disk holds the OneDrive volume ${vol.driveLetter}:`);
     }
-    if (/onedrive/i.test(vol.label) || /onedrive/i.test(vol.path)) {
+    if (/onedrive/i.test(vol.label) || paths.some((path) => /onedrive/i.test(path))) {
       reasons.push("disk holds a OneDrive volume");
+    }
+    if (oneDrivePath && paths.some((path) => path.toLowerCase().startsWith(oneDrivePath.toLowerCase()))) {
+      reasons.push("disk holds a OneDrive volume");
+    }
+    if (paths.some((path) => path.replace(/\\+$/, "").toUpperCase() === `${systemDrive}:`)) {
+      reasons.push(`disk holds the Windows volume ${systemDrive}:`);
     }
   }
 
@@ -128,9 +146,32 @@ export function diskSummary(disk) {
     model: disk.model,
     isBoot: disk.isBoot,
     isSystem: disk.isSystem,
+    isRemovable: disk.isRemovable,
+    mediaType: disk.mediaType,
     volumes: disk.volumes.map((vol) => ({
       driveLetter: vol.driveLetter,
       label: vol.label,
+      path: vol.path,
+      accessPaths: vol.accessPaths,
     })),
   };
+}
+
+/**
+ * Identity fields that must stay the same between the first check and the write.
+ * @param {ReturnType<typeof normalizeDisk>} disk
+ */
+export function diskIdentityKey(disk) {
+  return JSON.stringify({
+    number: disk.number,
+    serial: disk.serial,
+    size: disk.size,
+    busType: disk.busType,
+    friendlyName: disk.friendlyName,
+    model: disk.model,
+    isBoot: disk.isBoot,
+    isSystem: disk.isSystem,
+    isRemovable: disk.isRemovable,
+    volumes: disk.volumes,
+  });
 }

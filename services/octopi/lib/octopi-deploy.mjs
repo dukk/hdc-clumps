@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 
-import { apiUrl, basicAuthHeader, deployApiPlan, octoRequest, printerProfileBody, settingsPatch } from "./octopi-api.mjs";
+import { apiUrl, basicAuthHeader, createOctoSession, deployApiPlan, octoRequest, printerProfileBody, settingsPatch } from "./octopi-api.mjs";
 import { deploySshPlan, resolveKeyPaths, sshArgv } from "./octopi-ssh.mjs";
 import { reuseOrCreateSecret } from "./octopi-vault.mjs";
 
@@ -30,7 +30,9 @@ export function baseUrl(deployment) {
  */
 export async function deployOctopi(opts) {
   const { deployment, vault, log, dryRun } = opts;
-  const fetchImpl = opts.fetchImpl ?? fetch;
+  const rawFetch = opts.fetchImpl ?? fetch;
+  const session = createOctoSession(baseUrl(deployment), rawFetch);
+  const fetchImpl = session.wrap(rawFetch);
   const admin = await reuseOrCreateSecret(
     vault,
     deployment.octoprint.adminPasswordKey,
@@ -67,6 +69,8 @@ export async function deployOctopi(opts) {
 
   const version = await waitForVersion(base, fetchImpl, log);
   log(`OctoPrint ${version.server || version.text || "reachable"}`);
+  await session.refresh();
+  log("fetched OctoPrint CSRF cookie");
 
   if (existingKey) {
     const probe = await octoRequest({

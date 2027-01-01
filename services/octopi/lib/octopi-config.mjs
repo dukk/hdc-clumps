@@ -40,8 +40,14 @@ export function normalizeDeployment(row) {
   if (!systemId) throw new Error("deployment.system_id is required");
   if (!hostname) throw new Error("deployment.hostname is required");
   if (!host) throw new Error("deployment.host is required");
-  if (row.ip !== undefined || row.dns_name !== undefined) {
-    throw new Error("deployment.host is the SSH and API target; do not set ip or dns_name");
+  if (row.ip !== undefined) {
+    throw new Error("deployment.host is the SSH and API target; do not set ip");
+  }
+  const dnsName = str(row.dns_name);
+  if (row.dns_name !== undefined && row.dns_name !== null && row.dns_name !== "") {
+    if (!dnsName || !/^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))+$/.test(dnsName)) {
+      throw new Error("deployment.dns_name must be an FQDN");
+    }
   }
   if (row.network !== undefined || row.wifi !== undefined) {
     throw new Error("deployment.interfaces replaces network and wifi");
@@ -53,6 +59,9 @@ export function normalizeDeployment(row) {
   if (!user) throw new Error("deployment.ssh.user is required");
   if (!/^[a-z][a-z0-9-]*$/.test(user) || user === "root" || user.length > 32) {
     throw new Error("deployment.ssh.user must be a Raspberry Pi OS username: lowercase, start with a letter");
+  }
+  if (!keyPath.toLowerCase().endsWith(".pub")) {
+    throw new Error("deployment.ssh.key_path must end in .pub");
   }
 
   const interfaces = normalizeInterfaces(row.interfaces);
@@ -77,6 +86,7 @@ export function normalizeDeployment(row) {
     systemId,
     hostname,
     host,
+    dnsName,
     ssh: { user, keyPath },
     interfaces,
     wifi: wifiInterface ? wifiInterface.wifi : null,
@@ -93,6 +103,7 @@ export function normalizeDeployment(row) {
       expectedModel: str(flashIn.expected_model),
       expectedSizeBytes: numberOrNull(flashIn.expected_size_bytes),
       sizeToleranceBytes: numberOrNull(flashIn.size_tolerance_bytes) ?? DEFAULT_SIZE_TOLERANCE_BYTES,
+      piPasswordKey: str(flashIn.pi_password_vault_key) || "HDC_OCTOPI_MK3_PI_PASSWORD",
     },
     octoprint: {
       adminUser,
@@ -163,7 +174,7 @@ function normalizeInterfaces(value) {
     if (!ssid && !ssidVaultKey) throw new Error("wifi requires ssid or ssid_vault_key");
     if (ssid && ssidVaultKey) throw new Error("wifi accepts ssid or ssid_vault_key, not both");
     if (!pskVaultKey) throw new Error("wifi.psk_vault_key is required and must name an existing vault key");
-    if (country !== "US") throw new Error("wifi.country must be US");
+    if (!/^[A-Z]{2}$/.test(country)) throw new Error("wifi.country must be a two-letter uppercase country code");
     return {
       name,
       type,

@@ -35,6 +35,7 @@ log("flash the pinned OctoPi image and write first-boot files");
 async function main() {
   const flags = parseArgvFlags(process.argv.slice(2));
   const dryRun = flagGet(flags, "dry-run", "dry_run") !== undefined;
+  const firstbootOnly = flagGet(flags, "firstboot-only", "firstboot_only") !== undefined;
   const yes = flagGet(flags, "yes") !== undefined;
   const diskRaw = flagGet(flags, "disk");
   if (diskRaw === undefined) throw new Error("--disk <number> is required");
@@ -56,9 +57,9 @@ async function main() {
     diskFixture = JSON.parse(readFileSync(fixturePath, "utf8"));
   }
 
+  const vault = createPackageVaultAccess();
   let wifi = { ssid: "", psk: "" };
   if (deployment.wifi) {
-    const vault = createPackageVaultAccess();
     log(`reading existing vault keys ${deployment.wifi.ssidVaultKey || "(literal ssid)"} and ${deployment.wifi.pskVaultKey}`);
     wifi = await resolveWifiSecrets(deployment, vault);
   }
@@ -81,6 +82,8 @@ async function main() {
     wifi,
     sshPublicKey,
     diskFixture,
+    vault,
+    firstbootOnly,
   });
 
   if (!dryRun) {

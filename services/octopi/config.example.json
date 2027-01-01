@@ -5,6 +5,7 @@
       "system_id": "octopi-mk3",
       "hostname": "octopi-mk3",
       "host": "192.0.2.80",
+      "dns_name": "octopi-mk3.example.invalid",
       "ssh": {
         "user": "octopi",
         "key_path": "%USERPROFILE%\\.ssh\\id_ed25519.pub"
@@ -33,7 +34,8 @@
       "flash": {
         "expected_model": "NORELSYS 1081CS0",
         "expected_size_bytes": 31200000000,
-        "size_tolerance_bytes": 1000000000
+        "size_tolerance_bytes": 1000000000,
+        "pi_password_vault_key": "HDC_OCTOPI_MK3_PI_PASSWORD"
       },
       "octoprint": {
         "admin_user": "admin",

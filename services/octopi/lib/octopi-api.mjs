@@ -19,6 +19,72 @@ export function basicAuthHeader(user, password) {
 }
 
 /**
+ * @param {Headers | { get?: Function, getSetCookie?: Function } | undefined} headers
+ */
+function setCookieLines(headers) {
+  if (!headers) return [];
+  if (typeof headers.getSetCookie === "function") return headers.getSetCookie();
+  const single = typeof headers.get === "function" ? headers.get("set-cookie") : "";
+  return single ? [single] : [];
+}
+
+/**
+ * Session cookie jar for OctoPrint CSRF. GET / sets csrf_token_P<port>.
+ * @param {string} base
+ * @param {typeof fetch} [fetchImpl]
+ */
+export function createOctoSession(base, fetchImpl = fetch) {
+  /** @type {Map<string, string>} */
+  const cookies = new Map();
+  let csrf = "";
+
+  function absorb(response) {
+    for (const line of setCookieLines(response.headers)) {
+      const pair = String(line).split(";")[0];
+      const eq = pair.indexOf("=");
+      if (eq <= 0) continue;
+      const name = pair.slice(0, eq).trim();
+      const value = pair.slice(eq + 1).trim();
+      cookies.set(name, value);
+      if (name.startsWith("csrf_token")) csrf = value;
+    }
+  }
+
+  function cookieHeader() {
+    return [...cookies.entries()].map(([name, value]) => `${name}=${value}`).join("; ");
+  }
+
+  async function refresh() {
+    const response = await fetchImpl(apiUrl(base, "/"), { method: "GET", headers: { Accept: "text/html" } });
+    absorb(response);
+    if (typeof response.text === "function") await response.text();
+    if (!csrf) throw new Error("OctoPrint did not set a csrf_token cookie");
+    return csrf;
+  }
+
+  /**
+   * @param {typeof fetch} urlFetch
+   */
+  function wrap(urlFetch) {
+    return async (url, init = {}) => {
+      const headers = { ...(init.headers ?? {}) };
+      const cookie = cookieHeader();
+      if (cookie) headers.Cookie = cookie;
+      const method = String(init.method ?? "GET").toUpperCase();
+      if (method !== "GET" && method !== "HEAD") {
+        if (!csrf) await refresh();
+        headers["X-CSRF-Token"] = csrf;
+      }
+      const response = await urlFetch(url, { ...init, headers });
+      absorb(response);
+      return response;
+    };
+  }
+
+  return { refresh, wrap, csrfToken: () => csrf };
+}
+
+/**
  * @param {object} opts
  * @param {typeof fetch} [opts.fetchImpl]
  * @param {string} opts.url
@@ -111,8 +177,9 @@ export function printerProfileBody(deployment) {
 export function deployApiPlan(deployment) {
   const base = `http://${deployment.host}`;
   return [
+    { method: "GET", url: apiUrl(base, "/") , note: "session cookie and csrf_token" },
     { method: "GET", url: apiUrl(base, "/api/version") },
-    { method: "POST", url: apiUrl(base, "/plugin/corewizard/acl"), note: "first admin; password in body, not logged" },
+    { method: "POST", url: apiUrl(base, "/plugin/corewizard/acl"), note: "first admin; password in body, not logged; X-CSRF-Token required" },
     { method: "POST", url: apiUrl(base, "/api/plugin/appkeys"), note: "generate hdc application key" },
     { method: "POST", url: apiUrl(base, "/api/printerprofiles") },
     { method: "POST", url: apiUrl(base, "/api/settings") },
