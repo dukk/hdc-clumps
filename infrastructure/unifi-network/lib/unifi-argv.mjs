@@ -9,6 +9,8 @@ export const UNIFI_QUERY_USAGE = [
   "Flags:",
   "  --ssid <id-or-name>     Limit SSID output to one id or exact name; repeatable",
   "  --network <id-or-name>  Limit network output to one id or exact name; repeatable",
+  "  --switch-ports          List switch ports, profiles, native networks, and clients",
+  "  --device <id-or-mac>    With --switch-ports, limit output to one switch",
   "  --export-inventory      Write automated inventory sidecars",
   "  --import-port-forwards  Replace port_forwards[] from the live controller",
   "  --prune                 With --export-inventory, prune stale automated sidecars",
@@ -26,6 +28,7 @@ export const UNIFI_MAINTAIN_USAGE = [
   "  --only firewall         Apply declared firewall zones and policies only",
   "  --only networks,firewall,ssids  Apply networks, then firewall, then SSIDs",
   "  --only reservations     Apply declared fixed-IP reservations only",
+  "  --only switch-ports     Apply declared switch_ports[] native networks only",
   "  --prune-reservations    Clear undeclared reservations on networks with a non-empty reservations list",
   "  --allow-lockout-risk    Allow firewall changes that may block controller, DNS, or DHCP access",
   "  --ssid <id-or-name>     Limit SSID maintain to one id or exact name; repeatable",
@@ -47,8 +50,8 @@ export const UNIFI_MAINTAIN_USAGE = [
   "  --help, -h              Print this usage and exit",
 ].join("\n");
 
-const QUERY_VALUE_FLAGS = new Set(["ssid", "network"]);
-const QUERY_BOOL_FLAGS = new Set(["export-inventory", "import-port-forwards", "prune", "yes", "help"]);
+const QUERY_VALUE_FLAGS = new Set(["ssid", "network", "device"]);
+const QUERY_BOOL_FLAGS = new Set(["export-inventory", "import-port-forwards", "prune", "yes", "help", "switch-ports"]);
 
 const MAINTAIN_VALUE_FLAGS = new Set([
   "only",
@@ -155,11 +158,13 @@ export function parseUnifiMaintainArgv(argv) {
       .map((s) => s.trim())
       .filter(Boolean);
     if (!parts.length) {
-      parsed.errors.push("--only needs a section list (ssids, networks, firewall, reservations)");
+      parsed.errors.push("--only needs a section list (ssids, networks, firewall, reservations, switch-ports)");
     } else {
       for (const part of parts) {
-        if (part !== "ssids" && part !== "networks" && part !== "firewall" && part !== "reservations") {
-          parsed.errors.push(`unknown section ${JSON.stringify(part)} (expected ssids, networks, firewall, reservations)`);
+        if (part !== "ssids" && part !== "networks" && part !== "firewall" && part !== "reservations" && part !== "switch-ports") {
+          parsed.errors.push(
+            `unknown section ${JSON.stringify(part)} (expected ssids, networks, firewall, reservations, switch-ports)`,
+          );
         }
       }
       only = new Set(parts);

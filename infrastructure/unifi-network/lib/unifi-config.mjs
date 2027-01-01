@@ -3,6 +3,7 @@ import { baseUrlFromString } from "./unifi-api.mjs";
 import { normalizeSsidConfigList } from "./unifi-ssid.mjs";
 import { normalizeNetworkConfigList, validateDeclaredNetworks } from "./unifi-networks.mjs";
 import { normalizeFirewallConfig } from "./unifi-firewall.mjs";
+import { normalizeProtectedClients, normalizeSwitchPortConfig } from "./unifi-switch-ports.mjs";
 
 /** @typedef {import('./unifi-config.mjs').ConfigPortForward} ConfigPortForward */
 /** @typedef {import('./unifi-config.mjs').NormalizedPortForward} NormalizedPortForward */
@@ -430,6 +431,8 @@ export function normalizeUnifiConfig(cfg) {
       return networks;
     })(),
     firewall: normalizeFirewallConfig(cfg.firewall),
+    switchPorts: normalizeSwitchPortConfig(cfg.switch_ports),
+    protectedClients: normalizeProtectedClients(cfg.protected_clients),
   };
 }
 

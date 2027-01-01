@@ -12,8 +12,8 @@ Pull sites, clients, networks, Wi-Fi SSIDs, firewall zones and policies, and por
 
 | Verb | Purpose |
 |------|---------|
-| `query` | Network snapshot (JSON on stdout), including SSID ids and fields; optional `--export-inventory`, `--import-port-forwards`, `--ssid` |
-| `maintain` | Apply managed `port_forwards[]`, declared `ssids[]`, IP blocks, and client aliases |
+| `query` | Network snapshot (JSON on stdout), including SSID ids and fields; optional `--export-inventory`, `--import-port-forwards`, `--ssid`, `--switch-ports` |
+| `maintain` | Apply managed `port_forwards[]`, declared `ssids[]`, `switch_ports[]`, IP blocks, and client aliases |
 
 ```bash
 hdc run infrastructure unifi-network query --
@@ -210,9 +210,21 @@ Use `any` only when a single public IP or intentionally binding to all WAN addre
 
 ## Common flags
 
-**query:** `--export-inventory`, `--import-port-forwards`, `--prune` (with export-inventory only), `--yes` (skip confirmation), `--ssid <id-or-name>` (repeatable), `--network <id-or-name>` (repeatable), `--help`
+**query:** `--export-inventory`, `--import-port-forwards`, `--prune` (with export-inventory only), `--yes` (skip confirmation), `--ssid <id-or-name>` (repeatable), `--network <id-or-name>` (repeatable), `--switch-ports`, `--device <id-or-mac>` (with `--switch-ports`), `--help`
 
-**maintain:** `--dry-run`, `--prune` (delete live rules / undeclared SSIDs / undeclared networks with no active reservation / undeclared user firewall policies and custom zones), `--prune-reservations`, `--rule <id>`, `--only ssids`, `--only networks`, `--only firewall`, `--only reservations`, `--only ssids,networks`, `--only networks,firewall,ssids`, `--ssid <id-or-name>` (repeatable), `--network <id-or-name>` (repeatable), `--allow-readdress`, `--allow-lockout-risk`, `--skip-client-aliases`, `--skip-port-forwards`, `--no-report`, `--report <path>`, `--help`
+**maintain:** `--dry-run`, `--prune` (delete live rules / undeclared SSIDs / undeclared networks with no active reservation / undeclared user firewall policies and custom zones), `--prune-reservations`, `--rule <id>`, `--only ssids`, `--only networks`, `--only firewall`, `--only reservations`, `--only switch-ports`, `--only ssids,networks`, `--only networks,firewall,ssids`, `--ssid <id-or-name>` (repeatable), `--network <id-or-name>` (repeatable), `--allow-readdress`, `--allow-lockout-risk`, `--skip-client-aliases`, `--skip-port-forwards`, `--no-report`, `--report <path>`, `--help`
+
+## Switch ports
+
+`query --switch-ports` reads classic `stat/device` (`port_table`, `port_overrides`, uplink and LLDP), `rest/portconf`, `rest/networkconf`, and `stat/sta`. Each port shows `port_idx`, name, profile, native network, tagged networks (`all` when the profile trunks every VLAN), uplink/aggregate flags, PoE, link speed, and connected MACs. Wired clients in the normal client list include the switch MAC and `sw_port`.
+
+Declare access-port native networks in `switch_ports[]`. `device` is the switch `_id` or MAC. `native_network` is the classic network `_id` (legacy id or official id also match when unique). Optional `protected_clients` is a list of MACs whose ports must not be changed.
+
+Use `query -- --switch-ports --device <id-or-mac>` to inspect one switch, then `maintain -- --only switch-ports --dry-run` to print the per-port before/after diff.
+
+Maintain reads the switch, merges the listed port into the full `port_overrides` array, and `PUT`s `rest/device/<id>`. Other ports stay as the controller has them. The write changes `native_networkconf_id` and, when set, `name`. A port that still has only `portconf_id` and no `native_networkconf_id` is refused. Uplink, trunk, tagged, aggregate, multi-client, controller-uplink, and `protected_clients` ports are refused, and nothing is written for that run. After a native network change, the client must renew DHCP or the port must be bounced before it receives an address on the new network.
+
+`--only reservations` updates the existing `rest/user` record for a MAC (`network_id`, `fixed_ip`, `use_fixedip`). Moving that reservation from a LAN network to an IoT network does not create a second client.
 
 ## Related
 

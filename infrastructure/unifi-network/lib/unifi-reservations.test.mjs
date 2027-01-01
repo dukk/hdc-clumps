@@ -155,6 +155,60 @@ describe("reservation writes", () => {
     expect(failed.error).toMatch(/local_dns_record/);
   });
 
+  it("moves one MAC from a LAN reservation to an IoT reservation on the same client record", async () => {
+    const lanUser = user({
+      use_fixedip: true,
+      fixed_ip: "192.0.2.20",
+      network_id: LEGACY,
+    });
+    const api = createApi([lanUser]);
+    const plan = planReservationSync({
+      declared: [
+        { id: NET, name: "lan-example", subnet: "192.0.2.0/24", gateway: "192.0.2.1", reservations: [] },
+        {
+          id: NET_B,
+          name: "iot-example",
+          subnet: "198.51.100.0/24",
+          gateway: "198.51.100.1",
+          reservations: [{ mac: "02:00:00:00:00:01", ip: "198.51.100.20" }],
+        },
+      ],
+      users: [lanUser],
+      classicNetworks: [
+        classicNetwork(),
+        classicNetwork({
+          _id: "dddddddddddddddddddddddd",
+          name: "iot-example",
+          external_id: NET_B,
+          legacy_id: LEGACY_B,
+          ip_subnet: "198.51.100.0/24",
+        }),
+      ],
+      liveNetworks: [
+        { id: NET, name: "lan-example", subnet: "192.0.2.0/24", gateway: "192.0.2.1" },
+        { id: NET_B, name: "iot-example", subnet: "198.51.100.0/24", gateway: "198.51.100.1" },
+      ],
+    });
+    expect(plan.writes).toHaveLength(1);
+    expect(plan.writes[0].body).toEqual({
+      _id: "user-a",
+      use_fixedip: true,
+      fixed_ip: "198.51.100.20",
+      network_id: LEGACY_B,
+    });
+    const result = await applyReservationSync(api, plan, { dryRun: false, log: () => {} });
+    expect(result.ok).toBe(true);
+    expect(api.calls.filter((call) => call.method === "putUser")).toHaveLength(1);
+    expect(api.store.size).toBe(1);
+    expect(api.store.get("user-a")).toMatchObject({
+      _id: "user-a",
+      mac: "02:00:00:00:00:01",
+      use_fixedip: true,
+      fixed_ip: "198.51.100.20",
+      network_id: LEGACY_B,
+    });
+  });
+
   it("is a no-op when the reservation already matches", async () => {
     const api = createApi([user()]);
     const plan = planReservationSync({
