@@ -14,6 +14,8 @@ import {
   passwordApplyScript,
   passwordCleanupCommand,
   passwordHelperWriteScript,
+  passwordLoginDirScript,
+  passwordLoginScript,
   passwordPreflightScript,
   passwordWriteScript,
   planShare,
@@ -95,6 +97,29 @@ function resolveHomeLocation(cfg, state) {
 
 /**
  * @param {object} opts
+ * @param {string} dirPath
+ */
+function cleanupPasswordDir(opts, dirPath) {
+  try {
+    synologyRemoteExec(opts.execOpts, passwordCleanupCommand(dirPath));
+  } catch {
+    // The path check failed; nothing safe to delete.
+  }
+}
+
+/**
+ * @param {string} stdout
+ */
+function printedPasswordDir(stdout) {
+  return String(stdout || "")
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .pop() || "";
+}
+
+/**
+ * @param {object} opts
  * @param {string} user
  * @param {string} password
  * @param {{ created?: boolean }} [info]
@@ -103,25 +128,25 @@ function setUserPassword(opts, user, password, info = {}) {
   const secrets = [password, opts.dsmPassword || ""];
   const written = synologyRemoteExecStdin(opts.execOpts, passwordWriteScript(), password);
   if (written.status !== 0) {
+    const leftover = printedPasswordDir(written.stdout);
+    if (leftover) cleanupPasswordDir(opts, leftover);
     throw new Error(`password file write failed for ${user}`);
   }
-  const dirPath = written.stdout.trim().split(/\r?\n/).filter(Boolean).pop() || "";
-  const adminWritten = synologyRemoteExecStdin(opts.execOpts, passwordAdminWriteScript(dirPath), opts.dsmPassword || "");
+  const dirPath = printedPasswordDir(written.stdout);
+  let adminWritten;
+  try {
+    adminWritten = synologyRemoteExecStdin(opts.execOpts, passwordAdminWriteScript(dirPath), opts.dsmPassword || "");
+  } catch (e) {
+    cleanupPasswordDir(opts, dirPath);
+    throw e;
+  }
   if (adminWritten.status !== 0) {
-    try {
-      synologyRemoteExec(opts.execOpts, passwordCleanupCommand(dirPath));
-    } catch {
-      // The path check failed; nothing safe to delete.
-    }
+    cleanupPasswordDir(opts, dirPath);
     throw new Error(`DSM login password file write failed for ${user}`);
   }
   const helperWritten = synologyRemoteExecStdin(opts.execOpts, passwordHelperWriteScript(dirPath), passwordHelperSource);
   if (helperWritten.status !== 0) {
-    try {
-      synologyRemoteExec(opts.execOpts, passwordCleanupCommand(dirPath));
-    } catch {
-      // The path check failed; nothing safe to delete.
-    }
+    cleanupPasswordDir(opts, dirPath);
     throw new Error(`password helper write failed for ${user}`);
   }
   let applied;
@@ -131,19 +156,11 @@ function setUserPassword(opts, user, password, info = {}) {
       passwordApplyScript(user, opts.execOpts.target.user, dirPath),
     );
   } catch (e) {
-    try {
-      synologyRemoteExec(opts.execOpts, passwordCleanupCommand(dirPath));
-    } catch {
-      // The path check failed; nothing safe to delete.
-    }
+    cleanupPasswordDir(opts, dirPath);
     throw e;
   }
   if (applied.status !== 0) {
-    try {
-      synologyRemoteExec(opts.execOpts, passwordCleanupCommand(dirPath));
-    } catch {
-      // Apply script trap also removes the directory.
-    }
+    cleanupPasswordDir(opts, dirPath);
     const detail = redactSecrets((applied.stderr || applied.stdout || "").trim(), secrets);
     if (info.created) {
       throw new Error(
@@ -167,6 +184,45 @@ async function resolveDsmLoginPassword(opts) {
     if (stored) return { password: stored, source: key };
   }
   throw new Error(`DSM login password is missing; set vault key ${keys[0]}`);
+}
+
+/**
+ * Noise login plus a read of the SSH account. Runs before any user that needs a password is created.
+ * @param {object} opts
+ */
+function verifyDsmLogin(opts) {
+  const account = opts.execOpts.target.user;
+  const secrets = [opts.dsmPassword || ""];
+  const written = synologyRemoteExecStdin(opts.execOpts, passwordLoginDirScript(), opts.dsmPassword || "");
+  if (written.status !== 0) {
+    const leftover = printedPasswordDir(written.stdout);
+    if (leftover) cleanupPasswordDir(opts, leftover);
+    throw new Error("DSM login password file write failed; no user was created");
+  }
+  const dirPath = printedPasswordDir(written.stdout);
+  let helperWritten;
+  try {
+    helperWritten = synologyRemoteExecStdin(opts.execOpts, passwordHelperWriteScript(dirPath), passwordHelperSource);
+  } catch (e) {
+    cleanupPasswordDir(opts, dirPath);
+    throw e;
+  }
+  if (helperWritten.status !== 0) {
+    cleanupPasswordDir(opts, dirPath);
+    throw new Error("password helper write failed; no user was created");
+  }
+  let checked;
+  try {
+    checked = synologyRemoteExec(opts.execOpts, passwordLoginScript(account, dirPath));
+  } catch (e) {
+    cleanupPasswordDir(opts, dirPath);
+    throw e;
+  }
+  if (checked.status !== 0) {
+    cleanupPasswordDir(opts, dirPath);
+    const detail = redactSecrets((checked.stderr || checked.stdout || "").trim(), secrets);
+    throw new Error(`DSM login failed for ${account}; no user was created. ${detail}`.trim());
+  }
 }
 
 /**
@@ -284,6 +340,9 @@ export async function runSynologyUsersMaintain(opts) {
         `password step cannot run on the NAS (python3 and DSM.json are required); no user was created: ${(preflight.stderr || preflight.stdout).trim()}`,
       );
     }
+    say(log, `${deployment.systemId}: verifying DSM login for ${opts.execOpts.target.user} before any user that needs a password is created`);
+    verifyDsmLogin(opts);
+    say(log, `${deployment.systemId}: DSM login verified for ${opts.execOpts.target.user}`);
   }
 
   if (homePlan) {

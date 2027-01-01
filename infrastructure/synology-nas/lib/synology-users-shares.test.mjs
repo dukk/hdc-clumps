@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14,6 +14,8 @@ import {
   parseCollectOutput,
   buildCollectScript,
   passwordApplyScript,
+  passwordLoginScript,
+  passwordWriteScript,
 } from "./synology-users-shares.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -113,13 +115,43 @@ if (remote.includes("HDC_SYNO_PW_PREFLIGHT")) {
   save();
   process.exit(0);
 }
+if (remote.includes("HDC_SYNO_PW_LOGIN_DIR")) {
+  const stdin = readFileSync(0, "utf8");
+  state.loginDirWrites = (state.loginDirWrites || 0) + 1;
+  state.loginDirWriteUsedSudo = remote.includes("sudo");
+  state.lastLoginPasswordLength = stdin.length;
+  save();
+  if (state.failLoginDirWrite) process.exit(1);
+  process.stdout.write("/tmp/hdc-syno-pw.TEST\\n");
+  process.exit(0);
+}
+if (remote.includes("HDC_SYNO_PW_LOGIN_CHECK")) {
+  state.loginChecks = (state.loginChecks || 0) + 1;
+  state.loginCheckUsedSudo = remote.includes("sudo");
+  state.loginCheckBeforeAdd = !(state.commands || []).some((command) => String(command).startsWith("add-user "));
+  save();
+  if (state.failLoginCheck) {
+    process.stderr.write("2FA/OTP required on admin; use an account without OTP or set the password manually\\n");
+    process.exit(1);
+  }
+  process.exit(0);
+}
 if (remote.includes("HDC_SYNO_PW_WRITE")) {
   const stdin = readFileSync(0, "utf8");
   state.passwordWrites = (state.passwordWrites || 0) + 1;
   state.lastPasswordLength = stdin.length;
   state.passwordWriteUsedSudo = remote.includes("sudo");
   save();
+  if (state.failPasswordWrite) {
+    process.stdout.write("/tmp/hdc-syno-pw.TEST\\n");
+    process.exit(1);
+  }
   process.stdout.write("/tmp/hdc-syno-pw.TEST\\n");
+  process.exit(0);
+}
+if (!remote.includes("HDC_SYNO_PW_") && remote.includes("rm -rf") && remote.includes("/tmp/hdc-syno-pw.")) {
+  state.passwordCleanups = (state.passwordCleanups || 0) + 1;
+  save();
   process.exit(0);
 }
 if (remote.includes("HDC_SYNO_PW_ADMIN") || remote.includes("HDC_SYNO_PW_HELPER")) {
@@ -599,6 +631,11 @@ describe("synology users and shares commands", () => {
     expect(state.shares.Media.permissions.dylan).toBe("rw");
     expect(state.shares.Media.permissions.admin).toBe("rw");
     expect(state.passwordApplied).toBe(1);
+    expect(state.loginChecks).toBe(1);
+    expect(state.loginCheckUsedSudo).toBe(true);
+    expect(state.loginDirWriteUsedSudo).toBe(false);
+    expect(state.loginCheckBeforeAdd).toBe(true);
+    expect(first.stderr).toContain("DSM login verified for admin");
     expect(state.passwordApplyUsedSudo).toBe(true);
     expect(state.passwordWriteUsedSudo).toBe(false);
     expect(state.passwordApplyCommand).toBe("https");
@@ -616,7 +653,54 @@ describe("synology users and shares commands", () => {
     expect(second.stderr).toMatch(/already matches config/);
     const after = JSON.parse(readFileSync(fake.state, "utf8"));
     expect(after.passwordApplied).toBe(1);
+    expect(after.loginChecks).toBe(1);
     expect(after.commands).toEqual(state.commands);
+  });
+
+  it("stops before synouser --add when the DSM login preflight fails", () => {
+    const state = baseState();
+    state.failLoginCheck = true;
+    const { run, fake } = harness({ users: [dylan] }, state);
+    const failed = run("maintain", ["--only", "users", "--system-id", "nas-b", "--no-report"]);
+    expect(failed.status).not.toBe(0);
+    const text = failed.stderr + failed.stdout;
+    expect(text).toContain("2FA/OTP required on admin; use an account without OTP or set the password manually");
+    expect(text).toMatch(/no user was created/);
+    expect(text).not.toContain(SECRET);
+    expect(text).not.toContain("admin-ssh-secret");
+    const saved = JSON.parse(readFileSync(fake.state, "utf8"));
+    expect(saved.users.dylan).toBeUndefined();
+    expect(saved.commands).toEqual([]);
+    expect(saved.userHome).toBe(false);
+    expect(saved.passwordApplied || 0).toBe(0);
+    expect(saved.loginChecks).toBe(1);
+    expect(readFileSync(fake.log, "utf8")).not.toContain("synouser --add");
+  });
+
+  it("removes the password temp directory when the password file write fails", () => {
+    const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith("hdc-syno-pw.")));
+    const bin = mkdtempSync(join(tmpdir(), "hdc-syno-cat-"));
+    writeFileSync(join(bin, "cat"), "#!/bin/sh\nexit 1\n");
+    chmodSync(join(bin, "cat"), 0o755);
+    const ran = spawnSync("bash", ["-lc", passwordWriteScript()], {
+      encoding: "utf8",
+      input: SECRET,
+      env: allowlistedEnv({ PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}` }),
+    });
+    expect(ran.status).not.toBe(0);
+    expect(ran.stdout).not.toContain(SECRET);
+    expect(ran.stderr).not.toContain(SECRET);
+    const after = readdirSync("/tmp").filter((name) => name.startsWith("hdc-syno-pw.") && !before.has(name));
+    expect(after).toEqual([]);
+
+    const state = baseState();
+    state.failPasswordWrite = true;
+    const live = harness({ users: [{ ...dylan, home: false }] }, state);
+    const failed = live.run("maintain", ["--only", "users", "--system-id", "nas-b", "--no-report"]);
+    expect(failed.status).not.toBe(0);
+    expect(failed.stderr + failed.stdout).toMatch(/password file write failed for dylan/);
+    expect(JSON.parse(readFileSync(live.fake.state, "utf8")).passwordCleanups).toBeGreaterThan(0);
+    expect(failed.stderr + failed.stdout).not.toContain(SECRET);
   });
 
   it("reports remediation when the password set fails after the user is created", () => {
@@ -790,12 +874,20 @@ describe("synology users and shares commands", () => {
     expect(apply).toContain("setpw.py");
     expect(apply).not.toContain("synowebapi");
     expect(apply).not.toContain(SECRET);
+    const login = passwordLoginScript("admin", "/tmp/hdc-syno-pw.TEST");
+    expect(login).toContain("--preflight");
+    expect(login).not.toContain(SECRET);
     const result = spawnSync("python3", [join(here, "synology-dsm-password-https.test.py")], {
       encoding: "utf8",
       env: allowlistedEnv({}),
     });
     expect(result.status, result.stderr + result.stdout).toBe(0);
     expect(result.stdout).toContain("https-post-ok");
+    expect(result.stdout).toContain("preflight-ok");
+    expect(result.stdout).toContain("otp-ok");
+    expect(result.stdout).toContain("loopback-ok");
+    expect(result.stdout).toContain("redirect-ok");
+    expect(result.stdout).toContain("logout-finally-ok");
     expect(result.stdout).not.toContain(SECRET);
     expect(result.stderr).not.toContain(SECRET);
   });

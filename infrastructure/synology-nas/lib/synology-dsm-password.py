@@ -279,14 +279,30 @@ def ssl_context() -> ssl.SSLContext:
     return ctx
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
+
+
+def assert_loopback_https(url: str) -> None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or parsed.hostname != "127.0.0.1":
+        raise SystemExit("DSM HTTPS URL host must be 127.0.0.1")
+
+
 def post(url: str, fields: dict[str, str], headers: dict[str, str] | None = None) -> tuple[dict, list[str]]:
+    assert_loopback_https(url)
     body = urllib.parse.urlencode(fields).encode("utf-8")
     req = urllib.request.Request(url, data=body, method="POST")
     req.add_header("Content-Type", "application/x-www-form-urlencoded")
     for key, value in (headers or {}).items():
         req.add_header(key, value)
+    opener = urllib.request.build_opener(NoRedirect, urllib.request.HTTPSHandler(context=ssl_context()))
     try:
-        with urllib.request.urlopen(req, context=ssl_context(), timeout=30) as resp:
+        with opener.open(req, timeout=30) as resp:
+            final = urllib.parse.urlparse(resp.geturl())
+            if final.hostname != "127.0.0.1":
+                raise SystemExit("DSM HTTPS URL host must be 127.0.0.1")
             raw = resp.read().decode("utf-8")
             cookies = resp.headers.get_all("Set-Cookie") or []
     except urllib.error.HTTPError as err:
@@ -318,27 +334,26 @@ def api_error(payload: dict) -> int:
     return 0
 
 
-def main() -> int:
-    if len(sys.argv) != 5:
-        print("usage: synology-dsm-password.py <user> <account> <dir> <dsm-json>", file=sys.stderr)
-        return 2
-    user, account, directory, dsm_json = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-    user_password = read_secret(os.path.join(directory, "password"))
-    admin_password = read_secret(os.path.join(directory, "admin"))
-    port = https_port(dsm_json)
-    base = "https://127.0.0.1:%d/webapi/" % port
+OTP_LOGIN_CODES = {403, 404, 406}
 
+
+def login_failure(account: str, payload: dict) -> str:
+    code = api_error(payload)
+    if code in OTP_LOGIN_CODES:
+        return "2FA/OTP required on %s; use an account without OTP or set the password manually" % account
+    return "DSM login failed with error %s" % code
+
+
+def open_session(account: str, admin_password: str, base: str) -> tuple[str, bytes, bytes]:
     ui, cookies = post(
         base + "entry.cgi/SYNO.API.Auth.UIConfig",
         {"api": "SYNO.API.Auth.UIConfig", "method": "get", "version": "1"},
     )
     if ui.get("success") is not True:
-        print("DSM UIConfig failed", file=sys.stderr)
-        return 1
+        raise SystemExit("DSM UIConfig failed")
     ssid = cookie_value(cookies, "_SSID")
     if not ssid:
-        print("DSM UIConfig did not return the Noise cookie", file=sys.stderr)
-        return 1
+        raise SystemExit("DSM UIConfig did not return the Noise cookie")
     payload = json.dumps({"time": int(time.time())}, separators=(",", ":")).encode("utf-8")
     noise = NoiseInitiator(b64url_decode(ssid), payload)
     login, _cookies = post(
@@ -356,29 +371,17 @@ def main() -> int:
         },
     )
     if login.get("success") is not True:
-        print("DSM login failed with error %s" % api_error(login), file=sys.stderr)
-        return 1
+        raise SystemExit(login_failure(account, login))
     data = login.get("data") if isinstance(login.get("data"), dict) else {}
     sid = data.get("sid") if isinstance(data.get("sid"), str) else ""
     reply = data.get("ik_message") if isinstance(data.get("ik_message"), str) else ""
     if not sid or not reply:
-        print("DSM login did not return a full-access session", file=sys.stderr)
-        return 1
+        raise SystemExit("DSM login did not return a full-access session")
     send_key, handshake_hash = noise.finish(b64url_decode(reply))
-    nonce = 0
-    changed, _cookies = post(
-        base + "entry.cgi",
-        {
-            "api": "SYNO.Core.User",
-            "method": "set",
-            "version": "1",
-            "name": user,
-            "password": user_password,
-            "_sid": sid,
-        },
-        {"X-SYNO-HASH": request_hash(send_key, handshake_hash, nonce)},
-    )
-    nonce += 1
+    return sid, send_key, handshake_hash
+
+
+def logout(base: str, sid: str, send_key: bytes, handshake_hash: bytes, nonce: int) -> None:
     try:
         post(
             base + "entry.cgi",
@@ -387,10 +390,72 @@ def main() -> int:
         )
     except SystemExit:
         pass
-    if changed.get("success") is not True:
-        print("SYNO.Core.User set failed with error %s" % api_error(changed), file=sys.stderr)
-        return 1
-    return 0
+
+
+def main() -> int:
+    preflight = len(sys.argv) == 5 and sys.argv[1] == "--preflight"
+    if preflight:
+        account, directory, dsm_json = sys.argv[2], sys.argv[3], sys.argv[4]
+        user = ""
+        user_password = ""
+    elif len(sys.argv) == 5:
+        user, account, directory, dsm_json = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+        user_password = read_secret(os.path.join(directory, "password"))
+    else:
+        print("usage: synology-dsm-password.py <user> <account> <dir> <dsm-json>", file=sys.stderr)
+        print("       synology-dsm-password.py --preflight <account> <dir> <dsm-json>", file=sys.stderr)
+        return 2
+    admin_password = read_secret(os.path.join(directory, "admin"))
+    port = https_port(dsm_json)
+    base = "https://127.0.0.1:%d/webapi/" % port
+    sid = ""
+    send_key = b""
+    handshake_hash = b""
+    nonce = 0
+    try:
+        sid, send_key, handshake_hash = open_session(account, admin_password, base)
+        if preflight:
+            checked, _cookies = post(
+                base + "entry.cgi",
+                {
+                    "api": "SYNO.Core.User",
+                    "method": "get",
+                    "version": "1",
+                    "name": account,
+                    "_sid": sid,
+                },
+                {"X-SYNO-HASH": request_hash(send_key, handshake_hash, nonce)},
+            )
+            nonce += 1
+            if checked.get("success") is not True:
+                print("DSM login read failed with error %s" % api_error(checked), file=sys.stderr)
+                return 1
+            return 0
+        changed, _cookies = post(
+            base + "entry.cgi",
+            {
+                "api": "SYNO.Core.User",
+                "method": "set",
+                "version": "1",
+                "name": user,
+                "password": user_password,
+                "_sid": sid,
+            },
+            {"X-SYNO-HASH": request_hash(send_key, handshake_hash, nonce)},
+        )
+        nonce += 1
+        if changed.get("success") is not True:
+            print("SYNO.Core.User set failed with error %s" % api_error(changed), file=sys.stderr)
+            return 1
+        return 0
+    except SystemExit as err:
+        message = str(err) if err.code not in (0, None) else ""
+        if message:
+            print(message, file=sys.stderr)
+        return 1 if err.code not in (0, None) else 0
+    finally:
+        if sid:
+            logout(base, sid, send_key, handshake_hash, nonce)
 
 
 if __name__ == "__main__":

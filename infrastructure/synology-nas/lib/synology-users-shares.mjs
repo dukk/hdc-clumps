@@ -749,9 +749,31 @@ export function passwordWriteScript() {
     "set -euo pipefail",
     "umask 077",
     "dir=$(mktemp -d /tmp/hdc-syno-pw.XXXXXX)",
+    "cleanup() { rm -rf \"$dir\"; }",
+    "trap cleanup EXIT",
     'chmod 700 "$dir"',
     'cat > "$dir/password"',
     'chmod 600 "$dir/password"',
+    "trap - EXIT",
+    'printf "%s\\n" "$dir"',
+  ].join("\n");
+}
+
+/**
+ * Create the login-preflight directory and store the DSM login password from stdin.
+ */
+export function passwordLoginDirScript() {
+  return [
+    "# HDC_SYNO_PW_LOGIN_DIR",
+    "set -euo pipefail",
+    "umask 077",
+    "dir=$(mktemp -d /tmp/hdc-syno-pw.XXXXXX)",
+    "cleanup() { rm -rf \"$dir\"; }",
+    "trap cleanup EXIT",
+    'chmod 700 "$dir"',
+    'cat > "$dir/admin"',
+    'chmod 600 "$dir/admin"',
+    "trap - EXIT",
     'printf "%s\\n" "$dir"',
   ].join("\n");
 }
@@ -804,6 +826,31 @@ export function passwordHelperWriteScript(dirPath) {
     `dir=${shellQuote(dirPath)}`,
     'cat > "$dir/setpw.py"',
     'chmod 700 "$dir/setpw.py"',
+  ].join("\n");
+}
+
+/**
+ * Log in to DSM and read the SSH account before any user is created.
+ * @param {string} account
+ * @param {string} dirPath
+ */
+export function passwordLoginScript(account, dirPath) {
+  assertPasswordDir(dirPath);
+  if (!/^[A-Za-z0-9._-]+$/.test(account)) {
+    throw new Error("DSM login account rejected");
+  }
+  return [
+    "# HDC_SYNO_PW_LOGIN_CHECK",
+    "set -euo pipefail",
+    `dir=${shellQuote(dirPath)}`,
+    "cleanup() {",
+    '  if command -v shred >/dev/null 2>&1; then shred -u "$dir/admin" >/dev/null 2>&1 || true; fi',
+    '  rm -rf "$dir"',
+    "}",
+    "trap cleanup EXIT",
+    'test -f "$dir/admin"',
+    'test -f "$dir/setpw.py"',
+    `/bin/python3 "$dir/setpw.py" --preflight ${shellQuote(account)} "$dir" /usr/syno/etc/www/DSM.json`,
   ].join("\n");
 }
 
