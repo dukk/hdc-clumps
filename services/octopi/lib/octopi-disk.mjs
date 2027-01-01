@@ -1,0 +1,136 @@
+import { MAX_FLASH_BYTES } from "./octopi-image.mjs";
+
+/** @param {unknown} v */
+function text(v) {
+  return typeof v === "string" ? v.trim() : v == null ? "" : String(v).trim();
+}
+
+/** @param {unknown} v */
+function flag(v) {
+  return v === true || v === "True" || v === "true" || v === 1 || v === "1";
+}
+
+/**
+ * Normalize a Get-Disk / Get-Partition / Get-Volume snapshot.
+ * @param {Record<string, unknown>} raw
+ */
+export function normalizeDisk(raw) {
+  const volumes = Array.isArray(raw.volumes) ? raw.volumes : [];
+  return {
+    number: Number(raw.number ?? raw.Number),
+    serial: text(raw.serial ?? raw.SerialNumber),
+    size: Number(raw.size ?? raw.Size),
+    busType: text(raw.busType ?? raw.BusType),
+    friendlyName: text(raw.friendlyName ?? raw.FriendlyName),
+    model: text(raw.model ?? raw.Model),
+    isBoot: flag(raw.isBoot ?? raw.IsBoot),
+    isSystem: flag(raw.isSystem ?? raw.IsSystem),
+    volumes: volumes.map((vol) => {
+      const row = vol && typeof vol === "object" ? /** @type {Record<string, unknown>} */ (vol) : {};
+      return {
+        driveLetter: text(row.driveLetter ?? row.DriveLetter).replace(":", "").toUpperCase(),
+        label: text(row.label ?? row.FileSystemLabel),
+        path: text(row.path ?? row.Path),
+      };
+    }),
+  };
+}
+
+/**
+ * @param {ReturnType<typeof normalizeDisk>} disk
+ * @param {{ expectedSerial?: string, expectedModel?: string, expectedSizeBytes?: number | null, sizeToleranceBytes?: number }} expected
+ * @param {{ systemDrive?: string, oneDriveLetter?: string }} env
+ */
+export function evaluateDisk(disk, expected, env = {}) {
+  const reasons = [];
+  if (!Number.isInteger(disk.number) || disk.number < 0) reasons.push("disk number is missing");
+  if (!Number.isFinite(disk.size) || disk.size <= 0) reasons.push("disk size is missing");
+
+  const bus = disk.busType.toUpperCase();
+  if (bus !== "USB" && bus !== "SD") {
+    reasons.push(`BusType ${disk.busType || "(empty)"} is not USB or SD`);
+  }
+  if (disk.isBoot) reasons.push("disk is the boot disk");
+  if (disk.isSystem) reasons.push("disk is the system disk");
+  if (disk.size > MAX_FLASH_BYTES) reasons.push("disk is larger than 256 GB");
+
+  const systemDrive = text(env.systemDrive).replace(":", "").toUpperCase() || "C";
+  const oneDriveLetter = text(env.oneDriveLetter).replace(":", "").toUpperCase();
+  for (const vol of disk.volumes) {
+    if (vol.driveLetter && vol.driveLetter === systemDrive) {
+      reasons.push(`disk holds the Windows volume ${vol.driveLetter}:`);
+    }
+    if (oneDriveLetter && vol.driveLetter === oneDriveLetter) {
+      reasons.push(`disk holds the OneDrive volume ${vol.driveLetter}:`);
+    }
+    if (/onedrive/i.test(vol.label) || /onedrive/i.test(vol.path)) {
+      reasons.push("disk holds a OneDrive volume");
+    }
+  }
+
+  const expectedSerial = text(expected.expectedSerial);
+  const expectedModel = text(expected.expectedModel);
+  const expectedSize = expected.expectedSizeBytes;
+  const tolerance = expected.sizeToleranceBytes ?? 0;
+  const model = disk.model || disk.friendlyName;
+  const modelMatch =
+    Boolean(expectedModel) &&
+    (disk.model.toLowerCase() === expectedModel.toLowerCase() ||
+      disk.friendlyName.toLowerCase() === expectedModel.toLowerCase());
+  const sizeMatch =
+    typeof expectedSize === "number" &&
+    Number.isFinite(expectedSize) &&
+    Math.abs(disk.size - expectedSize) <= tolerance;
+
+  const serialMatch =
+    Boolean(expectedSerial) && Boolean(disk.serial) && disk.serial.toLowerCase() === expectedSerial.toLowerCase();
+
+  if (expectedSerial && disk.serial && !serialMatch) {
+    reasons.push("disk serial does not match the expected serial");
+  }
+
+  const identityOk = serialMatch || (modelMatch && sizeMatch);
+  if (!identityOk) {
+    if (!disk.serial) {
+      reasons.push(
+        `disk serial is empty, so model and size must match (model ${model || "(empty)"}, size ${disk.size})`,
+      );
+    } else if (!expectedSerial && !(modelMatch && sizeMatch)) {
+      reasons.push("disk identity matches neither the expected serial nor the expected model and size");
+    } else if (!serialMatch && !(modelMatch && sizeMatch)) {
+      reasons.push("disk identity matches neither the expected serial nor the expected model and size");
+    }
+  }
+
+  if (typeof expectedSize === "number" && !sizeMatch) {
+    reasons.push(`disk size ${disk.size} is outside ${expectedSize} ± ${tolerance} bytes`);
+  }
+
+  return {
+    ok: reasons.length === 0,
+    reasons,
+    identity: serialMatch ? "serial" : modelMatch && sizeMatch ? "model-size" : "none",
+    disk,
+  };
+}
+
+/**
+ * Public disk identity for logs. No secrets.
+ * @param {ReturnType<typeof normalizeDisk>} disk
+ */
+export function diskSummary(disk) {
+  return {
+    number: disk.number,
+    serial: disk.serial || "",
+    size: disk.size,
+    busType: disk.busType,
+    friendlyName: disk.friendlyName,
+    model: disk.model,
+    isBoot: disk.isBoot,
+    isSystem: disk.isSystem,
+    volumes: disk.volumes.map((vol) => ({
+      driveLetter: vol.driveLetter,
+      label: vol.label,
+    })),
+  };
+}

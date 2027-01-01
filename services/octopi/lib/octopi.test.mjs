@@ -1,0 +1,303 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import { describe, expect, it } from "vitest";
+
+import { deployApiPlan, settingsPatch } from "./octopi-api.mjs";
+import { normalizeDeployment, selectDeployment } from "./octopi-config.mjs";
+import { evaluateDisk, normalizeDisk } from "./octopi-disk.mjs";
+import { redactFirstBoot, renderFirstBoot } from "./octopi-firstboot.mjs";
+import { deploySshPlan, sshArgv } from "./octopi-ssh.mjs";
+import { readExistingSecret, resolveWifiSecrets } from "./octopi-vault.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const packageRoot = join(here, "..");
+
+const example = {
+  system_id: "octopi-mk3",
+  hostname: "octopi-mk3",
+  ip: "192.0.2.80",
+  ssh: { user: "octopi", key_path: "%USERPROFILE%\\.ssh\\id_ed25519.pub" },
+  network: "wifi",
+  wifi: { ssid: "example-iot", psk_vault_key: "HDC_UNIFI_SSID_EXAMPLE_A", country: "US" },
+  timezone: "America/New_York",
+  flash: {
+    expected_model: "NORELSYS 1081CS0",
+    expected_size_bytes: 31200000000,
+    size_tolerance_bytes: 1000000000,
+  },
+  octoprint: {
+    admin_user: "admin",
+    admin_password_vault_key: "HDC_OCTOPI_MK3_ADMIN_PASSWORD",
+    api_key_env_name: "HDC_OCTOPI_MK3_API_KEY",
+  },
+};
+
+function readerDisk(overrides = {}) {
+  return normalizeDisk({
+    Number: 1,
+    SerialNumber: "",
+    Size: 31200000000,
+    BusType: "USB",
+    FriendlyName: "NORELSYS 1081CS0",
+    Model: "NORELSYS 1081CS0",
+    IsBoot: false,
+    IsSystem: false,
+    volumes: [{ DriveLetter: "D", FileSystemLabel: "boot" }],
+    ...overrides,
+  });
+}
+
+describe("USB card reader identity", () => {
+  const expected = {
+    expectedModel: "NORELSYS 1081CS0",
+    expectedSizeBytes: 31200000000,
+    sizeToleranceBytes: 1000000000,
+  };
+
+  it("accepts the NORELSYS reader when serial is empty and model plus size match", () => {
+    const verdict = evaluateDisk(readerDisk(), expected, { systemDrive: "C", oneDriveLetter: "C" });
+    expect(verdict.ok).toBe(true);
+    expect(verdict.identity).toBe("model-size");
+  });
+
+  it("accepts a size inside the tolerance", () => {
+    const verdict = evaluateDisk(readerDisk({ Size: 31200000000 + 500000000 }), expected, { systemDrive: "C" });
+    expect(verdict.ok).toBe(true);
+  });
+
+  it("refuses when serial is empty and neither model nor size matches", () => {
+    const verdict = evaluateDisk(
+      readerDisk({ FriendlyName: "Other Reader", Model: "Other Reader", Size: 8000000000 }),
+      expected,
+      { systemDrive: "C" },
+    );
+    expect(verdict.ok).toBe(false);
+    expect(verdict.reasons.join(" ")).toMatch(/neither|model and size/);
+  });
+
+  it("allows the card volume D: and still refuses boot, system, and OneDrive disks", () => {
+    expect(evaluateDisk(readerDisk(), expected, { systemDrive: "C" }).ok).toBe(true);
+    expect(evaluateDisk(readerDisk({ IsBoot: true }), expected, { systemDrive: "C" }).ok).toBe(false);
+    expect(evaluateDisk(readerDisk({ IsSystem: true }), expected, { systemDrive: "C" }).ok).toBe(false);
+    expect(
+      evaluateDisk(readerDisk({ volumes: [{ DriveLetter: "C", FileSystemLabel: "Windows" }] }), expected, {
+        systemDrive: "C",
+      }).ok,
+    ).toBe(false);
+    expect(
+      evaluateDisk(readerDisk({ volumes: [{ DriveLetter: "E", FileSystemLabel: "OneDrive" }] }), expected, {
+        systemDrive: "C",
+        oneDriveLetter: "E",
+      }).ok,
+    ).toBe(false);
+  });
+
+  it("refuses a non-USB bus and a disk over 256 GB", () => {
+    expect(evaluateDisk(readerDisk({ BusType: "NVMe" }), expected, { systemDrive: "C" }).ok).toBe(false);
+    expect(
+      evaluateDisk(readerDisk({ Size: 300 * 1024 * 1024 * 1024 }), { ...expected, expectedSizeBytes: 300 * 1024 * 1024 * 1024 }, { systemDrive: "C" }).ok,
+    ).toBe(false);
+  });
+
+  it("refuses a serial mismatch even when the model matches", () => {
+    const verdict = evaluateDisk(readerDisk({ SerialNumber: "READER-B" }), { ...expected, expectedSerial: "READER-A" }, { systemDrive: "C" });
+    expect(verdict.ok).toBe(false);
+  });
+});
+
+describe("first-boot rendering", () => {
+  const files = renderFirstBoot({
+    hostname: "octopi-mk3",
+    user: "octopi",
+    passwordHash: "$6$testsalt$testhashvalue",
+    sshPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey hdc",
+    timezone: "America/New_York",
+    network: "wifi",
+    ssid: "example-iot",
+    psk: "super-secret-psk",
+    country: "US",
+  });
+
+  it("writes the files this OctoPi image consumes", () => {
+    expect(files["custom.toml"]).toContain("config_version = 1");
+    expect(files["custom.toml"]).toContain('hostname = "octopi-mk3"');
+    expect(files["custom.toml"]).toContain('country = "US"');
+    expect(files["custom.toml"]).toContain('timezone = "America/New_York"');
+    expect(files["custom.toml"]).toContain("password_authentication = false");
+    expect(files["userconf.txt"]).toMatch(/^octopi:\$6\$/);
+    expect(files["wifi.nmconnection"]).toContain("ssid=example-iot");
+    expect(files["wifi.nmconnection"]).toContain("psk=super-secret-psk");
+    expect(files["custom.toml"]).not.toContain("octopi-wpa-supplicant");
+  });
+
+  it("redacts the Wi-Fi passphrase and password hash from the dry-run preview", () => {
+    const preview = redactFirstBoot(files, ["super-secret-psk"]);
+    const text = JSON.stringify(preview);
+    expect(text).not.toContain("super-secret-psk");
+    expect(text).not.toContain("$6$testsalt$testhashvalue");
+    expect(text).toContain("[redacted]");
+  });
+});
+
+describe("vault reads", () => {
+  it("accepts a literal ssid and reads only the existing passphrase key", async () => {
+    const calls = [];
+    const vault = {
+      async getSecret(key, opts) {
+        calls.push({ key, opts });
+        if (key === "HDC_UNIFI_SSID_EXAMPLE_A") return "existing-passphrase";
+        return "";
+      },
+      async setSecret() {
+        throw new Error("flash must not create a secret");
+      },
+    };
+    const wifi = await resolveWifiSecrets(normalizeDeployment(example), vault);
+    expect(wifi).toEqual({ ssid: "example-iot", psk: "existing-passphrase" });
+    expect(calls).toEqual([{ key: "HDC_UNIFI_SSID_EXAMPLE_A", opts: { optional: true } }]);
+  });
+
+  it("resolves ssid_vault_key and fails clearly when the key is missing", async () => {
+    const deployment = normalizeDeployment({
+      ...example,
+      wifi: { ssid_vault_key: "HDC_UNIFI_SSID_NAME", psk_vault_key: "HDC_UNIFI_SSID_EXAMPLE_A", country: "US" },
+    });
+    const vault = {
+      async getSecret(key, opts) {
+        expect(opts).toEqual({ optional: true });
+        if (key === "HDC_UNIFI_SSID_NAME") return "iot-ssid";
+        return "";
+      },
+    };
+    await expect(resolveWifiSecrets(deployment, vault)).rejects.toThrow(/HDC_UNIFI_SSID_EXAMPLE_A is missing/);
+    await expect(readExistingSecret(vault, "HDC_MISSING", "Wi-Fi")).rejects.toThrow(/does not create/);
+  });
+});
+
+describe("SSH and API plans", () => {
+  it("keeps secrets out of ssh argv", () => {
+    const deployment = normalizeDeployment(example);
+    const plan = deploySshPlan(deployment);
+    const text = JSON.stringify(plan);
+    expect(text).not.toContain("super-secret-psk");
+    expect(text).not.toContain("admin-password");
+    expect(plan.probe).toContain("-i");
+    expect(sshArgv({ user: "octopi", host: "192.0.2.80", privateKey: "/tmp/id", remote: "uname -s" }).join(" ")).not.toMatch(/password|psk/i);
+  });
+
+  it("plans OctoPrint 2.0.3 settings without embedding the API key", () => {
+    const deployment = selectDeployment({ deployments: [example] });
+    const patch = settingsPatch(deployment);
+    expect(patch.printerConnection.preferred.parameters).toEqual({ port: "AUTO", baudrate: 115200 });
+    expect(patch.webcam.webcamEnabled).toBe(false);
+    expect(patch.plugins.tracking.enabled).toBe(false);
+    expect(patch.server.onlineCheck.enabled).toBe(true);
+    expect(JSON.stringify(deployApiPlan(deployment))).not.toContain("HDC_OCTOPI");
+  });
+});
+
+function hooksUrl() {
+  const candidates = [
+    join(process.cwd(), "apps/hdc-cli/lib/package/preload.mjs"),
+    join(process.cwd(), "../hdc/apps/hdc-cli/lib/package/preload.mjs"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return pathToFileURL(candidate).href;
+  }
+  throw new Error("hdc package preload.mjs not found");
+}
+
+describe("flash script refusals", () => {
+  it("prints help before any config work", () => {
+    const result = spawnSync(process.execPath, ["--import", hooksUrl(), join(packageRoot, "flash", "run.mjs"), "--help"], {
+      encoding: "utf8",
+      env: { ...process.env, HDC_PRIVATE_ROOT: join(tmpdir(), "hdc-octopi-help-missing") },
+    });
+    expect(result.status).toBe(0);
+    expect(result.stderr).toContain("--disk");
+    expect(result.stdout).toBe("");
+  });
+
+  it("dry-run refuses a disk that matches neither serial nor model and size", () => {
+    const root = mkdtempSync(join(tmpdir(), "hdc-octopi-"));
+    const dir = join(root, "clumps", "services", "octopi");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "config.json"), `${JSON.stringify({ schema_version: 1, deployments: [example] }, null, 2)}\n`);
+    const fixture = join(root, "disk.json");
+    writeFileSync(
+      fixture,
+      JSON.stringify({
+        Number: 1,
+        SerialNumber: "",
+        Size: 8000000000,
+        BusType: "USB",
+        FriendlyName: "Other Reader",
+        Model: "Other Reader",
+        IsBoot: false,
+        IsSystem: false,
+        volumes: [{ DriveLetter: "D", FileSystemLabel: "boot" }],
+        systemDrive: "C",
+      }),
+    );
+    const result = spawnSync(
+      process.execPath,
+      ["--import", hooksUrl(), join(packageRoot, "flash", "run.mjs"), "--disk", "1", "--dry-run", "--disk-json", fixture],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HDC_PRIVATE_ROOT: root,
+          HDC_UNIFI_SSID_EXAMPLE_A: "existing-passphrase",
+        },
+      },
+    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/refusing disk/);
+    expect(result.stdout).not.toContain("existing-passphrase");
+    expect(result.stderr).not.toContain("existing-passphrase");
+  });
+
+  it("dry-run accepts the NORELSYS reader and redacts the passphrase", () => {
+    const root = mkdtempSync(join(tmpdir(), "hdc-octopi-"));
+    const dir = join(root, "clumps", "services", "octopi");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "config.json"), `${JSON.stringify({ schema_version: 1, deployments: [example] }, null, 2)}\n`);
+    const fixture = join(root, "disk.json");
+    writeFileSync(
+      fixture,
+      JSON.stringify({
+        Number: 1,
+        SerialNumber: "",
+        Size: 31200000000,
+        BusType: "USB",
+        FriendlyName: "NORELSYS 1081CS0",
+        Model: "NORELSYS 1081CS0",
+        IsBoot: false,
+        IsSystem: false,
+        volumes: [{ DriveLetter: "D", FileSystemLabel: "boot" }],
+        systemDrive: "C",
+      }),
+    );
+    const result = spawnSync(
+      process.execPath,
+      ["--import", hooksUrl(), join(packageRoot, "flash", "run.mjs"), "--disk", "1", "--dry-run", "--disk-json", fixture],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HDC_PRIVATE_ROOT: root,
+          HDC_UNIFI_SSID_EXAMPLE_A: "existing-passphrase",
+        },
+      },
+    );
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("NORELSYS 1081CS0");
+    expect(result.stdout).not.toContain("existing-passphrase");
+    expect(result.stderr).not.toContain("existing-passphrase");
+    expect(result.stdout).toContain("[redacted]");
+  });
+});
