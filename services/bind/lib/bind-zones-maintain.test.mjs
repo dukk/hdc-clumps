@@ -226,7 +226,7 @@ describe("bind zones maintain", () => {
     expect(text).toContain("+++ vm-bind-a:/etc/bind/hdc/local.conf");
     expect(text).toContain("--- vm-bind-b:/etc/bind/hdc/local.conf");
     expect(text).toContain("rndc reconfig");
-    expect(text).toContain(`rndc reload ${ZONE}`);
+    expect(text).toContain(`rndc reload '${ZONE}'`);
     expect(text).toContain("mode /var/lib/bind/zones/0_2_10_in-addr_arpa.zone");
     expect(text).toContain("-> bind:bind 644");
     expect(text).toContain("mode /etc/bind/hdc/local.conf");
@@ -266,6 +266,38 @@ describe("bind zones maintain", () => {
     expect(primary.files["/var/lib/bind/zones/0_2_10_in-addr_arpa.zone"]).toBe(LIVE_ZONE);
     expect(primary.files["/etc/bind/hdc/local.conf"]).toBe(primaryLocal);
     expect(secondary.files["/etc/bind/hdc/local.conf"]).toBe("secondary-local\n");
+    expect(primary.commands.some((cmd) => cmd.startsWith("mv -f "))).toBe(false);
+  });
+
+  it("thaws a zone that was already frozen when staged named-checkzone fails", async () => {
+    const primaryLocal = "primary-local\n";
+    const primary = fakeHost({
+      alreadyFrozen: true,
+      failCheckzone: true,
+      files: {
+        "/var/lib/bind/zones/0_2_10_in-addr_arpa.zone": LIVE_ZONE,
+        "/etc/bind/hdc/local.conf": primaryLocal,
+      },
+    });
+    const secondary = fakeHost({
+      files: { "/etc/bind/hdc/local.conf": "secondary-local\n" },
+    });
+    await expect(
+      runBindZonesMaintain({
+        servers: servers(primary, secondary),
+        zoneIds: [ZONE],
+        selectedZones: [ZONE],
+        zoneDefinitions,
+        ns,
+        dateSerial: "2026010102",
+        soaWaitMs: 20,
+        soaIntervalMs: 1,
+      }),
+    ).rejects.toThrow(/live files were not replaced/);
+    expect(primary.files["/var/lib/bind/zones/0_2_10_in-addr_arpa.zone"]).toBe(LIVE_ZONE);
+    expect(primary.files["/etc/bind/hdc/local.conf"]).toBe(primaryLocal);
+    expect(primary.commands.some((cmd) => cmd.startsWith("rndc thaw "))).toBe(true);
+    expect(primary.freezeState.frozen).toBe(false);
     expect(primary.commands.some((cmd) => cmd.startsWith("mv -f "))).toBe(false);
   });
 

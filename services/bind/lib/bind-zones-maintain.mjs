@@ -147,7 +147,7 @@ function bindReadableCheck(command) {
 function rndcCommands(server, zones) {
   /** @type {string[]} */
   const cmds = ["rndc reconfig"];
-  for (const zone of zones) cmds.push(`rndc reload ${zone}`);
+  for (const zone of zones) cmds.push(`rndc reload ${shellQuote(zone)}`);
   return cmds;
 }
 
@@ -324,6 +324,11 @@ export async function runBindZonesMaintain(opts) {
   process.on("SIGINT", thawOnExit);
   process.on("SIGTERM", thawOnExit);
 
+  // Zones already frozen before this run must thaw even if staging fails.
+  for (const planned of plannedZones) {
+    if (planned.frozen) frozen.push({ zone: planned.zone, exec: primary.exec });
+  }
+
   /** @type {{ server: typeof servers[number]; temps: string[] }[]} */
   const staged = [];
   try {
@@ -377,6 +382,7 @@ export async function runBindZonesMaintain(opts) {
     for (const item of staged) {
       for (const tmp of item.temps) removeUploadTemps(item.server.exec, tmp, `${tmp}.b64`);
     }
+    thawFrozenZones(frozen, log);
     process.off("SIGINT", thawOnExit);
     process.off("SIGTERM", thawOnExit);
     const detail = err instanceof Error ? err.message : String(err);
@@ -389,7 +395,9 @@ export async function runBindZonesMaintain(opts) {
     for (const planned of plannedZones) {
       if (!planned.dynamic) continue;
       freezeZone(primary.exec, planned.zone);
-      frozen.push({ zone: planned.zone, exec: primary.exec });
+      if (!frozen.some((item) => item.zone === planned.zone)) {
+        frozen.push({ zone: planned.zone, exec: primary.exec });
+      }
       log(`rndc freeze ${planned.zone}${planned.frozen ? " (already frozen)" : ""}`);
     }
 
