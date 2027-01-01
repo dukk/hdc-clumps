@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -680,27 +680,37 @@ describe("synology users and shares commands", () => {
   it("removes the password temp directory when the password file write fails", () => {
     const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith("hdc-syno-pw.")));
     const bin = mkdtempSync(join(tmpdir(), "hdc-syno-cat-"));
-    writeFileSync(join(bin, "cat"), "#!/bin/sh\nexit 1\n");
-    chmodSync(join(bin, "cat"), 0o755);
-    const ran = spawnSync("bash", ["-lc", passwordWriteScript()], {
-      encoding: "utf8",
-      input: SECRET,
-      env: allowlistedEnv({ PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}` }),
-    });
-    expect(ran.status).not.toBe(0);
-    expect(ran.stdout).not.toContain(SECRET);
-    expect(ran.stderr).not.toContain(SECRET);
-    const after = readdirSync("/tmp").filter((name) => name.startsWith("hdc-syno-pw.") && !before.has(name));
-    expect(after).toEqual([]);
+    let liveRoot = "";
+    try {
+      writeFileSync(join(bin, "cat"), "#!/bin/sh\nexit 1\n");
+      chmodSync(join(bin, "cat"), 0o755);
+      const ran = spawnSync("bash", ["-c", passwordWriteScript()], {
+        encoding: "utf8",
+        input: SECRET,
+        env: allowlistedEnv({ PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}` }),
+      });
+      expect(ran.status).not.toBe(0);
+      expect(ran.stdout).not.toContain(SECRET);
+      expect(ran.stderr).not.toContain(SECRET);
+      const after = readdirSync("/tmp").filter((name) => name.startsWith("hdc-syno-pw.") && !before.has(name));
+      expect(after).toEqual([]);
 
-    const state = baseState();
-    state.failPasswordWrite = true;
-    const live = harness({ users: [{ ...dylan, home: false }] }, state);
-    const failed = live.run("maintain", ["--only", "users", "--system-id", "nas-b", "--no-report"]);
-    expect(failed.status).not.toBe(0);
-    expect(failed.stderr + failed.stdout).toMatch(/password file write failed for dylan/);
-    expect(JSON.parse(readFileSync(live.fake.state, "utf8")).passwordCleanups).toBeGreaterThan(0);
-    expect(failed.stderr + failed.stdout).not.toContain(SECRET);
+      const state = baseState();
+      state.failPasswordWrite = true;
+      const live = harness({ users: [{ ...dylan, home: false }] }, state);
+      liveRoot = live.root;
+      const failed = live.run("maintain", ["--only", "users", "--system-id", "nas-b", "--no-report"]);
+      expect(failed.status).not.toBe(0);
+      expect(failed.stderr + failed.stdout).toMatch(/password file write failed for dylan/);
+      expect(JSON.parse(readFileSync(live.fake.state, "utf8")).passwordCleanups).toBeGreaterThan(0);
+      expect(failed.stderr + failed.stdout).not.toContain(SECRET);
+    } finally {
+      for (const name of readdirSync("/tmp").filter((entry) => entry.startsWith("hdc-syno-pw.") && !before.has(entry))) {
+        rmSync(join("/tmp", name), { recursive: true, force: true });
+      }
+      rmSync(bin, { recursive: true, force: true });
+      if (liveRoot) rmSync(liveRoot, { recursive: true, force: true });
+    }
   });
 
   it("reports remediation when the password set fails after the user is created", () => {
