@@ -155,6 +155,60 @@ describe("reservation writes", () => {
     expect(failed.error).toMatch(/local_dns_record/);
   });
 
+  it("moves one MAC from a LAN reservation to an IoT reservation on the same client record", async () => {
+    const lanUser = user({
+      use_fixedip: true,
+      fixed_ip: "192.0.2.20",
+      network_id: LEGACY,
+    });
+    const api = createApi([lanUser]);
+    const plan = planReservationSync({
+      declared: [
+        { id: NET, name: "lan-example", subnet: "192.0.2.0/24", gateway: "192.0.2.1", reservations: [] },
+        {
+          id: NET_B,
+          name: "iot-example",
+          subnet: "198.51.100.0/24",
+          gateway: "198.51.100.1",
+          reservations: [{ mac: "02:00:00:00:00:01", ip: "198.51.100.20" }],
+        },
+      ],
+      users: [lanUser],
+      classicNetworks: [
+        classicNetwork(),
+        classicNetwork({
+          _id: "dddddddddddddddddddddddd",
+          name: "iot-example",
+          external_id: NET_B,
+          legacy_id: LEGACY_B,
+          ip_subnet: "198.51.100.0/24",
+        }),
+      ],
+      liveNetworks: [
+        { id: NET, name: "lan-example", subnet: "192.0.2.0/24", gateway: "192.0.2.1" },
+        { id: NET_B, name: "iot-example", subnet: "198.51.100.0/24", gateway: "198.51.100.1" },
+      ],
+    });
+    expect(plan.writes).toHaveLength(1);
+    expect(plan.writes[0].body).toEqual({
+      _id: "user-a",
+      use_fixedip: true,
+      fixed_ip: "198.51.100.20",
+      network_id: LEGACY_B,
+    });
+    const result = await applyReservationSync(api, plan, { dryRun: false, log: () => {} });
+    expect(result.ok).toBe(true);
+    expect(api.calls.filter((call) => call.method === "putUser")).toHaveLength(1);
+    expect(api.store.size).toBe(1);
+    expect(api.store.get("user-a")).toMatchObject({
+      _id: "user-a",
+      mac: "02:00:00:00:00:01",
+      use_fixedip: true,
+      fixed_ip: "198.51.100.20",
+      network_id: LEGACY_B,
+    });
+  });
+
   it("is a no-op when the reservation already matches", async () => {
     const api = createApi([user()]);
     const plan = planReservationSync({
@@ -242,6 +296,68 @@ describe("reservation writes", () => {
     await applyReservationSync(api, plan, { dryRun: false, log: () => {} });
     expect(api.store.has("user-b")).toBe(true);
     expect(api.store.get("user-b").use_fixedip).toBe(false);
+  });
+
+  it("does not prune a MAC that is declared on another configured network", () => {
+    const printer = user({
+      use_fixedip: true,
+      fixed_ip: "192.0.2.20",
+      network_id: LEGACY,
+    });
+    const stale = user({
+      _id: "user-b",
+      mac: "02:00:00:00:00:02",
+      fixed_ip: "192.0.2.22",
+      local_dns_record: "",
+      local_dns_record_enabled: false,
+    });
+    const plan = planReservationSync({
+      declared: [
+        {
+          id: NET,
+          name: "lan-example",
+          subnet: "192.0.2.0/24",
+          gateway: "192.0.2.1",
+          reservations: [{ mac: "02:00:00:00:00:03", ip: "192.0.2.23" }],
+        },
+        {
+          id: NET_B,
+          name: "iot-example",
+          subnet: "198.51.100.0/24",
+          gateway: "198.51.100.1",
+          reservations: [{ mac: "02:00:00:00:00:01", ip: "198.51.100.20" }],
+        },
+      ],
+      users: [
+        printer,
+        stale,
+        user({
+          _id: "user-c",
+          mac: "02:00:00:00:00:03",
+          fixed_ip: "192.0.2.23",
+          local_dns_record: "",
+          local_dns_record_enabled: false,
+        }),
+      ],
+      classicNetworks: [
+        classicNetwork(),
+        classicNetwork({
+          _id: "dddddddddddddddddddddddd",
+          name: "iot-example",
+          external_id: NET_B,
+          legacy_id: LEGACY_B,
+          ip_subnet: "198.51.100.0/24",
+        }),
+      ],
+      liveNetworks: [
+        { id: NET, name: "lan-example", subnet: "192.0.2.0/24", gateway: "192.0.2.1" },
+        { id: NET_B, name: "iot-example", subnet: "198.51.100.0/24", gateway: "198.51.100.1" },
+      ],
+      pruneReservations: true,
+    });
+    expect(plan.writes.filter((row) => row.action === "clear").map((row) => row.mac)).toEqual(["02:00:00:00:00:02"]);
+    expect(plan.writes.some((row) => row.action === "set" && row.mac === "02:00:00:00:00:01")).toBe(true);
+    expect(plan.notes.join(" ")).toMatch(/02:00:00:00:00:01/);
   });
 
   it("warns when a connected client holds the IP and notes a local DNS IP change", () => {

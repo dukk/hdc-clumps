@@ -30,6 +30,8 @@ import {
 import { applyNetworkSync, liveNetworkView, planNetworkSync } from "hdc/package/unifi-networks.mjs";
 import { classicSetClientReservation } from "hdc/package/unifi-api.mjs";
 import { applyReservationSync, listReservations, mapClassicNetworks, planReservationSync } from "hdc/package/unifi-reservations.mjs";
+import { createLiveSwitchPortApi, fetchSwitchPortSnapshot } from "hdc/package/unifi-switch-ports-live.mjs";
+import { applySwitchPortSync, planSwitchPortSync } from "hdc/package/unifi-switch-ports.mjs";
 import { resolveControllerAddress } from "hdc/package/unifi-netaddr.mjs";
 import { createLiveFirewallApi, fetchFirewallOrdering } from "hdc/package/unifi-firewall-live.mjs";
 import { applyFirewallSync, assertNatWritable, planFirewallSync } from "hdc/package/unifi-firewall.mjs";
@@ -355,6 +357,53 @@ async function main() {
     }
   } else if (Boolean(only && only.has("reservations")) || pruneReservations) {
     throw new Error("Reservation maintain cannot combine with --block/--unblock/--rule");
+  }
+
+  const declaredSwitchPorts = Array.isArray(ctx.config.switchPorts) ? ctx.config.switchPorts : [];
+  const runSwitchPorts =
+    Boolean(only && only.has("switch-ports")) ||
+    (!only && !networkFilters.length && !ssidFilters.length && declaredSwitchPorts.length > 0);
+  if (Boolean(only && only.has("switch-ports")) && !declaredSwitchPorts.length) {
+    throw new Error("No switch_ports[] entries in config");
+  }
+  if (runSwitchPorts && !ipBlockMode && !ruleId) {
+    log(`Switch port maintain${only && only.has("switch-ports") ? " (--only switch-ports)" : ""}`);
+    const switchApi = createLiveSwitchPortApi(ctx);
+    const snapshot = await fetchSwitchPortSnapshot(switchApi, log);
+    const switchPlan = planSwitchPortSync({
+      desired: declaredSwitchPorts,
+      devices: snapshot.devices,
+      profiles: snapshot.profiles,
+      networks: snapshot.networks,
+      stations: snapshot.stations,
+      protectedClients: ctx.config.protectedClients ?? [],
+      controllerAddress: ctx.config.controllerAddress ?? "",
+    });
+    const switchResult = await applySwitchPortSync(switchApi, switchPlan, {
+      dryRun: reportCtx.dryRun,
+      log,
+    });
+    stdoutPayload.switch_port_plan = { diffs: switchPlan.diffs, refusals: switchPlan.refusals };
+    stdoutPayload.switch_port_applied = switchResult.applied;
+    if (!switchResult.ok) {
+      log(switchResult.error);
+      setOutcome(reportCtx, { ok: false, dryRun: reportCtx.dryRun, exitCode: 1 });
+      setStdoutPayload(reportCtx, stdoutPayload);
+      await runOperationReportTail({
+        ctx: reportCtx,
+        clumpRoot,
+        repoRoot: repoRoot(),
+        verb,
+        argv,
+        log,
+        ok: false,
+        payload: reportCtx.stdoutPayload,
+      });
+      process.exitCode = 1;
+      return;
+    }
+  } else if (Boolean(only && only.has("switch-ports"))) {
+    throw new Error("Switch port maintain cannot combine with --block/--unblock/--rule");
   }
 
   if (Boolean(only && only.has("firewall")) && !firewallDeclared) {

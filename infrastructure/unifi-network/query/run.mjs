@@ -16,6 +16,8 @@ import { formatSsidQueryBlock, ssidQueryRecord } from "hdc/package/unifi-ssid.mj
 import { createLiveNetworkApi, fetchLiveNetworkDetails } from "hdc/package/unifi-networks-live.mjs";
 import { formatNetworkQueryBlock, liveNetworkView, networkQueryRecord } from "hdc/package/unifi-networks.mjs";
 import { classicNatRuleCount } from "hdc/package/unifi-api.mjs";
+import { createLiveSwitchPortApi, fetchSwitchPortSnapshot } from "hdc/package/unifi-switch-ports-live.mjs";
+import { formatSwitchPortQuery, listSwitchPorts } from "hdc/package/unifi-switch-ports.mjs";
 import { formatReservationLine, listReservations, mapClassicNetworks } from "hdc/package/unifi-reservations.mjs";
 import { createLiveFirewallApi, fetchFirewallOrdering } from "hdc/package/unifi-firewall-live.mjs";
 import { formatPolicyQueryBlock, formatZoneQueryBlock, policyView, zoneView } from "hdc/package/unifi-firewall.mjs";
@@ -433,6 +435,8 @@ const CLIENT_EXPORT_KEYS = new Set([
   "connectedAt",
   "access",
   "uplinkDeviceId",
+  "sw_mac",
+  "sw_port",
 ]);
 
 const PENDING_DEVICE_EXPORT_KEYS = new Set([
@@ -500,6 +504,11 @@ function formatClientBlock(row) {
   lines.push(`— ${name}${type ? ` [${type}]` : ""}`);
   if (typeof row.ipAddress === "string" && row.ipAddress) lines.push(`  IP: ${row.ipAddress}`);
   if (typeof row.macAddress === "string" && row.macAddress) lines.push(`  MAC: ${row.macAddress}`);
+  const swMac = typeof row.sw_mac === "string" ? row.sw_mac.trim() : "";
+  const swPort = row.sw_port;
+  if (swMac || swPort !== undefined && swPort !== null && swPort !== "") {
+    lines.push(`  Switch: ${swMac || "(unknown)"} port ${swPort ?? "(unknown)"}`);
+  }
   if (typeof row.connectedAt === "string" && row.connectedAt) lines.push(`  Connected: ${row.connectedAt}`);
   const access = row.access && typeof row.access === "object" && !Array.isArray(row.access) ? row.access : null;
   if (access && typeof access.type === "string") {
@@ -635,6 +644,13 @@ async function main() {
   const yes = flags.yes === "1";
   const ssidFilters = parsed.ssids;
   const networkFilters = parsed.networks;
+  const switchPorts = parsed.flags["switch-ports"] === "1";
+  const deviceFilter = parsed.flags.device ?? "";
+  if (deviceFilter && !switchPorts) {
+    errout.write("[unifi-network] --device requires --switch-ports\n");
+    process.exitCode = 1;
+    return;
+  }
 
   logUser(`query starting (cwd: ${process.cwd().replace(/\\/g, "/")})`);
   logUser(`clump root: ${clumpRoot.replace(/\\/g, "/")}`);
@@ -940,6 +956,28 @@ async function main() {
     for (const c of clientRows) errout.write(formatClientBlock(c));
   }
 
+  /** @type {ReturnType<typeof listSwitchPorts>} */
+  let switchPortRows = [];
+  if (switchPorts) {
+    logUser("Listing switch ports from classic stat/device, rest/portconf, rest/networkconf, and stat/sta");
+    const switchApi = createLiveSwitchPortApi({
+      base,
+      apiKey,
+      classicSiteKey,
+      rejectUnauthorized,
+    });
+    const snapshot = await fetchSwitchPortSnapshot(switchApi, logUser);
+    switchPortRows = listSwitchPorts({
+      devices: snapshot.devices,
+      profiles: snapshot.profiles,
+      networks: snapshot.networks,
+      stations: snapshot.stations,
+      deviceFilter,
+    });
+    errout.write(`\n[unifi-network] — Switch ports (${switchPortRows.length} switch(es)) —\n\n`);
+    errout.write(formatSwitchPortQuery(switchPortRows));
+  }
+
   if (pendingDeviceRows.length) {
     errout.write(`\n[unifi-network] — Pending adoption (${pendingDeviceRows.length}) —\n\n`);
     for (const p of pendingDeviceRows) errout.write(formatPendingDeviceBlock(p));
@@ -1099,6 +1137,7 @@ async function main() {
     firewall_zone_count: firewall_zones.length,
     firewall_policy_count: firewall_policies.length,
     port_forward_count: port_forwards.length,
+    switch_ports: switchPortRows,
     ssid_count: ssids.length,
     ssids,
     network_detail_count: network_details.length,

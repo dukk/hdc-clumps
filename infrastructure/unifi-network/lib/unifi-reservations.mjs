@@ -210,9 +210,18 @@ export function planReservationSync(opts) {
       }
     }
     if (opts.pruneReservations && entry.reservations && entry.reservations.length) {
+      const reservedElsewhere = new Set();
+      for (const other of opts.declared) {
+        if (other === entry || !Array.isArray(other.reservations)) continue;
+        for (const row of other.reservations) reservedElsewhere.add(row.mac);
+      }
       for (const reservation of live) {
         if (reservation.officialNetworkId !== target.officialId) continue;
         if (declaredMacs.has(reservation.mac)) continue;
+        if (reservedElsewhere.has(reservation.mac)) {
+          notes.push(`Reservation ${reservation.mac} stays; it is declared on another configured network`);
+          continue;
+        }
         const user = usersByMac.get(reservation.mac);
         if (!user) continue;
         writes.push({

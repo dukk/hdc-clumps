@@ -496,6 +496,74 @@ export async function classicActiveStations(base, apiKey, siteId, rejectUnauthor
 }
 
 /**
+ * Adopted devices, including switch port_table and port_overrides.
+ * aiounifi reads GET /stat/device; Art-of-WiFi posts an optional MAC filter to the same path.
+ * @param {string} base
+ * @param {string} apiKey
+ * @param {string} siteId
+ * @param {boolean} rejectUnauthorized
+ */
+export async function classicStatDevices(base, apiKey, siteId, rejectUnauthorized) {
+  const pathSeg = encodeURIComponent(siteId);
+  const url = `${base}/proxy/network/api/s/${pathSeg}/stat/device`;
+  const headers = {
+    Accept: "application/json",
+    "X-API-KEY": apiKey,
+  };
+  try {
+    const body = await requestJson({ url, headers, rejectUnauthorized });
+    return classicDataArray(body);
+  } catch (e) {
+    // @ts-expect-error statusCode
+    if (!e || typeof e !== "object" || (e.statusCode !== 404 && e.statusCode !== 405)) throw e;
+  }
+  const body = await requestJson({
+    url,
+    method: "POST",
+    headers: { ...headers, "Content-Type": "application/json" },
+    body: "{}",
+    rejectUnauthorized,
+  });
+  return classicDataArray(body);
+}
+
+/**
+ * Switch port profiles. py-unifi lists GET /rest/portconf.
+ * @param {string} base
+ * @param {string} apiKey
+ * @param {string} siteId
+ * @param {boolean} rejectUnauthorized
+ */
+export async function classicPortProfiles(base, apiKey, siteId, rejectUnauthorized) {
+  return classicRestList(base, apiKey, siteId, "portconf", rejectUnauthorized);
+}
+
+/**
+ * Replace a device's full port_overrides array. The controller has no per-port write.
+ * @param {string} base
+ * @param {string} apiKey
+ * @param {string} siteId
+ * @param {string} deviceId
+ * @param {Record<string, unknown>[]} portOverrides
+ * @param {boolean} rejectUnauthorized
+ */
+export async function classicSetDevicePortOverrides(base, apiKey, siteId, deviceId, portOverrides, rejectUnauthorized) {
+  const id = String(deviceId ?? "").trim();
+  if (!id) throw new Error("classicSetDevicePortOverrides: missing device _id");
+  if (!Array.isArray(portOverrides)) throw new Error("classicSetDevicePortOverrides: port_overrides must be an array");
+  return classicRestWrite(
+    base,
+    apiKey,
+    siteId,
+    "device",
+    "PUT",
+    { port_overrides: portOverrides },
+    id,
+    rejectUnauthorized,
+  );
+}
+
+/**
  * Known clients (rest/user) with classic site-key fallback.
  * @param {string} base
  * @param {string} apiKey

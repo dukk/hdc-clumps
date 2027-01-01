@@ -73,6 +73,17 @@
       "passphrase_vault_key": "HDC_UNIFI_SSID_EXAMPLE_A"
     }
   ],
+  "protected_clients": ["02:00:00:00:00:20"],
+  "switch_ports": [
+    {
+      "device": "02:00:00:00:00:10",
+      "port": 2,
+      "native_network": "aaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "example-access",
+      "allow_convert_trunk": false,
+      "allow_empty_port": false
+    }
+  ],
   "port_forwards": [
     {
       "id": "pf-example-service",
