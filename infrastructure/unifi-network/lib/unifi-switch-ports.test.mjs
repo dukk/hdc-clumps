@@ -271,7 +271,7 @@ describe("switch port query", () => {
       protected_clients: [LAP_MAC],
     });
     expect(cfg.switchPorts).toEqual([
-      { device: SWITCH_MAC, port: 2, nativeNetwork: IOT, name: "Desk IoT", allowConvertTrunk: false },
+      { device: SWITCH_MAC, port: 2, nativeNetwork: IOT, name: "Desk IoT", allowConvertTrunk: false, allowEmptyPort: false },
     ]);
     expect(cfg.protectedClients).toEqual([LAP_MAC]);
   });
@@ -296,6 +296,7 @@ describe("switch port maintain", () => {
       setting_preference: "manual",
       native_networkconf_id: IOT,
       tagged_vlan_mgmt: "block_all",
+      forward: "native",
     });
   });
 
@@ -396,7 +397,10 @@ describe("switch port maintain", () => {
             stormctrl_bcast_rate: 100,
             lldpmed_enabled: true,
             autoneg: true,
+            speed: 1000,
+            full_duplex: true,
             isolation: false,
+            tagged_networkconf_ids: [LAN],
             mac_table: [{ mac: printer }],
           }
         : row,
@@ -423,14 +427,17 @@ describe("switch port maintain", () => {
       native_networkconf_id: IOT,
       tagged_vlan_mgmt: "block_all",
       name: "Printer IoT",
-      forward: "all",
+      forward: "native",
       excluded_networkconf_ids: [],
+      tagged_networkconf_ids: [],
       stp_port_mode: true,
       stormctrl_bcast_rate: 100,
       lldpmed_enabled: true,
       autoneg: true,
       isolation: false,
     });
+    expect(override.speed).toBeUndefined();
+    expect(override.full_duplex).toBeUndefined();
     expect(plan.diffs[0]).toContain("before null");
     expect(plan.diffs[0]).toContain('"tagged_vlan_mgmt":"block_all"');
   });
@@ -635,5 +642,109 @@ describe("switch port maintain", () => {
       { dryRun: false, log: () => {} },
     );
     expect(result.ok).toBe(true);
+  });
+
+  it("refuses an unprofiled port whose port_table shows a custom trunk", () => {
+    const cases = [
+      { forward: "customize" },
+      { tagged_vlan_mgmt: "custom" },
+      { tagged_networkconf_ids: [IOT] },
+      { excluded_networkconf_ids: [LAN] },
+    ];
+    for (const fields of cases) {
+      const device = switchDevice();
+      device.port_table = [
+        ...device.port_table,
+        {
+          port_idx: 10,
+          name: "Bare custom",
+          is_uplink: false,
+          up: true,
+          speed: 1000,
+          op_mode: "switch",
+          mac_table: [{ mac: "02:00:00:00:00:50" }],
+          ...fields,
+        },
+      ];
+      const plan = planSwitchPortSync({
+        desired: [{ device: SWITCH_MAC, port: 10, nativeNetwork: IOT, name: "", allowConvertTrunk: false }],
+        ...snapshot(device),
+        protectedClients: [],
+        controllerAddress: "192.0.2.1",
+      });
+      expect(plan.ok).toBe(false);
+      expect(plan.refusals.join(" ")).toMatch(/custom trunk/);
+      expect(plan.writes).toEqual([]);
+    }
+  });
+
+  it("refuses a default All port with no client unless allow_empty_port is set", () => {
+    const device = switchDevice();
+    const empty = planSwitchPortSync({
+      desired: [{ device: SWITCH_MAC, port: 3, nativeNetwork: IOT, name: "", allowConvertTrunk: false, allowEmptyPort: false }],
+      ...snapshot(device),
+      protectedClients: [],
+      controllerAddress: "192.0.2.1",
+    });
+    expect(empty.ok).toBe(false);
+    expect(empty.refusals.join(" ")).toMatch(/no client seen; plug in the device or set allow_empty_port: true/);
+    const allowed = planSwitchPortSync({
+      desired: [{ device: SWITCH_MAC, port: 3, nativeNetwork: IOT, name: "", allowConvertTrunk: false, allowEmptyPort: true }],
+      ...snapshot(device),
+      protectedClients: [],
+      controllerAddress: "192.0.2.1",
+    });
+    expect(allowed.ok).toBe(true);
+    expect(allowed.writes).toHaveLength(1);
+  });
+
+  it("copies fixed speed only when the stored profile disables autoneg", () => {
+    const device = switchDevice();
+    device.port_table = device.port_table.map((row) =>
+      row.port_idx === 2 ? { ...row, portconf_id: "999999999999999999999999", autoneg: true, speed: 1000, full_duplex: true } : row,
+    );
+    const fixedProfiles = [
+      ...profiles(),
+      {
+        _id: "999999999999999999999999",
+        name: "Fixed 100",
+        forward: "native",
+        native_networkconf_id: LAN,
+        tagged_vlan_mgmt: "block_all",
+        autoneg: false,
+        speed: 100,
+        full_duplex: false,
+      },
+    ];
+    const merged = mergePortOverride(device, 2, IOT, "", fixedProfiles);
+    const desk = merged.find((row) => row.port_idx === 2);
+    expect(desk.autoneg).toBe(false);
+    expect(desk.speed).toBe(100);
+    expect(desk.full_duplex).toBe(false);
+  });
+
+  it("fails readback when the port stays a trunk", async () => {
+    const device = switchDevice();
+    const plan = planFor(2, { name: "Desk IoT" });
+    const result = await applySwitchPortSync(
+      {
+        async putPortOverrides() {},
+        async listDevices() {
+          return [
+            {
+              ...structuredClone(device),
+              port_overrides: plan.writes[0].portOverrides.map((row) =>
+                row.port_idx === 2 ? { ...row, tagged_vlan_mgmt: "block_all", forward: "all" } : row,
+              ),
+            },
+            controller(),
+          ];
+        },
+      },
+      plan,
+      { dryRun: false, log: () => {} },
+    );
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/forward/);
   });
 });

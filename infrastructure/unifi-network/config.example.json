@@ -80,7 +80,8 @@
       "port": 2,
       "native_network": "aaaaaaaaaaaaaaaaaaaaaaaa",
       "name": "example-access",
-      "allow_convert_trunk": false
+      "allow_convert_trunk": false,
+      "allow_empty_port": false
     }
   ],
   "port_forwards": [

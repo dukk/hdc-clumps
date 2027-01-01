@@ -10,6 +10,8 @@
  * UniFi help: Allow All is the default trunk; Block All is an access port.
  * filipowm device docs: setting_preference manual is required for per-port VLAN overrides to persist;
  * tagged_vlan_mgmt is auto, block_all, or custom; forward native is an access port.
+ * ubiquiti-community terraform-provider-unifi issue 593: the controller stores block_all with forward native.
+ * filipowm port_profile: speed and full_duplex apply when auto-negotiation is disabled.
  */
 
 import { normalizeMac, strField } from "./unifi-netaddr.mjs";
@@ -59,12 +61,12 @@ const PORT_SETTING_KEYS = [
 
 /**
  * @param {unknown} raw
- * @returns {{ device: string; port: number; nativeNetwork: string; name: string; allowConvertTrunk: boolean }[]}
+ * @returns {{ device: string; port: number; nativeNetwork: string; name: string; allowConvertTrunk: boolean; allowEmptyPort: boolean }[]}
  */
 export function normalizeSwitchPortConfig(raw) {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) throw new Error("switch_ports must be an array");
-  /** @type {{ device: string; port: number; nativeNetwork: string; name: string; allowConvertTrunk: boolean }[]} */
+  /** @type {{ device: string; port: number; nativeNetwork: string; name: string; allowConvertTrunk: boolean; allowEmptyPort: boolean }[]} */
   const rows = [];
   const seen = new Set();
   for (const [index, item] of raw.entries()) {
@@ -85,6 +87,9 @@ export function normalizeSwitchPortConfig(raw) {
     if (row.allow_convert_trunk !== undefined && typeof row.allow_convert_trunk !== "boolean") {
       throw new Error(`switch_ports[${index}].allow_convert_trunk must be a boolean`);
     }
+    if (row.allow_empty_port !== undefined && typeof row.allow_empty_port !== "boolean") {
+      throw new Error(`switch_ports[${index}].allow_empty_port must be a boolean`);
+    }
     const key = `${device.toLowerCase()}#${port}`;
     if (seen.has(key)) throw new Error(`switch_ports lists ${device} port ${port} more than once`);
     seen.add(key);
@@ -94,6 +99,7 @@ export function normalizeSwitchPortConfig(raw) {
       nativeNetwork,
       name,
       allowConvertTrunk: row.allow_convert_trunk === true,
+      allowEmptyPort: row.allow_empty_port === true,
     });
   }
   return rows;
@@ -294,13 +300,18 @@ export function describeSwitchPort(device, portIdx, profiles, networks) {
   const excludedIds = idList(effectiveField(override, profile, table, "excluded_networkconf_ids"));
   const voiceId = strField(effectiveField(override, profile, table, "voice_networkconf_id"));
   const profileName = profile ? strField(profile.name) : "";
-  const defaultProfile = isDefaultProfile(profile) || (!profile && !override && (forward === "all" || taggedMgmt === "auto" || !portconfId));
+  const unprofiledCustom =
+    !profile &&
+    !override &&
+    (taggedMgmt === "custom" || forward === "customize" || taggedIds.length > 0 || excludedIds.length > 0);
+  const defaultProfile =
+    isDefaultProfile(profile) ||
+    (!profile && !override && !unprofiledCustom && (forward === "all" || taggedMgmt === "auto" || !portconfId));
   const taggedAll =
     forward === "all" ||
     profileName.toLowerCase() === "all" ||
     taggedMgmt === "auto" ||
-    (taggedMgmt === "custom" && taggedIds.length === 0 && excludedIds.length === 0) ||
-    (!override && !profile && (forward === "all" || taggedMgmt === "auto" || taggedIds.length > 0));
+    (!override && !profile && !unprofiledCustom && (forward === "all" || taggedMgmt === "auto"));
   /** @type {string[] | "all"} */
   let tagged = [];
   if (taggedAll) tagged = "all";
@@ -322,10 +333,12 @@ export function describeSwitchPort(device, portIdx, profiles, networks) {
   const settingPreference = strField(override?.setting_preference);
   const customTrunk =
     Boolean(voiceId) ||
+    unprofiledCustom ||
     (!defaultProfile && hasTagged) ||
     (settingPreference === "manual" && forward === "customize" && hasTagged);
   const access =
-    taggedMgmt === "block_all" || (taggedMgmt === "" && forward === "native" && !voiceId);
+    (taggedMgmt === "block_all" && (forward === "" || forward === "native") && !voiceId) ||
+    (taggedMgmt === "" && forward === "native" && !voiceId);
   const opMode = strField(effectiveField(override, profile, table, "op_mode")) || strField(table.op_mode) || "switch";
   const aggregateMembers = Array.isArray(override?.aggregate_members)
     ? override.aggregate_members
@@ -514,6 +527,7 @@ export function formatSwitchPortQuery(switches) {
  * @param {string[]} opts.protectedClients
  * @param {string} [opts.controllerAddress]
  * @param {boolean} [opts.allowConvertTrunk]
+ * @param {boolean} [opts.allowEmptyPort]
  */
 export function switchPortRefusal(opts) {
   const view = opts.view;
@@ -561,6 +575,9 @@ export function switchPortRefusal(opts) {
   if ((view.defaultProfile || view.hasTagged) && !view.customTrunk) {
     const edge = !view.isUplink && !view.aggregated && opts.neighbors.length === 0 && opts.clients.length <= 1;
     if (!edge) return `port ${opts.portIdx} is not an edge port`;
+    if (view.defaultProfile && opts.clients.length === 0 && !opts.allowEmptyPort) {
+      return `port ${opts.portIdx} has no client seen; plug in the device or set allow_empty_port: true`;
+    }
   }
   return "";
 }
@@ -572,7 +589,19 @@ export function switchPortRefusal(opts) {
 function settingsFromPort(table, profile) {
   /** @type {Record<string, unknown>} */
   const next = {};
+  const storedAutoneg = profile && Object.prototype.hasOwnProperty.call(profile, "autoneg") ? profile.autoneg : undefined;
   for (const key of PORT_SETTING_KEYS) {
+    if (key === "speed" || key === "full_duplex") {
+      if (storedAutoneg !== false) continue;
+      if (profile && Object.prototype.hasOwnProperty.call(profile, key) && profile[key] !== undefined) next[key] = profile[key];
+      else if (table && Object.prototype.hasOwnProperty.call(table, key) && table[key] !== undefined) next[key] = table[key];
+      continue;
+    }
+    if (key === "autoneg") {
+      if (profile && Object.prototype.hasOwnProperty.call(profile, "autoneg") && profile.autoneg !== undefined) next.autoneg = profile.autoneg;
+      else if (table && Object.prototype.hasOwnProperty.call(table, "autoneg") && table.autoneg !== undefined) next.autoneg = table.autoneg;
+      continue;
+    }
     if (table && Object.prototype.hasOwnProperty.call(table, key) && table[key] !== undefined) next[key] = table[key];
     else if (profile && Object.prototype.hasOwnProperty.call(profile, key) && profile[key] !== undefined) next[key] = profile[key];
   }
@@ -604,8 +633,12 @@ export function mergePortOverride(device, portIdx, nativeNetworkId, name, profil
   next.port_idx = portIdx;
   next.setting_preference = "manual";
   next.native_networkconf_id = nativeNetworkId;
-  if (mode === "tagged_vlan_mgmt") next.tagged_vlan_mgmt = "block_all";
-  else next.forward = "native";
+  if (mode === "tagged_vlan_mgmt") {
+    next.tagged_vlan_mgmt = "block_all";
+    next.forward = "native";
+    next.tagged_networkconf_ids = [];
+    next.excluded_networkconf_ids = [];
+  } else next.forward = "native";
   if (name) next.name = name;
   if (next.voice_networkconf_id) next.voice_networkconf_id = "";
   if (index >= 0) current[index] = next;
@@ -622,8 +655,11 @@ export function overrideReadbackErrors(override, expected) {
   const errors = [];
   if (strField(override.native_networkconf_id) !== expected.nativeNetworkId) errors.push("native_networkconf_id");
   if (strField(override.setting_preference) !== "manual") errors.push("setting_preference");
-  if (expected.accessMode === "tagged_vlan_mgmt" && strField(override.tagged_vlan_mgmt) !== "block_all") {
-    errors.push("tagged_vlan_mgmt");
+  if (expected.accessMode === "tagged_vlan_mgmt") {
+    if (strField(override.tagged_vlan_mgmt) !== "block_all") errors.push("tagged_vlan_mgmt");
+    if (strField(override.forward) !== "native") errors.push("forward");
+    if (idList(override.tagged_networkconf_ids).length) errors.push("tagged_networkconf_ids");
+    if (idList(override.excluded_networkconf_ids).length) errors.push("excluded_networkconf_ids");
   }
   if (expected.accessMode === "forward" && strField(override.forward) !== "native") errors.push("forward");
   if (expected.name && strField(override.name) !== expected.name) errors.push("name");
@@ -670,7 +706,7 @@ function overrideJson(override) {
 
 /**
  * @param {object} opts
- * @param {{ device: string; port: number; nativeNetwork: string; name: string; allowConvertTrunk?: boolean }[]} opts.desired
+ * @param {{ device: string; port: number; nativeNetwork: string; name: string; allowConvertTrunk?: boolean; allowEmptyPort?: boolean }[]} opts.desired
  * @param {Record<string, unknown>[]} opts.devices
  * @param {Record<string, unknown>[]} opts.profiles
  * @param {Record<string, unknown>[]} opts.networks
@@ -730,6 +766,7 @@ export function planSwitchPortSync(opts) {
       protectedClients: opts.protectedClients,
       controllerAddress: opts.controllerAddress,
       allowConvertTrunk: item.allowConvertTrunk === true,
+      allowEmptyPort: item.allowEmptyPort === true,
     });
     if (refusal) {
       refusals.push(`${strField(device.name) || item.device}: ${refusal}`);
