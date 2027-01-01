@@ -1,0 +1,22 @@
+{
+  "id": "octopi",
+  "title": "OctoPi (OctoPrint on Raspberry Pi)",
+  "inventory_docs": [
+    "operations/inventory/systems/physical/octopi-mk3.json",
+    "operations/inventory/services/octopi.json"
+  ],
+  "operation_report": {
+    "next_steps": [
+      "Flash the card on the Windows workstation, then boot the Pi and wait for first boot to finish.",
+      "Run deploy so OctoPrint access control, the Prusa MK3 profile, and the hdc application key are in place.",
+      "Query the host and confirm the printer profile and connection state. The API key is not printed."
+    ]
+  },
+  "verbs": {
+    "flash": { "script": "run.mjs" },
+    "deploy": { "script": "run.mjs" },
+    "maintain": { "script": "run.mjs" },
+    "query": { "script": "run.mjs" },
+    "health": { "script": "run.mjs" }
+  }
+}

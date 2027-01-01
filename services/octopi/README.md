@@ -1,0 +1,65 @@
+# OctoPi
+
+OctoPrint host for a Prusa MK3 on a Raspberry Pi. The pinned image is Stable OctoPi 1.1.0 with OctoPrint 2.0.3, build `1.1.0-2.0.3-20261208112840`, published on [octoprint.org/download](https://octoprint.org/download/). That page lists the zip SHA-256 `440e94a55a71902591305400b8bcfb39a27adbd6b0e3b470e969c0c861e84191` and says the image supports the Pi 3 B+.
+
+The zip contains one file, `octopi-1.1.0-2.0.3-20261208112840.img`. After the zip digest matched, the image digest was `a8146b8f8afe537ff15e8c285bed30e708a7ebd53edbd9fc4eb747aec61101c1`.
+
+## First boot on this image
+
+The boot partition of that image contains `custom.toml` support in `/usr/lib/raspberrypi-sys-mods/firstboot`, `userconf.txt`, an empty `ssh` file, and `wifi.nmconnection`. `octopi-network.txt` says network setup through that file is no longer supported. Flash writes:
+
+- `custom.toml` for hostname, user, SSH public key, timezone, and Wi-Fi country when a wifi interface is listed
+- `userconf.txt` so the default `pi` password is replaced
+- `wifi.nmconnection` only when a wifi interface is listed
+
+Listed interfaces use DHCP. `eth0` is optional. Moving the Pi to Ethernet later is a config change: keep `host`, drop the wifi interface or leave both listed. Flash writes Wi-Fi credentials only when `interfaces` contains a wifi entry named `wlan0`.
+
+Wi-Fi uses the existing IoT network. `wifi.ssid` may be a literal, or `wifi.ssid_vault_key` may name an existing vault key. `wifi.psk_vault_key` must name the existing UniFi passphrase key. Flash reads those keys and does not create them. The example key in `config.example.json` is the public UniFi placeholder; replace it with the existing IoT passphrase key name. `wifi.country` is a two-letter uppercase country code. The public example uses `US`. A wifi interface must be named `wlan0`, because this image copies Wi-Fi from that interface.
+
+Flash stores the Pi console password in Vaultwarden with `setSecretConfirmed` under the vault key named in `config.example.json`, and reuses that key when it already exists. The password is not printed. Dry-run reports whether that key would be created, and reports whether `openssl` is present.
+
+## Host
+
+`host` is the only SSH and API target. It may be an IP address or a DNS name. Optional `dns_name` is an informational FQDN and is not used as the SSH or API target. SSH, deploy, query, health, and maintain never derive an address from an interface. `ssh.key_path` must end in `.pub`.
+
+## Commands
+
+The flash entrypoint is `services/octopi/flash/run.mjs`, declared in `manifest.json` the same way as `deploy` and `maintain`. Once hdc accepts the `flash` verb, this command runs that script:
+
+```bash
+hdc run service octopi flash -- --disk 1 --dry-run
+hdc run service octopi flash -- --disk 1 --yes
+hdc run service octopi flash -- --disk 1 --firstboot-only --yes
+hdc run service octopi deploy -- --dry-run
+hdc run service octopi deploy --
+hdc run service octopi maintain -- --update
+hdc run service octopi maintain -- --update --os-upgrade
+hdc run service octopi query --
+hdc run service octopi health --
+```
+
+Flash is Windows only and needs an elevated shell. `--disk` is required. Live flash also requires `--yes`. `--dry-run` prints the disk identity, removable flag, media type, openssl status, and the first-boot files with secrets redacted. `--firstboot-only` rewrites only the boot-partition files on an already-flashed card, using the same disk identity checks.
+
+## Disk checks
+
+The confirmed reader is Windows Disk 1, USB, FriendlyName or Model `NORELSYS 1081CS0`, about 31200000000 bytes. SerialNumber may be empty. When the serial is empty, the model and size must match, with `flash.size_tolerance_bytes`. If neither the serial nor the model-and-size pair matches, flash refuses the disk.
+
+A `D:` volume on that card is erased by the image write. Flash still refuses a boot disk, a system disk, the Windows volume, a OneDrive volume, a bus other than USB or SD, and a disk larger than 256 GB. Volumes without drive letters are included in the system and OneDrive checks. USB readers may report as non-removable; that is recorded and allowed. A non-removable disk on any other bus is refused.
+
+Immediately before the write, flash re-queries the disk and repeats the identity and refusal checks. If anything differs from the first check, the write is aborted. The verified disk is cleared, dismounted, and taken offline. A lock or offline failure aborts the write. After the write, flash reads back the image-length bytes from the physical disk and compares SHA-256 to `img_sha256`. A mismatch fails. If `Clear-Disk` succeeded and the write has not started, flash reports that the card was erased but not written and must be reflashed. If a write fails after bytes were written, flash reports that the card was partially written and must be reflashed. In both cases flash tries to bring the disk back online.
+
+## OctoPrint
+
+Deploy reads `octoprint.admin_password_vault_key`. If that vault key already exists, the stored password is reused. If it does not exist, deploy generates a strong password and stores it with `setSecretConfirmed` in the HDC Vaultwarden collection, using that key name as `ENV_NAME`, before the password is used. The password is not printed. `--dry-run` reports whether the admin password key and the application-key vault entry would be created, and does not write either secret.
+
+Deploy creates the first admin through `POST /plugin/corewizard/acl`, generates an application key with `POST /api/plugin/appkeys` command `generate`, and stores that key with `setSecretConfirmed` under the vault name in `config.example.json`. OctoPrint 2.0.3 rejects those posts without CSRF. Deploy reads `GET /`, keeps the session cookies, and sends the `csrf_token_P<port>` value back as `X-CSRF-Token`. The key is not printed. A valid key already in the vault is reused.
+
+The Prusa MK3 profile is 250 x 210 x 210, rectangular, origin lower left, heated bed, one 0.4 mm nozzle. Serial preference is `AUTO` at 115200. Webcam and tracking stay off unless the config enables them. The online connectivity check stays on unless `online_check` is false.
+
+`maintain --update` runs the OctoPrint software update for OctoPrint itself. `maintain --os-upgrade` also runs apt upgrade.
+
+## Config
+
+Live values belong in hdc-private `services/octopi/config.json`. Copy the shape from `config.example.json`. The public example uses documentation addresses only.
+
+`host` is required. Optional `dns_name` is an informational FQDN. `interfaces` is a non-empty array. A wifi interface must be named `wlan0` and carries the `wifi` object. An ethernet interface has no `wifi` object. `wifi.ssid_vault_key` can replace the literal `ssid`. Do not set both. `wifi.country` is a two-letter uppercase code. `ssh.user` must match `^[a-z_][a-z0-9_-]{0,31}$`. `ssh.key_path` must end in `.pub`. The admin password vault name, the Pi console password vault name, and the application-key vault name are the fields in `config.example.json`.
