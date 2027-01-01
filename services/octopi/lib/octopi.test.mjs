@@ -124,6 +124,19 @@ describe("USB card reader identity", () => {
     expect(sd.reasons.join(" ")).toMatch(/not removable/);
   });
 
+  it("refuses a letterless system volume when ConvertTo-Json collapsed volumes to one object", () => {
+    const collapsed = readerDisk({
+      volumes: { DriveLetter: "", FileSystemLabel: "System", Path: "C:\\", AccessPaths: { 0: "C:\\" }, IsSystem: true },
+    });
+    expect(Array.isArray(collapsed.volumes)).toBe(true);
+    expect(collapsed.volumes).toHaveLength(1);
+    const verdict = evaluateDisk(collapsed, expected, { systemDrive: "C" });
+    expect(verdict.ok).toBe(false);
+    expect(verdict.reasons.join(" ")).toMatch(/system volume/);
+    const missing = normalizeDisk({ ...readerDisk(), volumes: null });
+    expect(missing.volumes).toEqual([]);
+  });
+
   it("refuses a system or OneDrive volume that has no drive letter", () => {
     const system = evaluateDisk(
       readerDisk({ volumes: [{ DriveLetter: "", FileSystemLabel: "System", Path: "C:\\", AccessPaths: ["C:\\"], IsSystem: true }] }),
@@ -298,6 +311,9 @@ describe("interfaces and host", () => {
       }).wifi.country,
     ).toBe("GB");
     expect(() => normalizeDeployment({ ...example, ssh: { user: "octopi", key_path: "%USERPROFILE%\\.ssh\\id_ed25519" } })).toThrow(/\.pub/);
+    expect(normalizeDeployment({ ...example, ssh: { user: "_octopi", key_path: "%USERPROFILE%\\.ssh\\id_ed25519.pub" } }).ssh.user).toBe("_octopi");
+    expect(normalizeDeployment({ ...example, ssh: { user: "octopi_user", key_path: "%USERPROFILE%\\.ssh\\id_ed25519.pub" } }).ssh.user).toBe("octopi_user");
+    expect(() => normalizeDeployment({ ...example, ssh: { user: "Octopi", key_path: "%USERPROFILE%\\.ssh\\id_ed25519.pub" } })).toThrow(/ssh\.user/);
     expect(() =>
       normalizeDeployment({
         ...example,

@@ -57,8 +57,8 @@ export function normalizeDeployment(row) {
   const user = str(ssh.user);
   const keyPath = str(ssh.key_path) || "%USERPROFILE%\\.ssh\\id_ed25519.pub";
   if (!user) throw new Error("deployment.ssh.user is required");
-  if (!/^[a-z][a-z0-9-]*$/.test(user) || user === "root" || user.length > 32) {
-    throw new Error("deployment.ssh.user must be a Raspberry Pi OS username: lowercase, start with a letter");
+  if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(user)) {
+    throw new Error("deployment.ssh.user must match ^[a-z_][a-z0-9_-]{0,31}$");
   }
   if (!keyPath.toLowerCase().endsWith(".pub")) {
     throw new Error("deployment.ssh.key_path must end in .pub");

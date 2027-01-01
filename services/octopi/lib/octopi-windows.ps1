@@ -42,11 +42,13 @@ function Get-DiskSnapshot {
       DriveLetter = $letter
       FileSystemLabel = if ($vol) { [string]$vol.FileSystemLabel } else { "" }
       Path = if ($paths.Count -gt 0) { [string]$paths[0] } else { "" }
-      AccessPaths = $paths
+      AccessPaths = @($paths)
       IsSystem = [bool]$part.IsSystem
       IsBoot = [bool]$part.IsBoot
     }
   }
+  $volumes = @($volumes)
+  $parts = @($parts)
 
   $oneDrive = [string]$env:OneDrive
   $oneLetter = ""
@@ -64,7 +66,8 @@ function Get-DiskSnapshot {
     IsRemovable = [bool]$isRemovable
     MediaType = if ($physical) { [string]$physical.MediaType } else { "" }
     IsOffline = [bool]$disk.IsOffline
-    volumes = $volumes
+    volumes = @($volumes)
+    partitions = @($parts | ForEach-Object { [int]$_.PartitionNumber })
     systemDrive = $systemDrive
     oneDriveLetter = $oneLetter
     oneDrivePath = $oneDrive
@@ -149,7 +152,7 @@ if ($Action -eq "admin") {
 if ($Disk -lt 0) { throw "Disk number is required" }
 
 if ($Action -eq "query") {
-  Get-DiskSnapshot -DiskNumber $Disk | ConvertTo-Json -Compress -Depth 6
+  Get-DiskSnapshot -DiskNumber $Disk | ConvertTo-Json -Compress -Depth 8
   exit 0
 }
 
@@ -172,16 +175,18 @@ if ($Action -eq "write") {
   Assert-DiskSafe -Snapshot $snapshot -Expected $expected
 
   $wroteAny = $false
+  $erased = $false
   try {
     Set-Disk -Number $Disk -IsReadOnly $false
     $parts = @(Get-Partition -DiskNumber $Disk)
-    foreach ($part in $parts) {
+    foreach ($part in @($parts)) {
       foreach ($path in @($part.AccessPaths)) {
         if (-not $path) { continue }
         Remove-PartitionAccessPath -DiskNumber $Disk -PartitionNumber $part.PartitionNumber -AccessPath $path
       }
     }
     Clear-Disk -Number $Disk -RemoveData -Confirm:$false
+    $erased = $true
     Set-Disk -Number $Disk -IsOffline $true
     $locked = Get-Disk -Number $Disk
     if (-not $locked.IsOffline) { throw "failed to take disk $Disk offline" }
@@ -242,6 +247,9 @@ if ($Action -eq "write") {
     try { Set-DiskOnlineSafe -DiskNumber $Disk } catch { $onlineNote = " Could not bring the disk back online." }
     if ($wroteAny) {
       throw "card partially written; reflash.$onlineNote $message"
+    }
+    if ($erased) {
+      throw "card erased but not written; reflash.$onlineNote $message"
     }
     if ($onlineNote) { throw "$message$onlineNote" }
     throw

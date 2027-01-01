@@ -11,11 +11,22 @@ function flag(v) {
 }
 
 /**
+ * PowerShell 5.1 ConvertTo-Json turns a one-item array into a single object.
+ * @param {unknown} value
+ */
+function asArray(value) {
+  if (value == null) return [];
+  if (Array.isArray(value)) return value;
+  if (typeof value === "object") return [value];
+  return [];
+}
+
+/**
  * Normalize a Get-Disk / Get-Partition / Get-Volume snapshot.
  * @param {Record<string, unknown>} raw
  */
 export function normalizeDisk(raw) {
-  const volumes = Array.isArray(raw.volumes) ? raw.volumes : [];
+  const volumes = asArray(raw.volumes);
   return {
     number: Number(raw.number ?? raw.Number),
     serial: text(raw.serial ?? raw.SerialNumber),
@@ -29,7 +40,7 @@ export function normalizeDisk(raw) {
     mediaType: text(raw.mediaType ?? raw.MediaType),
     volumes: volumes.map((vol) => {
       const row = vol && typeof vol === "object" ? /** @type {Record<string, unknown>} */ (vol) : {};
-      const access = Array.isArray(row.accessPaths ?? row.AccessPaths) ? (row.accessPaths ?? row.AccessPaths) : [];
+      const access = asArray(row.accessPaths ?? row.AccessPaths);
       return {
         driveLetter: text(row.driveLetter ?? row.DriveLetter).replace(":", "").toUpperCase(),
         label: text(row.label ?? row.FileSystemLabel),
