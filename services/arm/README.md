@@ -1,6 +1,6 @@
 # Automatic Ripping Machine
 
-QEMU VM running the official `automaticrippingmachine/automatic-ripping-machine` image. Disc media lands on an NFS share. The optical drive is passed through with `scsi-generic`. Raw files stay until an operator deletes them: `DELRAWFILES` is false.
+QEMU VM running the official `automaticrippingmachine/automatic-ripping-machine` image. ARM, the MakeMKV beta-key fetch, and the container all run inside the VM. `privileged: true` stays within that VM boundary. Disc media lands on an NFS share. The optical drive is passed through with `scsi-generic`. Raw files stay until an operator deletes them: `DELRAWFILES` is false.
 
 ## Commands
 
@@ -47,7 +47,7 @@ The onboard AHCI controller also serves the local-lvm-data disks, so the control
 - it is not a member of md, LVM, or ZFS
 - it is not mounted and has no holders
 
-A udev rule creates `/dev/hdc-optical-<serial>` pointing at the current `/dev/sgN`. `qm set <vmid> --args ...` adds a virtio-scsi controller and a `scsi-generic` device backed by that symlink. Setting `args` requires `root@pam`.
+SCSI and SATA optical drives have no sysfs `serial` attribute. The udev rule matches the parent scsi_device with `ATTRS{type}=="5"`, `ATTRS{vendor}`, and `ATTRS{model}` (trailing spaces trimmed; udev ignores that padding, so the match is exact). When a serial is configured, the rule also imports `scsi_id` and matches the same udev property discovery reads: `ID_SERIAL` when that property holds the serial, otherwise `ID_SERIAL_SHORT`. `scsi_id` is invoked with `--export` so the import sets those properties. The rule creates `/dev/hdc-optical-<serial>` pointing at the current `/dev/sgN`. Deploy then runs `udevadm control --reload && udevadm trigger --subsystem-match=scsi_generic --action=add` and checks that the symlink resolves to an sg device whose SCSI type is 5. A failed check stops before `qm set`. `qm set <vmid> --args ...` adds a virtio-scsi controller and a `scsi-generic` device backed by that symlink. Setting `args` requires `root@pam`.
 
 PVE 9 / QEMU 9 and newer use `-blockdev driver=host_device`. PVE 8 / QEMU 8 use legacy `-drive file=...,if=none`. Live deploy reads `qemu-system-x86_64 --version` and picks the form. Dry-run prints the udev rule and the QEMU 9 `qm set` command, plus the QEMU 8 fallback note.
 

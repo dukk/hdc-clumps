@@ -5,6 +5,8 @@ const SERIAL_SAFE = /[^A-Za-z0-9._-]+/g;
  *   name: string,
  *   type: number,
  *   serial: string,
+ *   serial_env: string,
+ *   vendor: string,
  *   model: string,
  *   sg: string,
  *   holders: string[],
@@ -86,20 +88,120 @@ export function selectOpticalDevice(devices, want) {
   if (!device.serial) {
     return { ok: false, message: `${device.name} has no serial for a stable symlink` };
   }
+  if (!String(device.vendor ?? "").trim() || !String(device.model ?? "").trim()) {
+    return { ok: false, message: `${device.name} has no vendor or model for the udev rule` };
+  }
   return { ok: true, device };
 }
 
 /**
- * @param {string} serial
+ * Trim SCSI INQUIRY padding. udev ignores trailing whitespace in ATTRS values,
+ * so an exact trimmed match is enough and a glob is unnecessary.
+ * @param {unknown} value
  */
-export function renderUdevRule(serial) {
-  const link = opticalSymlinkName(serial);
-  const safe = serial.replace(/"/g, "");
+export function trimScsiText(value) {
+  return String(value ?? "").replace(/\s+$/g, "").replace(/^\s+/g, "").replace(/"/g, "");
+}
+
+/**
+ * Match the parent scsi_device. Optical drives have no sysfs serial attribute.
+ * Serial, when configured, comes from the same udev property discovery reads:
+ * ID_SERIAL when that property holds the serial, otherwise ID_SERIAL_SHORT.
+ * scsi_id prints KEY=VALUE only with --export, so IMPORT needs that flag.
+ *
+ * @param {{ vendor: string, model: string, serial?: string, serialEnv?: string }} device
+ */
+export function renderUdevRule(device) {
+  const vendor = trimScsiText(device.vendor);
+  const model = trimScsiText(device.model);
+  if (!vendor || !model) throw new Error("udev rule requires vendor and model");
+  const serial = trimScsiText(device.serial);
+  const link = opticalSymlinkName(serial || model);
+  const parts = [
+    'SUBSYSTEM=="scsi_generic"',
+    'KERNEL=="sg*"',
+    'ATTRS{type}=="5"',
+    `ATTRS{vendor}=="${vendor}"`,
+    `ATTRS{model}=="${model}"`,
+  ];
+  if (serial) {
+    const envKey = device.serialEnv === "ID_SERIAL_SHORT" ? "ID_SERIAL_SHORT" : "ID_SERIAL";
+    parts.push(
+      'IMPORT{program}="/usr/lib/udev/scsi_id --export --whitelisted --replace-whitespace --device=$devnode"',
+    );
+    parts.push(`ENV{${envKey}}=="${serial}"`);
+  }
+  parts.push(`SYMLINK+="${link}"`);
+  return ["# hdc optical passthrough. sg numbering can change across boots.", parts.join(", "), ""].join("\n");
+}
+
+export const UDEV_RELOAD_TRIGGER =
+  "udevadm control --reload && udevadm trigger --subsystem-match=scsi_generic --action=add";
+
+/**
+ * Confirm the stable symlink exists and resolves to an sg node whose SCSI type is 5.
+ * @param {string} symlinkPath
+ */
+export function renderOpticalSymlinkCheck(symlinkPath) {
+  const path = symlinkPath.trim();
+  if (!path.startsWith("/dev/hdc-optical-")) {
+    throw new Error("optical symlink check requires /dev/hdc-optical-*");
+  }
   return [
-    "# hdc optical passthrough. sg numbering can change across boots.",
-    `SUBSYSTEM=="scsi_generic", KERNEL=="sg*", ATTRS{type}=="5", ATTRS{serial}=="${safe}", SYMLINK+="${link}"`,
-    "",
+    "set -euo pipefail",
+    `link='${path}'`,
+    'test -e "$link"',
+    'resolved=$(readlink -f "$link")',
+    'case "$resolved" in /dev/sg[0-9]*) ;; *) echo "optical symlink does not resolve to /dev/sgN: $resolved" >&2; exit 1 ;; esac',
+    'sg=${resolved#/dev/}',
+    'typ=$(cat "/sys/class/scsi_generic/$sg/device/type")',
+    'test "$typ" = "5"',
   ].join("\n");
+}
+
+/**
+ * Write the rule, reload udev, then verify the symlink. Does not call qm.
+ * @param {{ vendor: string, model: string, serial: string, serial_env?: string }} device
+ */
+export function renderUdevInstallScript(device) {
+  const serial = trimScsiText(device.serial);
+  const rule = renderUdevRule({
+    vendor: device.vendor,
+    model: device.model,
+    serial,
+    serialEnv: device.serial_env,
+  });
+  const file = `/etc/udev/rules.d/99-hdc-optical-${serial.replace(/[^A-Za-z0-9._-]+/g, "_")}.rules`;
+  return [
+    `cat > '${file}' <<'HDCUDEV'`,
+    rule + "HDCUDEV",
+    UDEV_RELOAD_TRIGGER,
+    "udevadm settle",
+    renderOpticalSymlinkCheck(opticalSymlinkPath(serial)),
+  ].join("\n");
+}
+
+/**
+ * Install and verify the optical symlink, then set VM args. A failed symlink
+ * check throws before the qm set command is sent.
+ *
+ * @param {(command: string) => { status: number, stdout?: string, stderr?: string }} run
+ * @param {{ vendor: string, model: string, serial: string, serial_env?: string }} device
+ * @param {number} vmid
+ * @param {"blockdev" | "drive"} syntax
+ */
+export function applyOpticalPassthrough(run, device, vmid, syntax) {
+  const installed = run(renderUdevInstallScript(device));
+  if (installed.status !== 0) {
+    throw new Error(`optical symlink check failed: ${installed.stderr || installed.stdout || "udev verify failed"}`);
+  }
+  const args = renderQemuOpticalArgs(opticalSymlinkPath(device.serial), syntax);
+  const cmd = renderQmSetArgsCommand(vmid, args);
+  const applied = run(cmd);
+  if (applied.status !== 0) {
+    throw new Error(`qm set args failed: ${applied.stderr || applied.stdout || ""}`);
+  }
+  return { args, cmd };
 }
 
 /**
@@ -171,17 +273,35 @@ for sys in sorted(glob.glob("/sys/block/sr*")):
             return ""
     typ = read(sys + "/device/type")
     serial = read(sys + "/device/serial")
+    vendor = read(sys + "/device/vendor")
     model = read(sys + "/device/model")
+    serial_env = "sysfs" if serial else ""
+    id_serial = ""
+    id_serial_short = ""
     try:
         import subprocess
         props = subprocess.check_output(["udevadm", "info", "--query=property", "--name=" + dev], text=True)
         for line in props.splitlines():
-            if line.startswith("ID_SERIAL_SHORT=") and not serial:
-                serial = line.split("=", 1)[1].strip()
+            if line.startswith("ID_SERIAL="):
+                id_serial = line.split("=", 1)[1].strip()
+            if line.startswith("ID_SERIAL_SHORT="):
+                id_serial_short = line.split("=", 1)[1].strip()
+            if line.startswith("ID_VENDOR=") and not vendor:
+                vendor = line.split("=", 1)[1].strip().replace("_", " ")
             if line.startswith("ID_MODEL=") and not model:
                 model = line.split("=", 1)[1].strip().replace("_", " ")
     except Exception:
         pass
+    if not serial and id_serial:
+        serial = id_serial
+        serial_env = "ID_SERIAL"
+    elif not serial and id_serial_short:
+        serial = id_serial_short
+        serial_env = "ID_SERIAL_SHORT"
+    elif serial and serial == id_serial:
+        serial_env = "ID_SERIAL"
+    elif serial and serial == id_serial_short:
+        serial_env = "ID_SERIAL_SHORT"
     sg = ""
     sgdir = sys + "/device/scsi_generic"
     if os.path.isdir(sgdir):
@@ -210,6 +330,8 @@ for sys in sorted(glob.glob("/sys/block/sr*")):
         "name": dev,
         "type": int(typ) if typ.isdigit() else -1,
         "serial": serial,
+        "serial_env": serial_env,
+        "vendor": vendor,
         "model": model,
         "sg": sg,
         "holders": holders,

@@ -146,7 +146,8 @@ export function renderArmYaml(arm, opts = {}) {
 }
 
 /**
- * HandBrake wrapper. Refuses to start when the -o path already exists.
+ * HandBrake wrapper. Refuses to start when the output path already exists.
+ * Catches -o PATH, -oPATH, --output PATH, and --output=PATH.
  * ARM has no config flag for this: HandBrakeCLI overwrites, and check_for_dupe_folder
  * only suffixes the job folder when ALLOW_DUPLICATES is on.
  */
@@ -156,8 +157,12 @@ set -euo pipefail
 out=""
 prev=""
 for arg in "$@"; do
-  if [ "$prev" = "-o" ]; then
+  if [ "$prev" = "-o" ] || [ "$prev" = "--output" ]; then
     out="$arg"
+  elif [[ "$arg" == --output=* ]]; then
+    out="\${arg#--output=}"
+  elif [[ "$arg" == -o?* ]]; then
+    out="\${arg#-o}"
   fi
   prev="$arg"
 done
