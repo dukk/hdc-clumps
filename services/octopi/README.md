@@ -74,11 +74,11 @@ Live values belong in hdc-private `services/octopi/config.json`. The public exam
       "octoprint": {
         "admin_user": "admin",
         "admin_password_vault_key": "HDC_OCTOPI_MK3_ADMIN_PASSWORD",
-        "api_key_env_name": "HDC_OCTOPI_MK3_API_KEY"
+        "api_key_env_name": "see config.example.json"
       }
     }
   ]
 }
 ```
 
-`wifi.ssid_vault_key` can replace the literal `ssid`. Do not set both.
+`wifi.ssid_vault_key` can replace the literal `ssid`. Do not set both. The application-key vault name is the `api_key_env_name` value in `config.example.json`.
