@@ -1,3 +1,3 @@
 # Historical false positive: the OctoPi README named a vault key, not a secret.
 # The current README no longer contains that line. The commit stays in PR history.
-0a133315118c705a2f5aa4565d1514f2fd8882e7:services/octopi/README.md:generic-api-key:77
+06b60dbe232e82d8107d13f34a5b56f8a591a981:services/octopi/README.md:generic-api-key:77
