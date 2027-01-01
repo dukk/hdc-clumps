@@ -2,7 +2,7 @@
  * Scoped BIND zone publish: rewrite selected zone files and named.conf.local.
  * Does not touch named options, dnscrypt-proxy, or guest setup.
  */
-import { plannedNamedLocal } from "./bind-configure.mjs";
+import { namedModeCommand, plannedNamedLocal, SECONDARY_ZONE_DIR } from "./bind-configure.mjs";
 import { querySoa } from "./bind-query-remote.mjs";
 import {
   readRemoteFileChecked,
@@ -113,10 +113,31 @@ function bumpedSerial(liveText, zone, dateSerial) {
  * @param {{ run: Function }} exec
  * @param {string} zone
  */
-function zoneIsDynamic(exec, zone, path) {
-  if (remoteExists(exec, `${path}.jnl`)) return true;
+function zoneStatus(exec, zone, path) {
   const status = capture(exec, `rndc zonestatus ${shellQuote(zone)} 2>/dev/null || true`);
-  return /dynamic:\s*yes/i.test(`${status.stdout ?? ""}${status.stderr ?? ""}`);
+  const text = `${status.stdout ?? ""}${status.stderr ?? ""}`;
+  return {
+    dynamic: remoteExists(exec, `${path}.jnl`) || /dynamic:\s*yes/i.test(text),
+    frozen: /frozen:\s*yes/i.test(text),
+  };
+}
+
+/**
+ * @param {{ run: Function }} exec
+ * @param {string} path
+ */
+function remoteMode(exec, path) {
+  const r = capture(exec, `stat -c '%U:%G %a' ${shellQuote(path)} 2>/dev/null || echo missing`);
+  return String(r.stdout ?? "").trim() || "missing";
+}
+
+/**
+ * Run a named check as the bind user so a root-only mode fails before reload.
+ * Guest SSH already runs the command as root.
+ * @param {string} command
+ */
+function bindReadableCheck(command) {
+  return `sudo -u bind ${command}`;
 }
 
 /**
@@ -125,18 +146,43 @@ function zoneIsDynamic(exec, zone, path) {
  */
 function rndcCommands(server, zones) {
   /** @type {string[]} */
-  const cmds = [];
-  if (server.role === "primary") {
-    for (const zone of zones) {
-      if (server.dynamicZones.includes(zone)) cmds.push(`rndc freeze ${zone}`);
+  const cmds = ["rndc reconfig"];
+  for (const zone of zones) cmds.push(`rndc reload ${zone}`);
+  return cmds;
+}
+
+/**
+ * @param {{ run: Function }} exec
+ * @param {string} zone
+ */
+function freezeZone(exec, zone) {
+  const r = capture(exec, `rndc freeze ${shellQuote(zone)}`);
+  const detail = `${r?.stderr ?? ""}${r?.stdout ?? ""}`.trim();
+  if (r && r.status === 0) return;
+  if (/already frozen/i.test(detail)) return;
+  throw new Error(detail || `rndc freeze ${zone} failed`);
+}
+
+/**
+ * @param {{ zone: string; exec: { run: Function } }[]} frozen
+ * @param {(line: string) => void} log
+ */
+function thawFrozenZones(frozen, log) {
+  /** @type {string[]} */
+  const errors = [];
+  while (frozen.length) {
+    const item = frozen.pop();
+    if (!item) break;
+    const r = capture(item.exec, `rndc thaw ${shellQuote(item.zone)}`);
+    if (!r || r.status !== 0) {
+      const detail = `${r?.stderr ?? ""}${r?.stdout ?? ""}`.trim() || `exit ${r?.status ?? 1}`;
+      errors.push(`${item.zone}: ${detail}`);
+      log(`rndc thaw ${item.zone} failed: ${detail}`);
+    } else {
+      log(`rndc thaw ${item.zone}`);
     }
   }
-  cmds.push("rndc reconfig");
-  for (const zone of zones) {
-    if (server.role === "primary" && server.dynamicZones.includes(zone)) cmds.push(`rndc thaw ${zone}`);
-    else cmds.push(`rndc reload ${zone}`);
-  }
-  return cmds;
+  return errors;
 }
 
 /**
@@ -178,7 +224,7 @@ export async function runBindZonesMaintain(opts) {
     repoRoot: opts.repoRoot,
   });
 
-  /** @type {{ zone: string; serial: string; text: string; live: string; path: string; dynamic: boolean }[]} */
+  /** @type {{ zone: string; serial: string; text: string; live: string; path: string; dynamic: boolean; frozen: boolean }[]} */
   const plannedZones = [];
   for (const zone of selected) {
     const bundle = bundles.find((b) => b.id === zone || b.id.toLowerCase() === zone);
@@ -197,13 +243,15 @@ export async function runBindZonesMaintain(opts) {
       hostmaster: opts.ns.hostmaster,
       records: bundle.records,
     });
+    const status = zoneStatus(primary.exec, zone, path);
     plannedZones.push({
       zone,
       serial,
       text,
       live,
       path,
-      dynamic: zoneIsDynamic(primary.exec, zone, path),
+      dynamic: status.dynamic || status.frozen,
+      frozen: status.frozen,
     });
   }
 
@@ -233,13 +281,31 @@ export async function runBindZonesMaintain(opts) {
   if (opts.dryRun) {
     for (const server of servers) {
       log(`server ${server.systemId} (${server.role})`);
+      if (server.role === "secondary") {
+        log(`mode ${SECONDARY_ZONE_DIR} ${remoteMode(server.exec, SECONDARY_ZONE_DIR)} -> bind:bind 775`);
+      }
       for (const file of server.zoneFiles) {
         const diff = unifiedDiff(file.live, file.text, `${server.systemId}:${file.path}`);
         log(diff || `${file.path}: no change`);
+        if (server.role === "primary") {
+          log(`mode ${file.path} ${remoteMode(server.exec, file.path)} -> bind:bind 644`);
+        }
       }
       const localDiff = unifiedDiff(server.liveLocal, server.plannedLocal, `${server.systemId}:${LOCAL_CONF}`);
       log(localDiff || `${LOCAL_CONF}: no change`);
+      log(`mode ${LOCAL_CONF} ${remoteMode(server.exec, LOCAL_CONF)} -> root:bind 640`);
+      if (server.role === "primary") {
+        for (const planned of plannedZones) {
+          if (!planned.dynamic) continue;
+          log(planned.frozen ? `rndc freeze ${planned.zone} (already frozen)` : `rndc freeze ${planned.zone}`);
+        }
+      }
       for (const cmd of rndcCommands(server, selected)) log(cmd);
+      if (server.role === "primary") {
+        for (const planned of plannedZones) {
+          if (planned.dynamic) log(`rndc thaw ${planned.zone}`);
+        }
+      }
     }
     log("dry-run: wrote nothing on any host");
     return {
@@ -249,24 +315,52 @@ export async function runBindZonesMaintain(opts) {
     };
   }
 
+  /** @type {{ zone: string; exec: { run: Function } }[]} */
+  const frozen = [];
+  const thawOnExit = () => {
+    thawFrozenZones(frozen, log);
+    process.exit(1);
+  };
+  process.on("SIGINT", thawOnExit);
+  process.on("SIGTERM", thawOnExit);
+
   /** @type {{ server: typeof servers[number]; temps: string[] }[]} */
   const staged = [];
   try {
     for (const server of servers) {
+      if (server.role === "secondary") {
+        captureOk(server.exec, `install -d -o bind -g bind -m 0775 ${shellQuote(SECONDARY_ZONE_DIR)}`);
+      }
+      if (remoteExists(server.exec, LOCAL_CONF)) {
+        captureOk(server.exec, namedModeCommand(LOCAL_CONF, "root", "bind", "0640"));
+      }
+      if (server.role === "primary") {
+        captureOk(server.exec, "install -d -o bind -g bind -m 0775 /var/lib/bind/zones");
+        for (const planned of plannedZones) {
+          if (remoteExists(server.exec, planned.path)) {
+            captureOk(server.exec, namedModeCommand(planned.path, "bind", "bind", "0644"));
+          }
+        }
+      }
       const temps = [];
       staged.push({ server, temps });
       if (server.role === "primary") {
-        captureOk(server.exec, "mkdir -p /var/lib/bind/zones");
+        captureOk(server.exec, "install -d -o bind -g bind -m 0775 /var/lib/bind/zones");
         for (const planned of plannedZones) {
           const tmp = `${planned.path}.hdc-new`;
           uploadZoneTemp(server.exec, tmp, planned.text);
           temps.push(tmp, `${tmp}.b64`);
-          captureOk(server.exec, `named-checkzone ${shellQuote(planned.zone)} ${shellQuote(tmp)}`);
+          captureOk(server.exec, namedModeCommand(tmp, "bind", "bind", "0644"));
+          captureOk(
+            server.exec,
+            bindReadableCheck(`named-checkzone ${shellQuote(planned.zone)} ${shellQuote(tmp)}`),
+          );
         }
       }
       captureOk(server.exec, "mkdir -p /etc/bind/hdc");
       uploadZoneTemp(server.exec, STAGED_LOCAL, server.plannedLocal);
       temps.push(STAGED_LOCAL, `${STAGED_LOCAL}.b64`);
+      captureOk(server.exec, namedModeCommand(STAGED_LOCAL, "root", "bind", "0640"));
       const checkBody = [
         'include "/etc/bind/hdc/tsig.key";',
         'include "/etc/bind/named.conf.options";',
@@ -276,35 +370,64 @@ export async function runBindZonesMaintain(opts) {
       ].join("\n");
       uploadZoneTemp(server.exec, CHECK_CONF, checkBody);
       temps.push(CHECK_CONF, `${CHECK_CONF}.b64`);
-      captureOk(server.exec, `named-checkconf ${shellQuote(CHECK_CONF)}`);
+      captureOk(server.exec, namedModeCommand(CHECK_CONF, "root", "bind", "0640"));
+      captureOk(server.exec, bindReadableCheck(`named-checkconf ${shellQuote(CHECK_CONF)}`));
     }
   } catch (err) {
     for (const item of staged) {
       for (const tmp of item.temps) removeUploadTemps(item.server.exec, tmp, `${tmp}.b64`);
     }
+    process.off("SIGINT", thawOnExit);
+    process.off("SIGTERM", thawOnExit);
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(`zone publish check failed; live files were not replaced: ${detail}`);
   }
 
-  for (const server of servers) {
-    if (server.role === "primary") {
-      for (const planned of plannedZones) {
-        if (planned.dynamic) captureOk(server.exec, `rndc freeze ${shellQuote(planned.zone)}`);
-      }
-      for (const planned of plannedZones) {
-        captureOk(server.exec, `mv -f ${shellQuote(`${planned.path}.hdc-new`)} ${shellQuote(planned.path)}`);
-        captureOk(server.exec, `rm -f ${shellQuote(`${planned.path}.jnl`)}`);
-      }
+  /** @type {unknown} */
+  let failure = null;
+  try {
+    for (const planned of plannedZones) {
+      if (!planned.dynamic) continue;
+      freezeZone(primary.exec, planned.zone);
+      frozen.push({ zone: planned.zone, exec: primary.exec });
+      log(`rndc freeze ${planned.zone}${planned.frozen ? " (already frozen)" : ""}`);
     }
-    captureOk(server.exec, `mv -f ${shellQuote(STAGED_LOCAL)} ${shellQuote(LOCAL_CONF)}`);
-    capture(server.exec, `rm -f ${shellQuote(CHECK_CONF)}`);
-  }
 
-  for (const server of servers) {
-    for (const cmd of rndcCommands(server, selected)) {
-      captureOk(server.exec, cmd);
+    for (const server of servers) {
+      if (server.role === "primary") {
+        for (const planned of plannedZones) {
+          captureOk(server.exec, `mv -f ${shellQuote(`${planned.path}.hdc-new`)} ${shellQuote(planned.path)}`);
+          captureOk(server.exec, namedModeCommand(planned.path, "bind", "bind", "0644"));
+          captureOk(server.exec, `rm -f ${shellQuote(`${planned.path}.jnl`)}`);
+          captureOk(
+            server.exec,
+            bindReadableCheck(`named-checkzone ${shellQuote(planned.zone)} ${shellQuote(planned.path)}`),
+          );
+        }
+        captureOk(server.exec, "chown bind:bind /var/lib/bind/zones && chmod 0775 /var/lib/bind/zones");
+      }
+      captureOk(server.exec, `mv -f ${shellQuote(STAGED_LOCAL)} ${shellQuote(LOCAL_CONF)}`);
+      captureOk(server.exec, namedModeCommand(LOCAL_CONF, "root", "bind", "0640"));
+      capture(server.exec, `rm -f ${shellQuote(CHECK_CONF)}`);
+      captureOk(server.exec, bindReadableCheck("named-checkconf"));
+    }
+
+    for (const server of servers) {
+      for (const cmd of rndcCommands(server, selected)) {
+        captureOk(server.exec, cmd);
+      }
+    }
+  } catch (err) {
+    failure = err;
+  } finally {
+    const thawErrors = thawFrozenZones(frozen, log);
+    process.off("SIGINT", thawOnExit);
+    process.off("SIGTERM", thawOnExit);
+    if (thawErrors.length && !failure) {
+      failure = new Error(`rndc thaw failed: ${thawErrors.join("; ")}`);
     }
   }
+  if (failure) throw failure;
 
   const waitMs = opts.soaWaitMs ?? SOA_WAIT_MS;
   const intervalMs = opts.soaIntervalMs ?? SOA_INTERVAL_MS;

@@ -49,6 +49,32 @@ function uploadFile(exec, remotePath, content, log) {
 }
 
 /**
+ * Set owner and mode explicitly. Upload umask must not decide named's access.
+ * @param {string} path
+ * @param {string} owner
+ * @param {string} group
+ * @param {string} mode
+ */
+export function namedModeCommand(path, owner, group, mode) {
+  return `chown ${owner}:${group} ${shellQuote(path)} && chmod ${mode} ${shellQuote(path)}`;
+}
+
+/** Debian-style secondary transfer directory. */
+export const SECONDARY_ZONE_DIR = "/var/lib/bind/secondary";
+
+/**
+ * @param {ReturnType<typeof createConfigureExec>} exec
+ * @param {import("../../../lib/host-provisioner.mjs").ProvisionLog} log
+ */
+export function ensureSecondaryZoneDir(exec, log) {
+  runChecked(
+    exec,
+    `install -d -o bind -g bind -m 0775 ${shellQuote(SECONDARY_ZONE_DIR)}`,
+    log,
+  );
+}
+
+/**
  * @param {object} opts
  * @param {ReturnType<typeof createConfigureExec>} opts.exec
  * @param {import("../../../lib/host-provisioner.mjs").ProvisionLog} opts.log
@@ -90,10 +116,11 @@ export function syncPrimaryZoneFiles(opts) {
     const file = zoneFileName(zoneId);
     const remotePath = `/var/lib/bind/zones/${file}.zone`;
     uploadFile(exec, remotePath, body, log);
+    runChecked(exec, namedModeCommand(remotePath, "bind", "bind", "0644"), log);
     // Stale journals after a full zone rewrite cause "journal out of sync" on named restart.
     runChecked(exec, `rm -f ${shellQuote(`${remotePath}.jnl`)}`, log);
     const bundle = bundles.find((b) => b.id === zoneId);
-    runChecked(exec, `named-checkzone ${shellQuote(zoneId)} ${shellQuote(remotePath)}`, log);
+    runChecked(exec, `sudo -u bind named-checkzone ${shellQuote(zoneId)} ${shellQuote(remotePath)}`, log);
     synced.push({
       zone: zoneId,
       record_count: bundle?.records.length ?? 0,
@@ -108,7 +135,7 @@ export function syncPrimaryZoneFiles(opts) {
   // Dynamic updates (RFC2136 / certbot dns-01) need bind to write .jnl journals in this directory.
   runChecked(
     exec,
-    "chown bind:bind /var/lib/bind/zones /var/lib/bind/zones/*.zone && chmod 775 /var/lib/bind/zones",
+    "chown bind:bind /var/lib/bind/zones && chmod 0775 /var/lib/bind/zones && chmod 0644 /var/lib/bind/zones/*.zone",
     log,
   );
 
@@ -132,6 +159,7 @@ export function syncNamedLogging(opts) {
   const { exec, log } = opts;
   runChecked(exec, "mkdir -p /etc/bind/hdc", log);
   uploadFile(exec, "/etc/bind/hdc/logging.conf", renderNamedLogging(), log);
+  runChecked(exec, namedModeCommand("/etc/bind/hdc/logging.conf", "root", "bind", "0644"), log);
   runChecked(
     exec,
     `grep -q 'hdc/logging.conf' /etc/bind/named.conf 2>/dev/null || ` +
@@ -166,13 +194,14 @@ export function syncNamedOptions(opts) {
     forwarders,
   });
   uploadFile(exec, "/etc/bind/hdc/options.conf", options, log);
+  runChecked(exec, namedModeCommand("/etc/bind/hdc/options.conf", "root", "bind", "0644"), log);
   runChecked(
     exec,
     `test -f /etc/bind/named.conf.options && grep -q 'hdc/options.conf' /etc/bind/named.conf.options || ` +
       `echo 'include "/etc/bind/hdc/options.conf";' > /etc/bind/named.conf.options`,
     log,
   );
-  runChecked(exec, "named-checkconf", log);
+  runChecked(exec, "sudo -u bind named-checkconf", log);
   runChecked(exec, "rndc reload 2>/dev/null || systemctl reload named", log);
   return {
     ok: true,
@@ -226,13 +255,14 @@ export function syncNamedLocal(opts) {
   const local = plannedNamedLocal(previous, role, zoneIds, primaryIp, secondaryIp);
   runChecked(exec, "mkdir -p /etc/bind/hdc", log);
   uploadFile(exec, "/etc/bind/hdc/local.conf", local, log);
+  runChecked(exec, namedModeCommand("/etc/bind/hdc/local.conf", "root", "bind", "0640"), log);
   runChecked(
     exec,
     `test -f /etc/bind/named.conf.local && grep -q 'hdc/local.conf' /etc/bind/named.conf.local || ` +
       `echo 'include "/etc/bind/hdc/local.conf";' > /etc/bind/named.conf.local`,
     log,
   );
-  runChecked(exec, "named-checkconf", log);
+  runChecked(exec, "sudo -u bind named-checkconf", log);
   runChecked(exec, "rndc reload 2>/dev/null || systemctl reload named", log);
   log.info(`${exec.label}: named.conf.local zones ${zoneIds.join(", ")}`);
   return {
@@ -285,7 +315,8 @@ export function configureBind(opts) {
     log,
   );
 
-  runChecked(exec, "mkdir -p /var/lib/bind/zones /var/lib/bind/secondary", log);
+  runChecked(exec, "mkdir -p /var/lib/bind/zones", log);
+  if (role === "secondary") ensureSecondaryZoneDir(exec, log);
 
   const dnscrypt =
     forwardUpstream && forwardUpstream.mode === "odoh"
@@ -312,6 +343,7 @@ export function configureBind(opts) {
     secondaryIp,
   });
   uploadFile(exec, "/etc/bind/hdc/local.conf", local, log);
+  runChecked(exec, namedModeCommand("/etc/bind/hdc/local.conf", "root", "bind", "0640"), log);
 
   runChecked(
     exec,
@@ -341,7 +373,7 @@ export function configureBind(opts) {
     });
   }
 
-  runChecked(exec, "named-checkconf", log);
+  runChecked(exec, "sudo -u bind named-checkconf", log);
   runChecked(exec, "systemctl enable named", log);
   runChecked(exec, "systemctl restart named", log);
 
