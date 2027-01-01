@@ -133,6 +133,10 @@ export function qemuHostPassthrough(config) {
     if (/^hostpci\d+$/.test(key)) hits.push(key);
     if (/^usb\d+$/.test(key) && typeof raw === "string" && /(?:^|,)host=/.test(raw)) hits.push(key);
   }
+  const args = typeof config?.args === "string" ? config.args : "";
+  if (/scsi-generic/.test(args) || /host_device/.test(args) || /\/dev\/hdc-optical-/.test(args)) {
+    hits.push("args scsi-generic");
+  }
   return hits;
 }
 

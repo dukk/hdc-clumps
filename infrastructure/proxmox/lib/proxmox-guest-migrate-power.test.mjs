@@ -221,6 +221,19 @@ describe("migrate preflight refusals", () => {
     expect(plan.errors.join(" ")).toMatch(/hostpci0/);
   });
 
+  it("refuses VM scsi-generic optical passthrough in args", () => {
+    const plan = planGuestMigrate(
+      vmPlan({
+        config: {
+          scsi0: "local-lvm:vm-101-disk-0,size=32G",
+          args: "-blockdev driver=host_device,filename=/dev/hdc-optical-DRIVE1,node-name=hdc-optical0 -device virtio-scsi-pci,id=hdcscsi0 -device scsi-generic,drive=hdc-optical0,bus=hdcscsi0.0,id=hdcoptical0",
+        },
+      }),
+    );
+    expect(plan.ok).toBe(false);
+    expect(plan.errors.join(" ")).toMatch(/scsi-generic/);
+  });
+
   it("refuses VM USB host passthrough", () => {
     const plan = planGuestMigrate(
       vmPlan({ config: { scsi0: "local-lvm:vm-101-disk-0,size=32G", usb0: "host=1234:5678" } }),

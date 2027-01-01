@@ -1,0 +1,26 @@
+{
+  "id": "arm",
+  "title": "Automatic Ripping Machine (disc backups)",
+  "inventory_docs": [
+    "operations/inventory/systems/vm-arm-a.json",
+    "operations/inventory/services/arm.json"
+  ],
+  "health": {
+    "family": "docker-qemu",
+    "port": 8080
+  },
+  "operation_report": {
+    "next_steps": [
+      "Confirm the optical drive appears in the guest with lsscsi -g.",
+      "Open the ARM UI on the LAN address and sign in with the vault admin password.",
+      "Insert a disc and approve each encode before deleting raw files."
+    ]
+  },
+  "verbs": {
+    "deploy": { "script": "run.mjs" },
+    "maintain": { "script": "run.mjs" },
+    "query": { "script": "run.mjs" },
+    "health": { "script": "run.mjs" },
+    "teardown": { "script": "run.mjs" }
+  }
+}
