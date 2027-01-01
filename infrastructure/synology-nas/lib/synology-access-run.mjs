@@ -1,12 +1,19 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
 import {
   buildCollectScript,
+  findShare,
   findUser,
   homeLocationName,
   normalizeShares,
   normalizeUsers,
   parseCollectOutput,
+  passwordAdminWriteScript,
   passwordApplyScript,
   passwordCleanupCommand,
+  passwordHelperWriteScript,
   passwordPreflightScript,
   passwordWriteScript,
   planShare,
@@ -16,7 +23,12 @@ import {
   userHomeEnableCommand,
   volumeFromSharePath,
 } from "./synology-users-shares.mjs";
-import { synologyRemoteExec, synologyRemoteExecStdin } from "./synology-ssh.mjs";
+import { synologyRemoteExec, synologyRemoteExecStdin, vaultKeysForSynologySshPassword } from "./synology-ssh.mjs";
+
+const passwordHelperSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "synology-dsm-password.py"),
+  "utf8",
+);
 
 /**
  * @param {string} line
@@ -88,14 +100,36 @@ function resolveHomeLocation(cfg, state) {
  * @param {{ created?: boolean }} [info]
  */
 function setUserPassword(opts, user, password, info = {}) {
+  const secrets = [password, opts.dsmPassword || ""];
   const written = synologyRemoteExecStdin(opts.execOpts, passwordWriteScript(), password);
   if (written.status !== 0) {
     throw new Error(`password file write failed for ${user}`);
   }
   const dirPath = written.stdout.trim().split(/\r?\n/).filter(Boolean).pop() || "";
+  const adminWritten = synologyRemoteExecStdin(opts.execOpts, passwordAdminWriteScript(dirPath), opts.dsmPassword || "");
+  if (adminWritten.status !== 0) {
+    try {
+      synologyRemoteExec(opts.execOpts, passwordCleanupCommand(dirPath));
+    } catch {
+      // The path check failed; nothing safe to delete.
+    }
+    throw new Error(`DSM login password file write failed for ${user}`);
+  }
+  const helperWritten = synologyRemoteExecStdin(opts.execOpts, passwordHelperWriteScript(dirPath), passwordHelperSource);
+  if (helperWritten.status !== 0) {
+    try {
+      synologyRemoteExec(opts.execOpts, passwordCleanupCommand(dirPath));
+    } catch {
+      // The path check failed; nothing safe to delete.
+    }
+    throw new Error(`password helper write failed for ${user}`);
+  }
   let applied;
   try {
-    applied = synologyRemoteExec(opts.execOpts, passwordApplyScript(user, dirPath));
+    applied = synologyRemoteExec(
+      opts.execOpts,
+      passwordApplyScript(user, opts.execOpts.target.user, dirPath),
+    );
   } catch (e) {
     try {
       synologyRemoteExec(opts.execOpts, passwordCleanupCommand(dirPath));
@@ -110,7 +144,7 @@ function setUserPassword(opts, user, password, info = {}) {
     } catch {
       // Apply script trap also removes the directory.
     }
-    const detail = redactSecrets((applied.stderr || applied.stdout || "").trim(), [password]);
+    const detail = redactSecrets((applied.stderr || applied.stdout || "").trim(), secrets);
     if (info.created) {
       throw new Error(
         `password was not set for new user ${user}. The account exists and may have an empty password. Set the password in DSM for ${user}, or rerun maintain --only users --reset-password ${user}. ${detail}`.trim(),
@@ -118,6 +152,29 @@ function setUserPassword(opts, user, password, info = {}) {
     }
     throw new Error(`password apply failed for ${user}: ${detail}`.trim());
   }
+}
+
+/**
+ * DSM login uses the SSH account password. Pubkey SSH does not load it, so read the vault.
+ * @param {object} opts
+ */
+async function resolveDsmLoginPassword(opts) {
+  const direct = opts.execOpts?.auth?.password;
+  if (typeof direct === "string" && direct) return { password: direct, source: "ssh session" };
+  const keys = vaultKeysForSynologySshPassword(opts.deployment.systemId);
+  for (const key of keys) {
+    const stored = String((await opts.vault.getSecret(key, { optional: true })) ?? "");
+    if (stored) return { password: stored, source: key };
+  }
+  throw new Error(`DSM login password is missing; set vault key ${keys[0]}`);
+}
+
+/**
+ * @param {string[]} names
+ * @param {ReturnType<typeof parseCollectOutput>} state
+ */
+function resolveShareNames(names, state) {
+  return [...new Set(names.map((name) => findShare(state, name)?.name || name))];
 }
 
 /**
@@ -133,14 +190,15 @@ export async function runSynologyUsersMaintain(opts) {
     throw new Error(`--reset-password ${resetPassword} is not a configured user`);
   }
 
-  const shareNames = [...new Set(cfg.users.flatMap((u) => u.shares.map((s) => s.share)))];
+  const configuredShares = [...new Set(cfg.users.flatMap((u) => u.shares.map((s) => s.share)))];
   const aclPaths = [...new Set(cfg.users.flatMap((u) => u.folders.map((f) => f.path)))];
   const groupNames = [...new Set(cfg.users.flatMap((u) => u.groups))];
   say(log, `${deployment.systemId}: collecting users, groups, shares, and user home`);
-  const state = collectState(
-    opts,
-    buildCollectScript({ shareNames, aclPaths, groupNames }),
-  );
+  let state = collectState(opts, buildCollectScript({ aclPaths, groupNames }));
+  const shareNames = resolveShareNames(configuredShares, state);
+  if (shareNames.length) {
+    state = collectState(opts, buildCollectScript({ shareNames, aclPaths, groupNames }));
+  }
   say(
     log,
     `${deployment.systemId}: user home is ${state.userHomeEnabled ? "on" : "off"}; ${state.users.size} local user(s) listed`,
@@ -217,10 +275,13 @@ export async function runSynologyUsersMaintain(opts) {
 
   const needsAnyPassword = plans.some((p) => p.actions.some((a) => a.kind === "set-password"));
   if (needsAnyPassword) {
+    const login = await resolveDsmLoginPassword(opts);
+    opts.dsmPassword = login.password;
+    say(log, `${deployment.systemId}: DSM login password source ${login.source}`);
     const preflight = synologyRemoteExec(opts.execOpts, passwordPreflightScript());
     if (preflight.status !== 0) {
       throw new Error(
-        `password step cannot run on the NAS (synowebapi and python3 are required); no user was created: ${(preflight.stderr || preflight.stdout).trim()}`,
+        `password step cannot run on the NAS (python3 and DSM.json are required); no user was created: ${(preflight.stderr || preflight.stdout).trim()}`,
       );
     }
   }
@@ -286,7 +347,10 @@ export async function runSynologyUsersMaintain(opts) {
     }
   }
 
-  const after = collectState(opts, buildCollectScript({ shareNames, aclPaths, groupNames }));
+  const after = collectState(
+    opts,
+    buildCollectScript({ shareNames: resolveShareNames(configuredShares, state), aclPaths, groupNames }),
+  );
   const remaining = cfg.users.flatMap((user) =>
     planUser(user, after, { resetPassword: undefined }).filter((a) => a.kind !== "set-password" && a.kind !== "acl-skip"),
   );
@@ -314,9 +378,11 @@ export async function runSynologySharesMaintain(opts) {
     throw new Error(`${deployment.systemId}: shares[] is empty`);
   }
 
-  const shareNames = [...new Set(["Media", ...cfg.shares.map((s) => s.name)])];
+  const configuredShares = [...new Set(["Media", ...cfg.shares.map((s) => s.name)])];
   say(log, `${deployment.systemId}: collecting shares`);
-  let state = collectState(opts, buildCollectScript({ shareNames }));
+  let state = collectState(opts, buildCollectScript({}));
+  const shareNames = resolveShareNames(configuredShares, state);
+  state = collectState(opts, buildCollectScript({ shareNames }));
 
   const needsDetect = cfg.shares.some((s) => !s.volume);
   let detectedPath = state.mediaPath;
@@ -338,7 +404,7 @@ export async function runSynologySharesMaintain(opts) {
     .filter((s) => s.name === "rips")
     .flatMap((s) => {
       const volume = s.volume || detectedVolume || "";
-      const base = state.shares.get("rips")?.path || (volume ? `${volume}/rips` : "");
+      const base = findShare(state, "rips")?.path || (volume ? `${volume}/rips` : "");
       if (!base) return [];
       return ["arm/raw", "arm/transcode", "arm/completed"].map((sub) => `${base}/${sub}`);
     });

@@ -17,8 +17,9 @@
  *   (synology-csi share.go; N4S4/synology-api core_share.py).
  * - Passwords: synouser --filesetpw is named in DSM help, but no source
  *   documents the file layout. Passwords are set with SYNO.Core.User set
- *   password= (N4S4/synology-api core_user.py). As root, synowebapi --exec
- *   can call SYNO.Core.User set (synology-nas-cli DSM-API-NOTES.md).
+ *   over localhost HTTPS. The password is in the POST body, not in argv
+ *   (N4S4/synology-api core_user.py user_set). DSM 7 needs the web UI
+ *   Noise login before that write (synology-cli dsm-api-quirks.md).
  * - User home: SYNO.Core.User.Home set enable + location (volume name such
  *   as volume1). requestFormat JSON, so string values are quoted
  *   (iamjairo/SYNO-synology-dsm-api users.md).
@@ -47,6 +48,17 @@ function isObject(v) {
  */
 export function sameUserName(a, b) {
   return String(a || "").trim().toLowerCase() === String(b || "").trim().toLowerCase();
+}
+
+/**
+ * @param {ReturnType<typeof parseCollectOutput>} state
+ * @param {string} name
+ */
+export function findShare(state, name) {
+  for (const share of state.shares.values()) {
+    if (sameUserName(share.name, name)) return share;
+  }
+  return null;
 }
 
 /**
@@ -412,7 +424,8 @@ export function parseCollectOutput(text) {
       const existing = groups.get(name) || { members: [], readable: false, exists: false };
       const parsed = parseJsonSection(body);
       const rows = Array.isArray(parsed?.data?.users) ? parsed.data.users : null;
-      if (parsed && parsed.success !== false && rows) {
+      const total = typeof parsed?.data?.total === "number" ? parsed.data.total : null;
+      if (parsed && parsed.success !== false && rows && (total == null || total <= rows.length)) {
         existing.members = rows
           .map((row) => (row && typeof row.name === "string" ? row.name : ""))
           .filter(Boolean);
@@ -530,7 +543,10 @@ export function parseCollectOutput(text) {
     dirs,
     userHomeEnabled: Boolean(homeEnabled),
     forceChangeAfterAdminReset: forceChange,
-    mediaPath: parseSharePath(sections.get("SHARE_GET Media") || "") || shares.get("Media")?.path || "",
+    mediaPath:
+      parseSharePath(sections.get("SHARE_GET Media") || "") ||
+      [...shares.values()].find((share) => sameUserName(share.name, "Media"))?.path ||
+      "",
   };
 }
 
@@ -653,9 +669,7 @@ export function buildCollectScript(opts = {}) {
   }
   for (const group of groupNames) {
     lines.push(`echo ${shellQuote(`BEGIN GROUP_MEMBERS ${group}`)}`);
-    lines.push(
-      `/usr/syno/bin/synowebapi --exec api=SYNO.Core.Group.Member method=list version=1 group=${synoJsonArg(group)} ingroup=true 2>/dev/null`,
-    );
+    lines.push(groupMemberListCommand(group));
     lines.push(`echo ${shellQuote(`END GROUP_MEMBERS ${group}`)}`);
     lines.push(`echo ${shellQuote(`BEGIN GROUP ${group}`)}`);
     lines.push(`/usr/syno/sbin/synogroup --get ${shellQuote(group)} 2>/dev/null`);
@@ -675,15 +689,54 @@ export function buildCollectScript(opts = {}) {
 }
 
 /**
+ * Page SYNO.Core.Group.Member list and print one JSON object with every row.
+ * The list response includes data.total (N4S4/synology-api core_group.py).
+ * @param {string} group
+ */
+export function groupMemberListCommand(group) {
+  const py = [
+    "import json, subprocess, sys",
+    "group = sys.argv[1]",
+    "offset = 0",
+    "limit = 100",
+    "users = []",
+    "total = None",
+    "while True:",
+    "    cmd = ['/usr/syno/bin/synowebapi', '--exec', 'api=SYNO.Core.Group.Member', 'method=list', 'version=1', 'group=' + json.dumps(group), 'ingroup=true', 'offset=' + str(offset), 'limit=' + str(limit)]",
+    "    raw = subprocess.run(cmd, capture_output=True, text=True)",
+    "    text = (raw.stdout or '') + (raw.stderr or '')",
+    "    start = text.find('{')",
+    "    end = text.rfind('}')",
+    "    if start < 0 or end <= start:",
+    "        sys.exit(1)",
+    "    page = json.loads(text[start:end + 1])",
+    "    data = page.get('data') if isinstance(page.get('data'), dict) else {}",
+    "    rows = data.get('users') if isinstance(data.get('users'), list) else None",
+    "    if page.get('success') is False or rows is None:",
+    "        sys.stdout.write(json.dumps(page))",
+    "        sys.exit(0)",
+    "    users.extend(rows)",
+    "    if isinstance(data.get('total'), int):",
+    "        total = data.get('total')",
+    "    if not rows or (total is not None and len(users) >= total) or len(rows) < limit:",
+    "        break",
+    "    offset += len(rows)",
+    "out = {'success': True, 'data': {'users': users, 'offset': 0, 'total': total if total is not None else len(users)}}",
+    "sys.stdout.write(json.dumps(out))",
+  ].join("\n");
+  return `/bin/python3 -c ${shellQuote(py)} ${shellQuote(group)} 2>/dev/null`;
+}
+
+/**
  * Confirm the NAS can set a password before a user is created.
  */
 export function passwordPreflightScript() {
   return [
     "# HDC_SYNO_PW_PREFLIGHT",
     "set -euo pipefail",
-    "test -x /usr/syno/bin/synowebapi",
     "test -x /bin/python3",
-    "/bin/python3 -c 'import json,subprocess'",
+    "/bin/python3 -c 'import json,ssl,urllib.request'",
+    "test -r /usr/syno/etc/www/DSM.json",
   ].join("\n");
 }
 
@@ -723,39 +776,64 @@ export function passwordCleanupCommand(dirPath) {
 }
 
 /**
- * Set the password from the mode-600 file through SYNO.Core.User set, then shred the directory.
- * The password is read on the NAS and is not an argument of this script.
- * @param {string} user
+ * Write the DSM login password into the same mode-700 directory.
  * @param {string} dirPath
  */
-export function passwordApplyScript(user, dirPath) {
+export function passwordAdminWriteScript(dirPath) {
+  assertPasswordDir(dirPath);
+  return [
+    "# HDC_SYNO_PW_ADMIN",
+    "set -euo pipefail",
+    "umask 077",
+    `dir=${shellQuote(dirPath)}`,
+    'cat > "$dir/admin"',
+    'chmod 600 "$dir/admin"',
+  ].join("\n");
+}
+
+/**
+ * Copy the HTTPS password helper into the temp directory. The helper has no secrets.
+ * @param {string} dirPath
+ */
+export function passwordHelperWriteScript(dirPath) {
+  assertPasswordDir(dirPath);
+  return [
+    "# HDC_SYNO_PW_HELPER",
+    "set -euo pipefail",
+    "umask 077",
+    `dir=${shellQuote(dirPath)}`,
+    'cat > "$dir/setpw.py"',
+    'chmod 700 "$dir/setpw.py"',
+  ].join("\n");
+}
+
+/**
+ * Set the password from the mode-600 files through localhost HTTPS, then shred the directory.
+ * The passwords are read on the NAS and are not arguments of this script.
+ * @param {string} user
+ * @param {string} account
+ * @param {string} dirPath
+ */
+export function passwordApplyScript(user, account, dirPath) {
   refuseUserName(user);
   assertPasswordDir(dirPath);
-  const py = [
-    "import json, subprocess, sys",
-    "user = sys.argv[1]",
-    "path = sys.argv[2]",
-    "pw = open(path, encoding='utf-8').read()",
-    "if pw.endswith('\\n'):",
-    "    pw = pw[:-1]",
-    "cmd = ['/usr/syno/bin/synowebapi', '--exec', 'api=SYNO.Core.User', 'method=set', 'version=1', 'name=' + json.dumps(user), 'password=' + json.dumps(pw)]",
-    "r = subprocess.run(cmd, capture_output=True, text=True)",
-    "out = (r.stdout or '') + (r.stderr or '')",
-    "ok = r.returncode == 0 and ('\"success\":true' in out.replace(' ', '') or '\"success\": true' in out)",
-    "sys.exit(0 if ok else 1)",
-  ].join("\n");
+  if (!/^[A-Za-z0-9._-]+$/.test(account)) {
+    throw new Error("DSM login account rejected");
+  }
   return [
     "# HDC_SYNO_PW_APPLY",
     "set -euo pipefail",
     `dir=${shellQuote(dirPath)}`,
     'src="$dir/password"',
     "cleanup() {",
-    '  if command -v shred >/dev/null 2>&1; then shred -u "$src" >/dev/null 2>&1 || true; fi',
+    '  if command -v shred >/dev/null 2>&1; then shred -u "$src" "$dir/admin" >/dev/null 2>&1 || true; fi',
     '  rm -rf "$dir"',
     "}",
     "trap cleanup EXIT",
     'test -f "$src"',
-    `/bin/python3 -c ${shellQuote(py)} ${shellQuote(user)} "$src"`,
+    'test -f "$dir/admin"',
+    'test -f "$dir/setpw.py"',
+    `/bin/python3 "$dir/setpw.py" ${shellQuote(user)} ${shellQuote(account)} "$dir" /usr/syno/etc/www/DSM.json`,
   ].join("\n");
 }
 
@@ -786,7 +864,7 @@ export function planUser(user, state, opts = {}) {
     });
     actions.push({
       kind: "set-password",
-      command: `SYNO.Core.User set password from a root-only temp file for ${user.name}`,
+      command: `SYNO.Core.User set password in an HTTPS POST body for ${user.name}`,
       detail: `set password for new user ${user.name} from vault ${user.passwordVaultKey}`,
     });
   } else {
@@ -804,7 +882,7 @@ export function planUser(user, state, opts = {}) {
     if (opts.resetPassword && sameUserName(opts.resetPassword, user.name)) {
       actions.push({
         kind: "set-password",
-        command: `SYNO.Core.User set password from a root-only temp file for ${dsmName}`,
+        command: `SYNO.Core.User set password in an HTTPS POST body for ${dsmName}`,
         detail: `reset password for ${dsmName} from vault ${user.passwordVaultKey}`,
       });
     }
@@ -831,7 +909,7 @@ export function planUser(user, state, opts = {}) {
   }
 
   for (const share of user.shares) {
-    const live = [...state.shares.values()].find((row) => row.name === share.share) || state.shares.get(share.share);
+    const live = findShare(state, share.share);
     if (!live) {
       throw new Error(`share ${share.share} was not found; refusing to change permissions`);
     }
@@ -842,20 +920,20 @@ export function planUser(user, state, opts = {}) {
     if (have === share.access) continue;
     const cmds = [];
     if (have === "rw") {
-      cmds.push(`/usr/syno/sbin/synoshare --setuser ${shellQuote(share.share)} RW - ${shellQuote(dsmName)}`);
+      cmds.push(`/usr/syno/sbin/synoshare --setuser ${shellQuote(live.name)} RW - ${shellQuote(dsmName)}`);
     }
     if (have === "ro") {
-      cmds.push(`/usr/syno/sbin/synoshare --setuser ${shellQuote(share.share)} RO - ${shellQuote(dsmName)}`);
+      cmds.push(`/usr/syno/sbin/synoshare --setuser ${shellQuote(live.name)} RO - ${shellQuote(dsmName)}`);
     }
     if (have === "deny") {
-      cmds.push(`/usr/syno/sbin/synoshare --setuser ${shellQuote(share.share)} NA - ${shellQuote(dsmName)}`);
+      cmds.push(`/usr/syno/sbin/synoshare --setuser ${shellQuote(live.name)} NA - ${shellQuote(dsmName)}`);
     }
     const level = share.access === "rw" ? "RW" : "RO";
-    cmds.push(`/usr/syno/sbin/synoshare --setuser ${shellQuote(share.share)} ${level} + ${shellQuote(dsmName)}`);
+    cmds.push(`/usr/syno/sbin/synoshare --setuser ${shellQuote(live.name)} ${level} + ${shellQuote(dsmName)}`);
     actions.push({
       kind: "share-perm",
       command: cmds.join(" && "),
-      detail: `share ${share.share} ${dsmName} ${have} -> ${share.access}`,
+      detail: `share ${live.name} ${dsmName} ${have} -> ${share.access}`,
     });
   }
 
@@ -890,7 +968,7 @@ export function planUser(user, state, opts = {}) {
 export function planShare(share, state, detect = {}) {
   /** @type {{ kind: string, command: string, detail: string }[]} */
   const actions = [];
-  const live = state.shares.get(share.name);
+  const live = findShare(state, share.name);
   let volume = share.volume;
   if (!volume) {
     volume = detect.detectedVolume || "";
@@ -909,7 +987,7 @@ export function planShare(share, state, detect = {}) {
     });
   }
   if (share.nfs.length) {
-    const loaded = state.nfs.get(share.name);
+    const loaded = state.nfs.get(live?.name || share.name);
     if (live && (!loaded || !loaded.readable)) {
       throw new Error(`could not read NFS rules for share ${share.name}; refusing to save NFS rules`);
     }
@@ -922,7 +1000,7 @@ export function planShare(share, state, detect = {}) {
       const payload = JSON.stringify(merged.rules);
       actions.push({
         kind: "nfs-merge",
-        command: `/usr/syno/bin/synowebapi --exec api=SYNO.Core.FileServ.NFS.SharePrivilege method=save version=1 share_name=${synoJsonArg(share.name)} rule=${shellQuote(payload)}`,
+        command: `/usr/syno/bin/synowebapi --exec api=SYNO.Core.FileServ.NFS.SharePrivilege method=save version=1 share_name=${synoJsonArg(live?.name || share.name)} rule=${shellQuote(payload)}`,
         detail: `${merged.changes.join("; ")}; existing NFS rules kept`,
       });
     }

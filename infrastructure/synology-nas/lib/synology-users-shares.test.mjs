@@ -12,6 +12,8 @@ import {
   planShare,
   planUser,
   parseCollectOutput,
+  buildCollectScript,
+  passwordApplyScript,
 } from "./synology-users-shares.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -120,10 +122,25 @@ if (remote.includes("HDC_SYNO_PW_WRITE")) {
   process.stdout.write("/tmp/hdc-syno-pw.TEST\\n");
   process.exit(0);
 }
+if (remote.includes("HDC_SYNO_PW_ADMIN") || remote.includes("HDC_SYNO_PW_HELPER")) {
+  const stdin = readFileSync(0, "utf8");
+  if (remote.includes("HDC_SYNO_PW_ADMIN")) {
+    state.adminPasswordWrites = (state.adminPasswordWrites || 0) + 1;
+    state.adminPasswordWriteUsedSudo = remote.includes("sudo");
+    state.lastAdminPasswordLength = stdin.length;
+  } else {
+    state.helperWrites = (state.helperWrites || 0) + 1;
+    state.helperHasPasswordPost = stdin.includes("SYNO.Core.User") && stdin.includes("password");
+    state.helperUsesSynowebapi = stdin.includes("synowebapi");
+  }
+  save();
+  process.exit(0);
+}
 if (remote.includes("HDC_SYNO_PW_APPLY")) {
   state.passwordApplied = (state.passwordApplied || 0) + 1;
   state.passwordApplyUsedSudo = remote.includes("sudo");
-  state.passwordApplyCommand = remote.includes("filesetpw") ? "filesetpw" : "webapi";
+  state.passwordApplyCommand = remote.includes("filesetpw") ? "filesetpw" : remote.includes("setpw.py") ? "https" : "webapi";
+  state.passwordApplyHasSynowebapi = remote.includes("synowebapi");
   save();
   process.exit(state.failPasswordApply ? 1 : 0);
 }
@@ -504,6 +521,8 @@ describe("synology users and shares commands", () => {
       HDC_SYNO_STATE: fake.state,
       HDC_SYNO_SSH_LOG: fake.log,
       HDC_SYNOLOGY_USER_DYLAN_PASSWORD: SECRET,
+      HDC_SYNOLOGY_SSH_PASSWORD_NAS_B: "admin-ssh-secret",
+      HDC_SYNOLOGY_SSH_PASSWORD_NAS_2: "admin-ssh-secret",
       HDC_NONINTERACTIVE: "1",
       NODE_OPTIONS: `--import=${preload}`,
     });
@@ -582,7 +601,12 @@ describe("synology users and shares commands", () => {
     expect(state.passwordApplied).toBe(1);
     expect(state.passwordApplyUsedSudo).toBe(true);
     expect(state.passwordWriteUsedSudo).toBe(false);
-    expect(state.passwordApplyCommand).toBe("webapi");
+    expect(state.passwordApplyCommand).toBe("https");
+    expect(state.passwordApplyHasSynowebapi).toBe(false);
+    expect(state.adminPasswordWriteUsedSudo).toBe(false);
+    expect(state.helperHasPasswordPost).toBe(true);
+    expect(state.helperUsesSynowebapi).toBe(false);
+    expect(log).not.toContain("admin-ssh-secret");
     expect(state.userHome).toBe(true);
     expect(state.userHomeLocation).toBe("volume2");
     expect(state.policyWrites || 0).toBe(0);
@@ -694,6 +718,86 @@ describe("synology users and shares commands", () => {
     expect(bad.status).not.toBe(0);
     expect(bad.stderr + bad.stdout).toMatch(/none is rejected/);
     expect(JSON.parse(readFileSync(fake.state, "utf8")).commands).toEqual([]);
+  });
+
+  it("matches a share name without regard to case and uses the DSM name", () => {
+    const state = realisticState();
+    const planned = planUser(
+      {
+        name: "dylan",
+        email: "",
+        description: "",
+        groups: [],
+        home: false,
+        passwordVaultKey: "HDC_SYNOLOGY_USER_DYLAN_PASSWORD",
+        shares: [{ share: "media", access: "ro" }],
+        folders: [],
+      },
+      state,
+    );
+    const perm = planned.find((action) => action.kind === "share-perm");
+    expect(perm.command).toContain("synoshare --setuser 'Media'");
+    expect(perm.command).not.toContain("synoshare --setuser 'media'");
+
+    const live = baseState();
+    live.users.dylan = { name: "dylan", email: "dylan@dukk.org", description: "", groups: ["users"] };
+    live.groups.users = ["admin", "dylan"];
+    live.shares.Media.permissions.dylan = "rw";
+    live.userHome = true;
+    const { run, fake } = harness({ users: [{ ...dylan, home: false, shares: [{ share: "media", access: "ro" }] }] }, live);
+    const changed = run("maintain", ["--only", "users", "--system-id", "nas-b", "--no-report"]);
+    expect(changed.status, changed.stderr).toBe(0);
+    expect(changed.stderr).toContain("synoshare --setuser 'Media'");
+    expect(changed.stderr).not.toContain("synoshare --setuser 'media'");
+    expect(JSON.parse(readFileSync(fake.state, "utf8")).shares.Media.permissions.dylan).toBe("ro");
+  });
+
+  it("pages group members and refuses a short member list", () => {
+    const script = buildCollectScript({ groupNames: ["users"] });
+    expect(script).toContain("offset=");
+    expect(script).toContain("limit=");
+    expect(script).toContain("SYNO.Core.Group.Member");
+    const short = parseCollectOutput(
+      [
+        "BEGIN GROUPS_JSON",
+        JSON.stringify({ success: true, data: { groups: [{ name: "users" }] } }),
+        "END GROUPS_JSON",
+        "BEGIN GROUP_MEMBERS users",
+        JSON.stringify({ success: true, data: { users: [{ name: "admin" }, { name: "dylan" }], total: 3 } }),
+        "END GROUP_MEMBERS users",
+      ].join("\n"),
+    );
+    expect(short.groups.get("users").readable).toBe(false);
+    expect(() =>
+      planUser(
+        {
+          name: "erin",
+          email: "",
+          description: "",
+          groups: ["users"],
+          home: false,
+          passwordVaultKey: "HDC_SYNOLOGY_USER_DYLAN_PASSWORD",
+          shares: [],
+          folders: [],
+        },
+        short,
+      ),
+    ).toThrow(/could not read members/);
+  });
+
+  it("sets the password over HTTPS with the secret only in the POST body", () => {
+    const apply = passwordApplyScript("dylan", "admin", "/tmp/hdc-syno-pw.TEST");
+    expect(apply).toContain("setpw.py");
+    expect(apply).not.toContain("synowebapi");
+    expect(apply).not.toContain(SECRET);
+    const result = spawnSync("python3", [join(here, "synology-dsm-password-https.test.py")], {
+      encoding: "utf8",
+      env: allowlistedEnv({}),
+    });
+    expect(result.status, result.stderr + result.stdout).toBe(0);
+    expect(result.stdout).toContain("https-post-ok");
+    expect(result.stdout).not.toContain(SECRET);
+    expect(result.stderr).not.toContain(SECRET);
   });
 
   it("refuses the administrators group and a folder path outside /volume", () => {
