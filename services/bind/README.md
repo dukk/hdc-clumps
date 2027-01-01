@@ -24,7 +24,7 @@ Authoritative DNS on Proxmox QEMU VMs: primary/secondary pair, zone files from `
 | Verb | Purpose |
 |------|---------|
 | `deploy` | Clone Ubuntu VMs, auto-allocate VMID, cloud-init static IP, install BIND (primary before secondary) |
-| `maintain` | Grow root disk when `rootfs_gb` exceeds live size; re-push dnscrypt-proxy (when ODoH) and `named.conf.options` on all nodes; rewrite `named.conf.local` from the current zone list on both servers; re-render zones on primary; verify SOA serial; install log-purge cron; guest Linux baseline (local admin from `HDC_ADMIN_USER` + ClamAV; `--skip-admin-user`, `--skip-clamav`). `--only record` updates one owner on the live zone and skips those steps. `--only tsig` rotates the TSIG key and skips those steps. Reverse PTR owners are relative to the zone origin: a `/24` owner is the last octet only. |
+| `maintain` | Grow root disk when `rootfs_gb` exceeds live size; re-push dnscrypt-proxy (when ODoH) and `named.conf.options` on all nodes; rewrite `named.conf.local` from the current zone list on both servers; re-render zones on primary; verify SOA serial; install log-purge cron; guest Linux baseline (local admin from `HDC_ADMIN_USER` + ClamAV; `--skip-admin-user`, `--skip-clamav`). `--only record` updates one owner on the live zone and skips those steps. `--only zones` republishes zone files and `named.conf.local` and skips those steps. `--only tsig` rotates the TSIG key and skips those steps. Reverse PTR owners are relative to the zone origin: a `/24` owner is the last octet only. |
 | `query` | `named` status; per-zone `dig SOA` |
 
 ```bash
@@ -32,6 +32,8 @@ hdc run service bind deploy -- --destroy-existing
 hdc run service bind maintain --
 hdc run service bind maintain -- --only record --zone example.invalid --name projects --dry-run
 hdc run service bind maintain -- --only record --zone example.invalid --name projects
+hdc run service bind maintain -- --only zones --zone 2.0.192.in-addr.arpa --dry-run
+hdc run service bind maintain -- --only zones --zone 2.0.192.in-addr.arpa
 hdc run service bind maintain -- --only tsig --dry-run
 hdc run service bind maintain -- --only tsig
 hdc run service bind maintain -- --only tsig --phase acme --dry-run
@@ -69,7 +71,9 @@ After retire, the ACME files still say `hdc-bind-xfer-next`. A normal nginx main
 
 - `--dry-run` with `--only record` prints the owner before and after, checks that no other record would change, and writes nothing on any host.
 - A plain `--dry-run` on full maintain exits before any host call. Full maintain still has no dry-run.
-- `--only record` can name a reverse zone and one owner, but it replaces only that owner. It does not remove an old doubled PTR owner, and it does not add a zone that the secondary `named.conf.local` does not already serve. There is no reverse-zone-only publish flag.
+- `--only record` can name a reverse zone and one owner, but it replaces only that owner. It does not remove an old doubled PTR owner, and it does not add a zone that the secondary `named.conf.local` does not already serve.
+- `--only zones [--zone <origin>]...` renders the listed zones, or every configured zone when `--zone` is omitted, replaces those primary zone files, bumps their serials, and rewrites `/etc/bind/hdc/local.conf` on the primary and every secondary. An in-progress TSIG overlap key is kept. `named-checkzone` and `named-checkconf` run on staged files before any live file is replaced. It does not change named options, dnscrypt-proxy, guest setup, or passwords.
+- `--dry-run` with `--only zones` prints, for each server, the diff of each zone file and `local.conf`, plus the `rndc` commands, and writes nothing.
 - Dynamic zones (`allow-update` is set on clump masters) and any `.jnl` file are frozen, edited, then thawed. `rndc reload` is refused by BIND on a dynamic zone.
 - The live file is kept except for the target owner and the SOA serial. `$INCLUDE` / `$GENERATE` abort the edit.
 - Apex, `@`, wildcards, unknown zones, names outside the zone, owners with no merged-config records, and NS updates that would hide live children are refused. Unknown flags and unsupported `--only` values are refused.
@@ -82,7 +86,7 @@ NS below the apex is unreliable on these servers: they recurse with global forwa
 
 ## Common flags
 
-`--instance a|b`, `--destroy-existing`, `--allow-unreachable-destroy`, `--skip-provision`, `--skip-install`, `--skip-disk-resize`, `--skip-log-purge`, `--skip-admin-user`, `--skip-clamav`, `--skip-guest-agent`, `--skip-apt`, `--only record --zone <zone> --name <owner>`, `--only tsig [--phase prepare|acme|retire] [--acme-updated] [--skip-acme-package nginx|nginx-waf] [--skip-acme-host <system-id>]`, `--dry-run` (only with `--only record` or `--only tsig`), `--no-report`. `--regenerate-tsig` is refused.
+`--instance a|b`, `--destroy-existing`, `--allow-unreachable-destroy`, `--skip-provision`, `--skip-install`, `--skip-disk-resize`, `--skip-log-purge`, `--skip-admin-user`, `--skip-clamav`, `--skip-guest-agent`, `--skip-apt`, `--only record --zone <zone> --name <owner>`, `--only zones [--zone <origin>]...`, `--only tsig [--phase prepare|acme|retire] [--acme-updated] [--skip-acme-package nginx|nginx-waf] [--skip-acme-host <system-id>]`, `--dry-run` (only with `--only record`, `--only zones`, or `--only tsig`), `--no-report`. `--regenerate-tsig` is refused.
 
 ## After deploy
 

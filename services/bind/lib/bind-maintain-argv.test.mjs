@@ -20,6 +20,23 @@ describe("bind-maintain-argv", () => {
     expect(parsed.dryRun).toBe(true);
   });
 
+  it("accepts --only zones with repeated --zone and dry-run", () => {
+    const parsed = parseBindMaintainArgv([
+      "--only",
+      "zones",
+      "--zone",
+      "0.2.10.in-addr.arpa",
+      "--zone",
+      "9.0.10.in-addr.arpa.",
+      "--dry-run",
+    ]);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.onlyZones).toBe(true);
+    expect(parsed.zones).toEqual(["0.2.10.in-addr.arpa", "9.0.10.in-addr.arpa"]);
+    expect(parsed.dryRun).toBe(true);
+    expect(parseBindMaintainArgv(["--only", "zones"]).ok).toBe(true);
+  });
+
   it("refuses a plain --dry-run on full maintain", () => {
     const parsed = parseBindMaintainArgv(["--dry-run"]);
     expect(parsed.ok).toBe(false);
@@ -28,7 +45,7 @@ describe("bind-maintain-argv", () => {
 
   it("refuses unknown flags and unsupported --only values", () => {
     expect(parseBindMaintainArgv(["--wat"]).ok).toBe(false);
-    expect(parseBindMaintainArgv(["--only", "zones"]).errors.join(" ")).toMatch(/unsupported --only/);
+    expect(parseBindMaintainArgv(["--only", "nope"]).errors.join(" ")).toMatch(/unsupported --only/);
     expect(parseBindMaintainArgv(["--only", "record", "--zone", "example.invalid"]).ok).toBe(false);
   });
 
