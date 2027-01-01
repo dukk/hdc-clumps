@@ -1,0 +1,73 @@
+{
+  "schema_version": 2,
+  "defaults": {
+    "mode": "proxmox-qemu",
+    "proxmox": {
+      "network": {
+        "gateway": "192.0.2.1"
+      },
+      "qemu": {
+        "template_vmid": 9022,
+        "storage": "local-lvm",
+        "full": 1,
+        "cores": 6,
+        "memory_mb": 6144,
+        "rootfs_gb": 64,
+        "bridge": "vmbr0"
+      }
+    },
+    "arm": {
+      "image": "automaticrippingmachine/automatic-ripping-machine",
+      "image_tag": "2.25.0",
+      "host_port": 8080,
+      "timezone": "America/Chicago",
+      "admin_user": "admin",
+      "admin_password_vault_key": "HDC_ARM_ADMIN_PASSWORD",
+      "makemkv_perma_key_vault_key": "HDC_ARM_MAKEMKV_PERMA_KEY",
+      "rip_method": "mkv",
+      "skip_transcode": false,
+      "del_raw_files": false,
+      "main_feature": false,
+      "dest_ext": "mkv",
+      "max_concurrent_transcodes": 1,
+      "hb_args_bd": "-e x265 --encoder-preset slow -q 20 --vfr --all-audio -E copy --subtitle-lang-list eng --all-subtitles",
+      "hb_args_dvd": "-e x265 --encoder-preset slow -q 18 --vfr --all-audio -E copy --subtitle-lang-list eng --all-subtitles"
+    },
+    "nfs_mounts": [
+      {
+        "server": "192.0.2.10",
+        "export": "/export/rips",
+        "mountpoint": "/mnt/rips",
+        "options": "nfsvers=4.1,_netdev,hard,noatime"
+      }
+    ],
+    "optical": {
+      "serial": "REPLACE_OPTICAL_SERIAL",
+      "model": "REPLACE_OPTICAL_MODEL"
+    },
+    "install": {
+      "enabled": true,
+      "compose_dir": "/opt/arm",
+      "media_root": "/mnt/rips/arm"
+    }
+  },
+  "deployments": [
+    {
+      "system_id": "vm-arm-a",
+      "hostname": "arm-a",
+      "proxmox": {
+        "host_id": "REPLACE_PVE_NODE",
+        "qemu": {
+          "vmid": 1,
+          "template_vmid": 9022,
+          "ip": "192.0.2.70/24"
+        }
+      },
+      "configure": {
+        "ssh": {
+          "host": "192.0.2.70"
+        }
+      }
+    }
+  ]
+}
