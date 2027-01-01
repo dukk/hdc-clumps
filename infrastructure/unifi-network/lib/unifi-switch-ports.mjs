@@ -15,6 +15,7 @@
  */
 
 import { normalizeMac, strField } from "./unifi-netaddr.mjs";
+import { pollReadback, readbackPollOptions } from "./unifi-readback.mjs";
 
 const CONTROLLER_TYPE = /^(udm|uxg|ucg|udr|ugw|console)/i;
 
@@ -844,7 +845,7 @@ export function planSwitchPortSync(opts) {
 /**
  * @param {object} api
  * @param {ReturnType<typeof planSwitchPortSync>} plan
- * @param {{ dryRun?: boolean; log?: (line: string) => void }} opts
+ * @param {{ dryRun?: boolean; log?: (line: string) => void; readbackDelaysMs?: number[]; sleep?: (ms: number) => Promise<void> }} opts
  */
 export async function applySwitchPortSync(api, plan, opts) {
   const dryRun = Boolean(opts.dryRun);
@@ -861,24 +862,40 @@ export async function applySwitchPortSync(api, plan, opts) {
     const label = `${write.deviceName || write.deviceMac} ports ${write.ports.join(",")}`;
     try {
       await api.putPortOverrides(write.deviceId, write.portOverrides);
-      const devices = await api.listDevices();
-      const after = devices.find((row) => strField(row._id) === write.deviceId);
-      if (!after) throw new Error("readback missing device");
-      const afterOverrides = objectRows(after.port_overrides);
-      const untouched = unchangedOverrideErrors(write.before, afterOverrides, write.ports);
-      if (untouched.length) throw new Error(`readback changed an unlisted port: ${untouched.join(", ")}`);
-      for (const expected of write.expected) {
-        const override = afterOverrides.find((row) => Number(row.port_idx) === expected.port);
-        if (!override) throw new Error(`readback missing port ${expected.port} override`);
-        const errors = overrideReadbackErrors(override, expected);
-        if (errors.length) throw new Error(`readback mismatch on port ${expected.port}: ${errors.join(", ")}`);
-      }
-      applied.push(label);
-      log(`Applied ${label}`);
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       return { ok: false, applied, error: `${message}; applied: ${applied.join(", ") || "(none)"}; failed at ${label}` };
     }
+    applied.push(label);
+    const polled = await pollReadback({
+      ...readbackPollOptions(opts),
+      async read() {
+        const devices = await api.listDevices();
+        return devices.find((row) => strField(row._id) === write.deviceId) ?? null;
+      },
+      problem(after) {
+        if (!after) return "readback missing device";
+        const afterOverrides = objectRows(after.port_overrides);
+        const untouched = unchangedOverrideErrors(write.before, afterOverrides, write.ports);
+        if (untouched.length) return `readback changed an unlisted port: ${untouched.join(", ")}`;
+        for (const expected of write.expected) {
+          const override = afterOverrides.find((row) => Number(row.port_idx) === expected.port);
+          if (!override) return `readback missing port ${expected.port} override`;
+          const errors = overrideReadbackErrors(override, expected);
+          if (errors.length) return `readback mismatch on port ${expected.port}: ${errors.join(", ")}`;
+        }
+        return "";
+      },
+    });
+    if (!polled.ok) {
+      log(`applied, readback not confirmed: ${label}`);
+      return {
+        ok: false,
+        applied,
+        error: `${polled.error}; applied, readback not confirmed: ${label}; applied: ${applied.join(", ")}`,
+      };
+    }
+    log(`Applied ${label}`);
   }
   return { ok: true, applied, error: "" };
 }

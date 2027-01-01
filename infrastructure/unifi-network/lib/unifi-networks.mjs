@@ -5,6 +5,7 @@
  */
 
 import { cloneJson, diffDeclaredFields, formatFieldChanges, mergeDeclaredFields } from "./unifi-declared-diff.mjs";
+import { pollReadback, readbackPollOptions } from "./unifi-readback.mjs";
 import {
   cidrsOverlap,
   controllerIpv4FromUrl,
@@ -906,7 +907,7 @@ export function formatNetworkQueryBlock(live, reservations = []) {
 /**
  * @param {object} api
  * @param {ReturnType<typeof planNetworkSync>} plan
- * @param {{ dryRun?: boolean; log?: (line: string) => void }} opts
+ * @param {{ dryRun?: boolean; log?: (line: string) => void; readbackDelaysMs?: number[]; sleep?: (ms: number) => Promise<void> }} opts
  */
 export async function applyNetworkSync(api, plan, opts) {
   const dryRun = Boolean(opts.dryRun);
@@ -940,11 +941,20 @@ export async function applyNetworkSync(api, plan, opts) {
       if (dryRun) log(`dry-run: would update network ${id}`);
       else {
         await api.updateNetwork(id, item.body);
-        const back = await api.getNetwork(id);
-        const mismatches = readbackNetwork(back, item.declared);
-        if (mismatches.length) return fail("update", id, name, `readback mismatch: ${mismatches.join(", ")}`);
-        log(`updated network ${id}`);
         applied.push(`update ${id}`);
+        const polled = await pollReadback({
+          ...readbackPollOptions(opts),
+          read: () => api.getNetwork(id),
+          problem: (back) => {
+            const mismatches = readbackNetwork(back, item.declared);
+            return mismatches.length ? `readback mismatch: ${mismatches.join(", ")}` : "";
+          },
+        });
+        if (!polled.ok) {
+          log(`applied, readback not confirmed: update ${id}`);
+          return fail("update", id, name, `${polled.error}; applied, readback not confirmed`);
+        }
+        log(`updated network ${id}`);
       }
       results.push({ action: "update", id, name, ok: true });
     } catch (e) {
@@ -964,11 +974,20 @@ export async function applyNetworkSync(api, plan, opts) {
         const created = await api.createNetwork(item.body);
         const id = strField(created.id);
         if (!id) return fail("create", "", name, "create readback missing id");
-        const back = await api.getNetwork(id);
-        const mismatches = readbackNetwork(back, item.declared);
-        if (mismatches.length) return fail("create", id, name, `readback mismatch: ${mismatches.join(", ")}`);
-        log(`created network ${id}`);
         applied.push(`create ${id}`);
+        const polled = await pollReadback({
+          ...readbackPollOptions(opts),
+          read: () => api.getNetwork(id),
+          problem: (back) => {
+            const mismatches = readbackNetwork(back, item.declared);
+            return mismatches.length ? `readback mismatch: ${mismatches.join(", ")}` : "";
+          },
+        });
+        if (!polled.ok) {
+          log(`applied, readback not confirmed: create ${id}`);
+          return fail("create", id, name, `${polled.error}; applied, readback not confirmed`);
+        }
+        log(`created network ${id}`);
         results.push({ action: "create", id, name, ok: true });
       }
     } catch (e) {

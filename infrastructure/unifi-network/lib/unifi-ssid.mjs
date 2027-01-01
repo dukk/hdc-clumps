@@ -11,6 +11,7 @@ import {
   wifiBroadcastWriteBody,
 } from "./unifi-declared-diff.mjs";
 import { assertPruneAllowed, isSystemManagedUniFiItem, planPruneDeletes } from "./unifi-prune-guard.mjs";
+import { pollReadback, readbackPollOptions } from "./unifi-readback.mjs";
 import { passphraseIsSet, redactSecrets, redactSecretValues, safeErrorMessage } from "./unifi-secrets.mjs";
 
 export const SSID_QUERY_FIELDS = [
@@ -687,7 +688,7 @@ export function readbackDeclaredFields(live, declared, networks) {
 /**
  * @param {object} api
  * @param {Awaited<ReturnType<typeof planSsidSync>>} plan
- * @param {{ dryRun?: boolean; log?: (line: string) => void; networks: { id: string; name: string }[] }} opts
+ * @param {{ dryRun?: boolean; log?: (line: string) => void; networks: { id: string; name: string }[]; readbackDelaysMs?: number[]; sleep?: (ms: number) => Promise<void> }} opts
  */
 export async function applySsidSync(api, plan, opts) {
   const dryRun = Boolean(opts.dryRun);
@@ -729,13 +730,20 @@ export async function applySsidSync(api, plan, opts) {
         safeLog(`dry-run: would update SSID ${id}`);
       } else {
         await api.updateBroadcast(id, item.body);
-        const back = await api.getBroadcast(id);
-        const mismatches = readbackDeclaredFields(back, item.declared, opts.networks);
-        if (mismatches.length) {
-          return fail("update", id, name, `readback mismatch: ${mismatches.join(", ")}`);
+        applied.push(`update ${id}`);
+        const polled = await pollReadback({
+          ...readbackPollOptions(opts),
+          read: () => api.getBroadcast(id),
+          problem: (back) => {
+            const mismatches = readbackDeclaredFields(back, item.declared, opts.networks);
+            return mismatches.length ? `readback mismatch: ${mismatches.join(", ")}` : "";
+          },
+        });
+        if (!polled.ok) {
+          safeLog(`applied, readback not confirmed: update ${id}`);
+          return fail("update", id, name, `${polled.error}; applied, readback not confirmed`);
         }
         safeLog(`updated SSID ${id}`);
-        applied.push(`update ${id}`);
       }
       results.push({ action: "update", id, name, ok: true });
     } catch (e) {
@@ -755,13 +763,20 @@ export async function applySsidSync(api, plan, opts) {
         const created = await api.createBroadcast(item.body);
         const id = strField(created && typeof created === "object" ? created.id : "");
         if (!id) return fail("create", "", name, "create returned no id");
-        const back = await api.getBroadcast(id);
-        const mismatches = readbackDeclaredFields(back, item.declared, opts.networks);
-        if (mismatches.length) {
-          return fail("create", id, name, `readback mismatch: ${mismatches.join(", ")}`);
+        applied.push(`create ${id}`);
+        const polled = await pollReadback({
+          ...readbackPollOptions(opts),
+          read: () => api.getBroadcast(id),
+          problem: (back) => {
+            const mismatches = readbackDeclaredFields(back, item.declared, opts.networks);
+            return mismatches.length ? `readback mismatch: ${mismatches.join(", ")}` : "";
+          },
+        });
+        if (!polled.ok) {
+          safeLog(`applied, readback not confirmed: create ${id}`);
+          return fail("create", id, name, `${polled.error}; applied, readback not confirmed`);
         }
         safeLog(`created SSID ${id}`);
-        applied.push(`create ${id}`);
         results.push({ action: "create", id, name, ok: true });
       }
     } catch (e) {

@@ -824,9 +824,10 @@ describe("firewall samples", () => {
 
     const api = createStrictApi({ zones: zones(), policies: [live], ordering });
     api.getPolicy = async () => structuredClone(live);
-    const result = await applyFirewallSync(api, planned, { dryRun: false, log: () => {} });
+    const result = await applyFirewallSync(api, planned, { dryRun: false, log: () => {}, readbackDelaysMs: [] });
     expect(result.ok).toBe(false);
     expect(result.error).toMatch(/readback mismatch/);
+    expect(result.error).toMatch(/applied, readback not confirmed/);
   });
 
   it("creates an allow policy, accepts the derived twin, and makes no writes on the second run", async () => {
