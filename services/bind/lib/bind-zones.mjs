@@ -42,14 +42,131 @@ export function ipv4ToInt(ip) {
   );
 }
 
+/** @param {string} label */
+function isOctetLabel(label) {
+  return /^(0|[1-9]\d{0,2})$/.test(label) && Number(label) <= 255;
+}
+
 /**
- * PTR owner name under in-addr.arpa for an IPv4 address (e.g. 2.0.0 for 192.0.2.2).
- * @param {string} ip
+ * Reverse-zone labels left of in-addr.arpa. Only classful or classless /8, /16, and /24.
+ * @param {string} zoneId
+ * @returns {string[]}
  */
-export function ptrOwnerForIp(ip) {
-  const parts = ip.trim().split(".");
-  if (parts.length !== 4) return null;
-  return `${parts[3]}.${parts[2]}.${parts[1]}`;
+export function reverseZoneLabels(zoneId) {
+  const zone = String(zoneId ?? "")
+    .trim()
+    .replace(/\.$/, "")
+    .toLowerCase();
+  if (!zone.endsWith(".in-addr.arpa")) {
+    throw new Error(`reverse zone ${JSON.stringify(zoneId)} must end with in-addr.arpa`);
+  }
+  const labels = zone.slice(0, -".in-addr.arpa".length).split(".").filter(Boolean);
+  if (labels.length < 1 || labels.length > 3 || !labels.every(isOctetLabel)) {
+    throw new Error(
+      `reverse zone ${JSON.stringify(zoneId)} must be a /8, /16, or /24 in-addr.arpa origin`,
+    );
+  }
+  return labels;
+}
+
+/**
+ * @param {string} ip
+ * @returns {string[]}
+ */
+function ipv4Octets(ip) {
+  const parts = String(ip ?? "")
+    .trim()
+    .split(".");
+  if (parts.length !== 4 || !parts.every(isOctetLabel)) {
+    throw new Error(`invalid IPv4 address ${JSON.stringify(ip)}`);
+  }
+  return parts;
+}
+
+/**
+ * PTR owner relative to a reverse zone origin. A /24 owner is the last octet only.
+ * @param {string} ip
+ * @param {string} zoneId
+ */
+export function ptrOwnerForIp(ip, zoneId) {
+  const zoneLabels = reverseZoneLabels(zoneId);
+  const octets = ipv4Octets(ip);
+  const network = [...zoneLabels].reverse();
+  for (let i = 0; i < network.length; i++) {
+    if (octets[i] !== network[i]) {
+      throw new Error(`${ip} is not inside reverse zone ${zoneId}`);
+    }
+  }
+  const host = octets.slice(network.length).reverse();
+  return host.length ? host.join(".") : "@";
+}
+
+/**
+ * Accept a relative owner that already fits the zone, a fully qualified owner
+ * ending in a dot, or the old three-label owner that repeated the zone labels.
+ * @param {string} name
+ * @param {string} zoneId
+ */
+export function normalizeReverseOwner(name, zoneId) {
+  const zone = String(zoneId ?? "")
+    .trim()
+    .replace(/\.$/, "")
+    .toLowerCase();
+  const zoneLabels = reverseZoneLabels(zone);
+  const expected = 4 - zoneLabels.length;
+  const raw = String(name ?? "").trim();
+  if (!raw) throw new Error(`reverse zone ${zone}: PTR owner is empty`);
+  const fqdn = raw.endsWith(".");
+  const bare = (fqdn ? raw.slice(0, -1) : raw).toLowerCase();
+  let left = bare;
+  if (fqdn || bare === zone || bare.endsWith(`.${zone}`)) {
+    if (bare === zone) return "@";
+    if (!bare.endsWith(`.${zone}`)) {
+      throw new Error(`PTR owner ${JSON.stringify(name)} is outside reverse zone ${zone}`);
+    }
+    left = bare.slice(0, -(zone.length + 1));
+  }
+  const labels = left.split(".");
+  if (labels.length === expected && labels.every(isOctetLabel)) {
+    const ip = [...zoneLabels].reverse().concat([...labels].reverse()).join(".");
+    return ptrOwnerForIp(ip, zone);
+  }
+  if ((labels.length === 3 || labels.length === 4) && labels.every(isOctetLabel)) {
+    const firstOctet = zoneLabels[zoneLabels.length - 1];
+    const octets = labels.length === 4 ? [...labels].reverse() : [firstOctet, ...[...labels].reverse()];
+    return ptrOwnerForIp(octets.join("."), zone);
+  }
+  throw new Error(`PTR owner ${JSON.stringify(name)} does not fit reverse zone ${zone}`);
+}
+
+/**
+ * Expanded PTR names with more than four octet labels before in-addr.arpa.
+ * @param {{ type: string; name: string }[]} records
+ * @param {string} zoneId
+ */
+export function doubledPtrOwnerWarnings(records, zoneId) {
+  const zone = String(zoneId ?? "")
+    .trim()
+    .replace(/\.$/, "")
+    .toLowerCase();
+  if (!zone.endsWith(".in-addr.arpa")) return [];
+  /** @type {string[]} */
+  const warnings = [];
+  for (const rec of records) {
+    if (String(rec.type).toUpperCase() !== "PTR") continue;
+    const owner = String(rec.name ?? "").trim();
+    const fqdn = owner.endsWith(".")
+      ? owner.slice(0, -1).toLowerCase()
+      : owner === "@" || owner === ""
+        ? zone
+        : `${owner.toLowerCase()}.${zone}`;
+    if (!fqdn.endsWith(".in-addr.arpa")) continue;
+    const labels = fqdn.slice(0, -".in-addr.arpa".length).split(".").filter(Boolean);
+    if (labels.length > 4) {
+      warnings.push(`${fqdn} has ${labels.length} octet labels before in-addr.arpa`);
+    }
+  }
+  return warnings;
 }
 
 /**
@@ -95,6 +212,7 @@ export function collectForwardARecords(zones) {
  * @param {{ zone: string; name: string; fqdn: string; ip: string; ttl: number }[]} forwardAs
  */
 export function mergeReverseRecords(reverseZone, forwardAs) {
+  const zoneId = typeof reverseZone.id === "string" ? reverseZone.id.trim() : "";
   const subnet = typeof reverseZone.subnet === "string" ? reverseZone.subnet.trim() : "";
   const parsed = subnet ? parseIpv4Cidr(subnet) : null;
   /** @type {{ type: string; name: string; data: string; ttl: number }[]} */
@@ -106,7 +224,9 @@ export function mergeReverseRecords(reverseZone, forwardAs) {
     const name = typeof rec.name === "string" ? rec.name.trim() : "";
     const data = typeof rec.data === "string" ? rec.data.trim() : "";
     const ttl = typeof rec.ttl === "number" && rec.ttl > 0 ? rec.ttl : 3600;
-    if (type && name && data) explicit.push({ type, name, data, ttl });
+    if (!type || !name || !data) continue;
+    const owner = type.toUpperCase() === "PTR" ? normalizeReverseOwner(name, zoneId) : name;
+    explicit.push({ type, name: owner, data, ttl });
   }
 
   /** @type {Map<string, { type: string; name: string; data: string; ttl: number }>} */
@@ -116,8 +236,7 @@ export function mergeReverseRecords(reverseZone, forwardAs) {
       const ipInt = ipv4ToInt(a.ip);
       if (ipInt === null) continue;
       if ((ipInt & parsed.mask) !== parsed.network) continue;
-      const owner = ptrOwnerForIp(a.ip);
-      if (!owner) continue;
+      const owner = ptrOwnerForIp(a.ip, zoneId);
       const ptrTarget = a.fqdn.endsWith(".") ? a.fqdn : `${a.fqdn}.`;
       auto.set(owner, { type: "PTR", name: owner, data: ptrTarget, ttl: a.ttl });
     }

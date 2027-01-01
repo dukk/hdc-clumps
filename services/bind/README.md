@@ -24,7 +24,7 @@ Authoritative DNS on Proxmox QEMU VMs: primary/secondary pair, zone files from `
 | Verb | Purpose |
 |------|---------|
 | `deploy` | Clone Ubuntu VMs, auto-allocate VMID, cloud-init static IP, install BIND (primary before secondary) |
-| `maintain` | Grow root disk when `rootfs_gb` exceeds live size; re-push dnscrypt-proxy (when ODoH) and `named.conf.options` on all nodes; re-render zones on primary; verify SOA serial; install log-purge cron; guest Linux baseline (local admin from `HDC_ADMIN_USER` + ClamAV; `--skip-admin-user`, `--skip-clamav`). `--only record` updates one owner on the live zone and skips those steps. `--only tsig` rotates the TSIG key and skips those steps. |
+| `maintain` | Grow root disk when `rootfs_gb` exceeds live size; re-push dnscrypt-proxy (when ODoH) and `named.conf.options` on all nodes; rewrite `named.conf.local` from the current zone list on both servers; re-render zones on primary; verify SOA serial; install log-purge cron; guest Linux baseline (local admin from `HDC_ADMIN_USER` + ClamAV; `--skip-admin-user`, `--skip-clamav`). `--only record` updates one owner on the live zone and skips those steps. `--only tsig` rotates the TSIG key and skips those steps. Reverse PTR owners are relative to the zone origin: a `/24` owner is the last octet only. |
 | `query` | `named` status; per-zone `dig SOA` |
 
 ```bash
@@ -69,6 +69,7 @@ After retire, the ACME files still say `hdc-bind-xfer-next`. A normal nginx main
 
 - `--dry-run` with `--only record` prints the owner before and after, checks that no other record would change, and writes nothing on any host.
 - A plain `--dry-run` on full maintain exits before any host call. Full maintain still has no dry-run.
+- `--only record` can name a reverse zone and one owner, but it replaces only that owner. It does not remove an old doubled PTR owner, and it does not add a zone that the secondary `named.conf.local` does not already serve. There is no reverse-zone-only publish flag.
 - Dynamic zones (`allow-update` is set on clump masters) and any `.jnl` file are frozen, edited, then thawed. `rndc reload` is refused by BIND on a dynamic zone.
 - The live file is kept except for the target owner and the SOA serial. `$INCLUDE` / `$GENERATE` abort the edit.
 - Apex, `@`, wildcards, unknown zones, names outside the zone, owners with no merged-config records, and NS updates that would hide live children are refused. Unknown flags and unsupported `--only` values are refused.

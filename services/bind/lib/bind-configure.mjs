@@ -8,7 +8,8 @@ import {
   zoneFileName,
   TSIG_KEY_NAME,
 } from "./bind-render.mjs";
-import { buildZoneBundle, soaSerialFromTimestamp } from "./bind-zones.mjs";
+import { buildZoneBundle, doubledPtrOwnerWarnings, soaSerialFromTimestamp } from "./bind-zones.mjs";
+import { rewriteLocalKeyRefs } from "./bind-tsig-rotate.mjs";
 import { syncDnscryptProxyOdoh } from "./bind-dnscrypt-configure.mjs";
 import { ensureBindLogPurgeSchedule } from "./bind-log-purge.mjs";
 
@@ -99,6 +100,9 @@ export function syncPrimaryZoneFiles(opts) {
       serial,
     });
     log.info(`${exec.label}: zone ${zoneId} — ${bundle?.records.length ?? 0} records, serial ${serial}`);
+    for (const warning of doubledPtrOwnerWarnings(bundle?.records ?? [], zoneId)) {
+      log.warn(`${exec.label}: ${warning}`);
+    }
   }
 
   // Dynamic updates (RFC2136 / certbot dns-01) need bind to write .jnl journals in this directory.
@@ -174,6 +178,44 @@ export function syncNamedOptions(opts) {
     ok: true,
     message: `BIND options synced (${exec.label})`,
     details: { forwarders: forwarders ?? [] },
+  };
+}
+
+/**
+ * Rewrite named.conf.local from the current zone list. Keeps an in-progress TSIG overlap.
+ * @param {object} opts
+ * @param {ReturnType<typeof createConfigureExec>} opts.exec
+ * @param {import("../../../lib/host-provisioner.mjs").ProvisionLog} opts.log
+ * @param {"primary" | "secondary"} opts.role
+ * @param {string[]} opts.zoneIds
+ * @param {string} opts.primaryIp
+ * @param {string} opts.secondaryIp
+ */
+export function syncNamedLocal(opts) {
+  const { exec, log, role, zoneIds, primaryIp, secondaryIp } = opts;
+  const current = exec.run("cat /etc/bind/hdc/local.conf", { capture: true });
+  const previous = current.status === 0 ? String(current.stdout ?? "") : "";
+  let local = renderNamedLocal({ role, zoneIds, primaryIp, secondaryIp });
+  if (previous.includes("hdc-bind-xfer-next")) {
+    const secondaryUsesNext = /masters\s*\{[^}]*key\s+hdc-bind-xfer-next/.test(previous);
+    const phase = role === "secondary" && !secondaryUsesNext ? "steady" : "overlap";
+    local = rewriteLocalKeyRefs(local, role, phase);
+  }
+  runChecked(exec, "mkdir -p /etc/bind/hdc", log);
+  uploadFile(exec, "/etc/bind/hdc/local.conf", local, log);
+  runChecked(
+    exec,
+    `test -f /etc/bind/named.conf.local && grep -q 'hdc/local.conf' /etc/bind/named.conf.local || ` +
+      `echo 'include "/etc/bind/hdc/local.conf";' > /etc/bind/named.conf.local`,
+    log,
+  );
+  runChecked(exec, "named-checkconf", log);
+  runChecked(exec, "rndc reload 2>/dev/null || systemctl reload named", log);
+  log.info(`${exec.label}: named.conf.local zones ${zoneIds.join(", ")}`);
+  return {
+    ok: true,
+    message: `BIND local zones synced (${exec.label})`,
+    details: { role, zones: zoneIds.length },
   };
 }
 
