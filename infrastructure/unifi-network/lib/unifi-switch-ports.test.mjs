@@ -742,9 +742,38 @@ describe("switch port maintain", () => {
         },
       },
       plan,
-      { dryRun: false, log: () => {} },
+      { dryRun: false, log: () => {}, readbackDelaysMs: [] },
     );
     expect(result.ok).toBe(false);
     expect(result.error).toMatch(/forward/);
+    expect(result.error).toMatch(/applied, readback not confirmed/);
+    expect(result.applied).toEqual(["switch-example-a ports 2"]);
+  });
+
+  it("polls readback until the controller returns the written override", async () => {
+    const device = switchDevice();
+    const plan = planFor(2, { name: "Desk IoT" });
+    let reads = 0;
+    const result = await applySwitchPortSync(
+      {
+        async putPortOverrides() {},
+        async listDevices() {
+          reads += 1;
+          if (reads < 3) return [structuredClone(device), controller()];
+          return [
+            {
+              ...structuredClone(device),
+              port_overrides: structuredClone(plan.writes[0].portOverrides),
+            },
+            controller(),
+          ];
+        },
+      },
+      plan,
+      { dryRun: false, log: () => {}, readbackDelaysMs: [0, 0, 0], sleep: async () => {} },
+    );
+    expect(result.ok).toBe(true);
+    expect(reads).toBe(3);
+    expect(result.applied).toEqual(["switch-example-a ports 2"]);
   });
 });

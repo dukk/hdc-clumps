@@ -4,6 +4,7 @@
  */
 
 import { ipInCidr, ipIsHostInCidr, isIpv4, normalizeMac, parseCidr, strField } from "./unifi-netaddr.mjs";
+import { pollReadback, readbackPollOptions } from "./unifi-readback.mjs";
 
 export const RESERVATION_PUT_KEYS = ["_id", "use_fixedip", "fixed_ip", "network_id"];
 
@@ -340,7 +341,7 @@ export function orderReservationWrites(writes, live) {
 /**
  * @param {object} api
  * @param {ReturnType<typeof planReservationSync>} plan
- * @param {{ dryRun?: boolean; log?: (line: string) => void }} opts
+ * @param {{ dryRun?: boolean; log?: (line: string) => void; readbackDelaysMs?: number[]; sleep?: (ms: number) => Promise<void> }} opts
  */
 export async function applyReservationSync(api, plan, opts) {
   const dryRun = Boolean(opts.dryRun);
@@ -358,17 +359,33 @@ export async function applyReservationSync(api, plan, opts) {
     }
     try {
       await api.putUser(item.body);
-      const users = await api.listUsers();
-      const after = users.find((row) => strField(row._id) === strField(item.user._id));
-      if (!after) throw new Error("readback missing client");
-      const errors = reservationReadbackErrors(item.user, after, item.desired);
-      if (errors.length) throw new Error(`readback mismatch: ${errors.join(", ")}`);
-      applied.push(label);
-      log(label);
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       return { ok: false, applied, error: `${message}; applied: ${applied.join(", ") || "(none)"}; failed at ${label}` };
     }
+    applied.push(label);
+    const polled = await pollReadback({
+      ...readbackPollOptions(opts),
+      async read() {
+        const users = await api.listUsers();
+        return users.find((row) => strField(row._id) === strField(item.user._id)) ?? null;
+      },
+      problem(after) {
+        if (!after) return "readback missing client";
+        const errors = reservationReadbackErrors(item.user, after, item.desired);
+        if (errors.length) return `readback mismatch: ${errors.join(", ")}`;
+        return "";
+      },
+    });
+    if (!polled.ok) {
+      log(`applied, readback not confirmed: ${label}`);
+      return {
+        ok: false,
+        applied,
+        error: `${polled.error}; applied, readback not confirmed: ${label}; applied: ${applied.join(", ")}`,
+      };
+    }
+    log(label);
   }
   return { ok: true, applied, error: "" };
 }

@@ -150,9 +150,36 @@ describe("reservation writes", () => {
       row.local_dns_record_enabled = false;
       return [row];
     };
-    const failed = await applyReservationSync(changed, plan, { dryRun: false, log: () => {} });
+    const failed = await applyReservationSync(changed, plan, { dryRun: false, log: () => {}, readbackDelaysMs: [] });
     expect(failed.ok).toBe(false);
     expect(failed.error).toMatch(/local_dns_record/);
+    expect(failed.applied).toEqual(["set reservation 02:00:00:00:00:01"]);
+  });
+
+  it("polls reservation readback until the controller returns the written client", async () => {
+    const api = createApi([user({ use_fixedip: false, network_id: "" })]);
+    const plan = planReservationSync({
+      declared: declared([{ mac: "02:00:00:00:00:01", ip: "192.0.2.20" }]),
+      users: [user({ use_fixedip: false, network_id: "" })],
+      classicNetworks: [classicNetwork()],
+      liveNetworks: liveNetworks(),
+    });
+    let reads = 0;
+    const stale = structuredClone(api.store.get("user-a"));
+    api.listUsers = async () => {
+      reads += 1;
+      if (reads < 3) return [structuredClone(stale)];
+      return [structuredClone(api.store.get("user-a"))];
+    };
+    const result = await applyReservationSync(api, plan, {
+      dryRun: false,
+      log: () => {},
+      readbackDelaysMs: [0, 0, 0],
+      sleep: async () => {},
+    });
+    expect(result.ok).toBe(true);
+    expect(reads).toBe(3);
+    expect(result.applied).toEqual(["set reservation 02:00:00:00:00:01"]);
   });
 
   it("moves one MAC from a LAN reservation to an IoT reservation on the same client record", async () => {

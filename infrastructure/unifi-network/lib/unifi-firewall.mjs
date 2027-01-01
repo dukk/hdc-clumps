@@ -7,6 +7,7 @@
 import { cloneJson, diffDeclaredFields, formatFieldChanges, mergeDeclaredFields } from "./unifi-declared-diff.mjs";
 import { ipInCidr, isIpv4, parseCidr, strField } from "./unifi-netaddr.mjs";
 import { metadataOrigin } from "./unifi-prune-guard.mjs";
+import { pollReadback, readbackPollOptions } from "./unifi-readback.mjs";
 
 export const NAT_WRITE_BLOCKED =
   "NAT DNS redirect cannot be written: UniFi Network Integration API 11.1.65 has no NAT rule endpoint. WAN NAT outbound settings on a network are not a DNS redirect.";
@@ -1609,7 +1610,7 @@ export function formatPolicyQueryBlock(policy) {
 /**
  * @param {object} api
  * @param {ReturnType<typeof planFirewallSync>} plan
- * @param {{ dryRun?: boolean; log?: (line: string) => void }} opts
+ * @param {{ dryRun?: boolean; log?: (line: string) => void; readbackDelaysMs?: number[]; sleep?: (ms: number) => Promise<void> }} opts
  */
 export async function applyFirewallSync(api, plan, opts) {
   const dryRun = Boolean(opts.dryRun);
@@ -1629,10 +1630,55 @@ export async function applyFirewallSync(api, plan, opts) {
       log(`dry-run: ${label}`);
       return;
     }
-    await fn();
+    try {
+      await fn();
+    } catch (e) {
+      if (e && typeof e === "object" && "readbackUnconfirmed" in e && e.readbackUnconfirmed) {
+        applied.push(label);
+        log(`applied, readback not confirmed: ${label}`);
+      }
+      throw e;
+    }
     applied.push(label);
     log(label);
   };
+
+  const confirmPolicy = async (id, live, declared) => {
+    const polled = await pollReadback({
+      ...readbackPollOptions(opts),
+      read: () => api.getPolicy(id),
+      problem: (back) => {
+        try {
+          assertPolicyReadback(live, back, declared, zonesForReadback, plan.networks ?? []);
+          return "";
+        } catch (e) {
+          return e instanceof Error ? e.message : String(e);
+        }
+      },
+    });
+    if (!polled.ok) {
+      const error = new Error(`${polled.error}; applied, readback not confirmed`);
+      error.readbackUnconfirmed = true;
+      throw error;
+    }
+  };
+
+  const findCreatedPolicy = async (name, missingMessage) => {
+    const polled = await pollReadback({
+      ...readbackPollOptions(opts),
+      read: async () =>
+        (await api.listPolicies()).filter((row) => isUserFirewallPolicy(row) && strField(row.name) === name),
+      problem: (hits) => (hits.length === 1 ? "" : missingMessage),
+    });
+    if (!polled.ok || !polled.value || polled.value.length !== 1) {
+      const error = new Error(`${missingMessage}; applied, readback not confirmed`);
+      error.readbackUnconfirmed = true;
+      throw error;
+    }
+    return polled.value[0];
+  };
+  /** @type {Record<string, unknown>[]} */
+  let zonesForReadback = [];
 
   try {
     for (const item of [...plan.policyCreates, ...plan.policyUpdates]) {
@@ -1651,8 +1697,8 @@ export async function applyFirewallSync(api, plan, opts) {
       await run(`update policy ${strField(item.live.id)}`, async () => {
         assertFirewallPolicyWriteBody(item.body);
         await api.updatePolicy(strField(item.live.id), item.body);
-        const back = await api.getPolicy(strField(item.live.id));
-        assertPolicyReadback(item.live, back, item.declared, await api.listZones(), plan.networks ?? []);
+        zonesForReadback = await api.listZones();
+        await confirmPolicy(strField(item.live.id), item.live, item.declared);
       });
     }
     for (const item of plan.policyCreates.filter((p) => p.declared.action === "allow")) {
@@ -1668,14 +1714,14 @@ export async function applyFirewallSync(api, plan, opts) {
         const created = await api.createPolicy(payload);
         let id = strField(created && typeof created === "object" ? created.id : "");
         if (!id) {
-          const hits = (await api.listPolicies()).filter(
-            (row) => isUserFirewallPolicy(row) && strField(row.name) === item.declared.name,
+          const found = await findCreatedPolicy(
+            item.declared.name,
+            `created policy ${item.declared.name} was not found for readback`,
           );
-          if (hits.length !== 1) throw new Error(`created policy ${item.declared.name} was not found for readback`);
-          id = strField(hits[0].id);
+          id = strField(found.id);
         }
-        const back = await api.getPolicy(id);
-        assertPolicyReadback(null, back, item.declared, await api.listZones(), plan.networks ?? []);
+        zonesForReadback = await api.listZones();
+        await confirmPolicy(id, null, item.declared);
       });
     }
     for (const item of plan.policyCreates.filter((p) => p.declared.action !== "allow")) {
@@ -1685,8 +1731,8 @@ export async function applyFirewallSync(api, plan, opts) {
         const created = await api.createPolicy(payload);
         const id = strField(created && typeof created === "object" ? created.id : "");
         if (!id) throw new Error(`created policy ${item.declared.name} returned no id`);
-        const back = await api.getPolicy(id);
-        assertPolicyReadback(null, back, { ...item.declared, enabled: false }, await api.listZones(), plan.networks ?? []);
+        zonesForReadback = await api.listZones();
+        await confirmPolicy(id, null, { ...item.declared, enabled: false });
       });
     }
     const livePolicies = dryRun ? [] : await api.listPolicies();
@@ -1710,13 +1756,15 @@ export async function applyFirewallSync(api, plan, opts) {
     }
     for (const item of plan.policyCreates.filter((p) => p.enableAfterOrder)) {
       await run(`enable policy ${item.declared.name}`, async () => {
-        const live = (await api.listPolicies()).find((p) => isUserFirewallPolicy(p) && strField(p.name) === item.declared.name);
-        if (!live) throw new Error(`created policy ${item.declared.name} was not found for enable`);
+        const live = await findCreatedPolicy(
+          item.declared.name,
+          `created policy ${item.declared.name} was not found for enable`,
+        );
         const enableBody = { ...firewallPolicyWriteBody(live), enabled: true };
         assertFirewallPolicyWriteBody(enableBody);
         await api.updatePolicy(strField(live.id), enableBody);
-        const back = await api.getPolicy(strField(live.id));
-        assertPolicyReadback(live, back, { ...item.declared, enabled: true }, await api.listZones(), plan.networks ?? []);
+        zonesForReadback = await api.listZones();
+        await confirmPolicy(strField(live.id), live, { ...item.declared, enabled: true });
       });
     }
     for (const item of plan.zoneUpdates) {

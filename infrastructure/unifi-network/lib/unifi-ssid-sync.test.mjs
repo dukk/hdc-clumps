@@ -109,6 +109,7 @@ async function planAndApply(api, declared, opts = {}) {
     dryRun: Boolean(opts.dryRun),
     log: (line) => logs.push(line),
     networks,
+    readbackDelaysMs: opts.readbackDelaysMs,
   });
   return { plan, result, logs, liveDetails };
 }
@@ -321,9 +322,10 @@ describe("SSID sync", () => {
     api.updateBroadcast = async (id, payload) => {
       api.calls.push({ method: "updateBroadcast", id, payload });
     };
-    const { result } = await planAndApply(api, [{ id: SSID_ID, name: "example-wifi-renamed" }]);
+    const { result } = await planAndApply(api, [{ id: SSID_ID, name: "example-wifi-renamed" }], { readbackDelaysMs: [] });
     expect(result.ok).toBe(false);
     expect(result.results[0].error).toMatch(/readback mismatch/);
+    expect(result.applied).toEqual([`update ${SSID_ID}`]);
   });
 
   it("stops at the first failure and reports what was applied", async () => {
