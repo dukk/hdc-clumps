@@ -53,7 +53,7 @@ import {
   normalizeBindConfig,
   resolveBindDeployments,
 } from "hdc/package/deployments.mjs";
-import { createConfigureExec, syncNamedLocal, syncNamedOptions, syncPrimaryZoneFiles } from "hdc/package/bind-configure.mjs";
+import { createConfigureExec, ensureSecondaryZoneDir, syncNamedLocal, syncNamedOptions, syncPrimaryZoneFiles } from "hdc/package/bind-configure.mjs";
 import { syncDnscryptProxyOdoh } from "hdc/package/bind-dnscrypt-configure.mjs";
 import { provisionLogFromConsole } from "hdc/package/host-provisioner.mjs";
 import { waitForSoaSerialMatch } from "hdc/package/bind-query-remote.mjs";
@@ -320,6 +320,19 @@ async function main() {
       const msg = String(/** @type {Error} */ (e).message || e);
       errout.write(`[hdc] ${target} ${verb}: primary zone sync failed: ${msg}\n`);
       results.push({ ok: false, system_id: primary.systemId, role: "primary", message: msg });
+    }
+  }
+
+  if (secondary) {
+    const { user, host } = sshTarget(secondary, global.secondaryIp);
+    errout.write(`[hdc] ${target} ${verb}: ensuring secondary zone directory on ${secondary.systemId} (${user}@${host}) …\n`);
+    try {
+      const exec = createConfigureExec("ssh", { user, host });
+      ensureSecondaryZoneDir(exec, log);
+    } catch (e) {
+      const msg = String(/** @type {Error} */ (e).message || e);
+      errout.write(`[hdc] ${target} ${verb}: ${secondary.systemId} secondary directory fix failed: ${msg}\n`);
+      results.push({ ok: false, system_id: secondary.systemId, role: "secondary", message: msg });
     }
   }
 
