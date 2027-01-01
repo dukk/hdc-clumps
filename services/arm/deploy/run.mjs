@@ -36,8 +36,10 @@ import {
   qemuArgsSyntaxFromVersion,
   renderQemuOpticalArgs,
   renderQmSetArgsCommand,
+  renderUdevInstallScript,
   renderUdevRule,
   selectOpticalDevice,
+  UDEV_RELOAD_TRIGGER,
 } from "../lib/optical-passthrough.mjs";
 import { installArmOnHost } from "../lib/arm-install.mjs";
 import { resolveArmSecrets } from "../lib/arm-secrets.mjs";
@@ -99,8 +101,22 @@ function planDryRun(deployment) {
     return { ok: false, message: "optical identity missing" };
   }
   const ruleSerial = serial && !serial.startsWith("REPLACE_") ? serial : "SERIAL";
-  const rule = renderUdevRule(ruleSerial);
+  const ruleModel = model && !model.startsWith("REPLACE_") ? model : "MODEL";
+  const ruleVendor =
+    typeof deployment.optical.vendor === "string" && deployment.optical.vendor.trim()
+      ? deployment.optical.vendor.trim()
+      : "?*";
+  const rule = renderUdevRule({
+    vendor: ruleVendor,
+    model: ruleModel,
+    serial: serial && !serial.startsWith("REPLACE_") ? ruleSerial : "",
+    serialEnv: "ID_SERIAL",
+  });
   errout.write(`[hdc] ${target} ${verb}: [dry-run] udev rule:\n${rule}`);
+  errout.write(`[hdc] ${target} ${verb}: [dry-run] ${UDEV_RELOAD_TRIGGER}\n`);
+  errout.write(
+    `[hdc] ${target} ${verb}: [dry-run] verify ${opticalSymlinkPath(ruleSerial)} resolves to /dev/sgN with SCSI type 5 before qm set\n`,
+  );
   const syntax = "blockdev";
   const args = renderQemuOpticalArgs(opticalSymlinkPath(ruleSerial), syntax);
   const cmd = renderQmSetArgsCommand(vmid, args);
@@ -147,12 +163,14 @@ function discoverOpticalOnHost(hostId, optical) {
  * @param {{ user: string, host: string }} ssh
  * @param {string} serial
  */
-function installUdevRule(ssh, serial) {
-  const rule = renderUdevRule(serial);
-  const path = `/etc/udev/rules.d/99-hdc-optical-${serial.replace(/[^A-Za-z0-9._-]+/g, "_")}.rules`;
-  const remote = `cat > '${path}' <<'HDCUDEV'\n${rule}HDCUDEV\nudevadm control --reload-rules\nudevadm trigger --subsystem-match=scsi_generic\ntest -e '${opticalSymlinkPath(serial)}'`;
+function installUdevRule(ssh, device) {
+  const remote = renderUdevInstallScript(device);
+  errout.write(`[hdc] ${target} ${verb}: writing optical udev rule and checking ${opticalSymlinkPath(device.serial)}\n`);
   const r = sshRemote(ssh.user, ssh.host, remote, { capture: true });
-  if (r.status !== 0) throw new Error(`udev rule failed: ${r.stderr || r.stdout}`);
+  if (r.status !== 0) {
+    throw new Error(`optical symlink check failed: ${r.stderr || r.stdout || "udev verify failed"}`);
+  }
+  errout.write(`[hdc] ${target} ${verb}: optical symlink ${opticalSymlinkPath(device.serial)} is SCSI type 5\n`);
 }
 
 /**
@@ -199,7 +217,7 @@ async function deployOne(deployment, flags, vault) {
   }
 
   const optical = discoverOpticalOnHost(hostId, deployment.optical);
-  installUdevRule(optical.ssh, optical.device.serial);
+  installUdevRule(optical.ssh, optical.device);
 
   const auth = await authorizeProxmoxForHost({ clumpRoot: proxmoxRoot, hostId });
   const located = await locateGuest(auth.host.apiBase, auth.authorization, auth.rejectUnauthorized, vmid);

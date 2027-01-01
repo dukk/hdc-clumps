@@ -10,6 +10,7 @@ import { HB_ARGS_BD, HB_ARGS_DVD, renderArmYaml, renderHandbrakeWrapper, renderM
 import { guestSecretApplyCommand } from "./arm-secrets.mjs";
 import { mergeFstab, NFS_DEFAULT_OPTIONS, renderFstabLine } from "./nfs-client-mount.mjs";
 import {
+  applyOpticalPassthrough,
   qemuArgsSyntaxFromVersion,
   renderQemuOpticalArgs,
   renderQmSetArgsCommand,
@@ -109,17 +110,39 @@ describe("arm.yaml rendering", () => {
 });
 
 describe("no-overwrite guard", () => {
-  it("HandBrake wrapper fails when the output file exists", () => {
+  function runHandbrakeGuard(argsFor) {
     const dir = mkdtempSync(join(tmpdir(), "hdc-arm-hb-"));
     const wrapper = join(dir, "HandBrakeCLI");
     writeFileSync(wrapper, renderHandbrakeWrapper());
     chmodSync(wrapper, 0o755);
     const out = join(dir, "movie.mkv");
     writeFileSync(out, "existing");
-    const result = spawnSync("bash", [wrapper, "-i", "/dev/sr0", "-o", out], {
+    return spawnSync("bash", [wrapper, ...argsFor(out)], {
       encoding: "utf8",
       env: { ...process.env },
     });
+  }
+
+  it("HandBrake wrapper fails when the -o output file exists", () => {
+    const result = runHandbrakeGuard((out) => ["-i", "/dev/sr0", "-o", out]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/refusing to overwrite/);
+  });
+
+  it("HandBrake wrapper fails when the --output output file exists", () => {
+    const result = runHandbrakeGuard((out) => ["-i", "/dev/sr0", "--output", out]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/refusing to overwrite/);
+  });
+
+  it("HandBrake wrapper fails when the --output= output file exists", () => {
+    const result = runHandbrakeGuard((out) => ["-i", "/dev/sr0", `--output=${out}`]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/refusing to overwrite/);
+  });
+
+  it("HandBrake wrapper fails when the -oPATH output file exists", () => {
+    const result = runHandbrakeGuard((out) => ["-i", "/dev/sr0", `-o${out}`]);
     expect(result.status).toBe(1);
     expect(result.stderr).toMatch(/refusing to overwrite/);
   });
@@ -163,6 +186,8 @@ describe("optical device checks", () => {
     name: "/dev/sr0",
     type: 5,
     serial: "DRIVE123",
+    serial_env: "ID_SERIAL",
+    vendor: "HL-DT-ST",
     model: "BD-ROM",
     sg: "/dev/sg2",
     holders: [],
@@ -184,10 +209,38 @@ describe("optical device checks", () => {
     expect(result.message).toMatch(/LVM/);
   });
 
-  it("renders the udev rule and QEMU args", () => {
-    const rule = renderUdevRule("DRIVE123");
-    expect(rule).toContain('ATTRS{serial}=="DRIVE123"');
-    expect(rule).toContain('SYMLINK+="hdc-optical-DRIVE123"');
+  it("renders the udev rule with vendor and model, with and without serial", () => {
+    const withSerial = renderUdevRule({
+      vendor: "HL-DT-ST  ",
+      model: "BD-ROM  ",
+      serial: "DRIVE123",
+      serialEnv: "ID_SERIAL",
+    });
+    expect(withSerial).toContain('ATTRS{type}=="5"');
+    expect(withSerial).toContain('ATTRS{vendor}=="HL-DT-ST"');
+    expect(withSerial).toContain('ATTRS{model}=="BD-ROM"');
+    expect(withSerial).not.toContain("ATTRS{serial}");
+    expect(withSerial).toContain(
+      'IMPORT{program}="/usr/lib/udev/scsi_id --export --whitelisted --replace-whitespace --device=$devnode"',
+    );
+    expect(withSerial).toContain('ENV{ID_SERIAL}=="DRIVE123"');
+    expect(withSerial).toContain('SYMLINK+="hdc-optical-DRIVE123"');
+    const shortSerial = renderUdevRule({
+      vendor: "HL-DT-ST",
+      model: "BD-ROM",
+      serial: "DRIVE123",
+      serialEnv: "ID_SERIAL_SHORT",
+    });
+    expect(shortSerial).toContain('ENV{ID_SERIAL_SHORT}=="DRIVE123"');
+    const withoutSerial = renderUdevRule({ vendor: "HL-DT-ST", model: "BD-ROM" });
+    expect(withoutSerial).toContain('ATTRS{vendor}=="HL-DT-ST"');
+    expect(withoutSerial).toContain('ATTRS{model}=="BD-ROM"');
+    expect(withoutSerial).not.toContain("IMPORT{program}");
+    expect(withoutSerial).not.toContain("ENV{ID_SERIAL}");
+    expect(withoutSerial).toContain('SYMLINK+="hdc-optical-BD-ROM"');
+  });
+
+  it("renders QEMU args", () => {
     const blockdev = renderQemuOpticalArgs("/dev/hdc-optical-DRIVE123", "blockdev");
     expect(blockdev).toContain("-blockdev driver=host_device,filename=/dev/hdc-optical-DRIVE123");
     expect(blockdev).toContain("scsi-generic");
@@ -197,6 +250,25 @@ describe("optical device checks", () => {
     expect(qemuArgsSyntaxFromVersion("QEMU emulator version 9.2.0")).toBe("blockdev");
     expect(qemuArgsSyntaxFromVersion("QEMU emulator version 8.1.5")).toBe("drive");
     expect(renderQmSetArgsCommand(604, blockdev)).toMatch(/^qm set 604 --args /);
+  });
+
+  it("stops before qm set when the optical symlink check fails", () => {
+    const commands = [];
+    expect(() =>
+      applyOpticalPassthrough(
+        (command) => {
+          commands.push(command);
+          return { status: 1, stderr: "optical symlink does not resolve to /dev/sgN" };
+        },
+        { vendor: "HL-DT-ST", model: "BD-ROM", serial: "DRIVE123", serial_env: "ID_SERIAL" },
+        604,
+        "blockdev",
+      ),
+    ).toThrow(/symlink check failed/);
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).toContain("udevadm control --reload && udevadm trigger --subsystem-match=scsi_generic --action=add");
+    expect(commands[0]).toContain("/dev/hdc-optical-DRIVE123");
+    expect(commands.some((command) => command.startsWith("qm set"))).toBe(false);
   });
 });
 
@@ -218,6 +290,9 @@ describe("arm --help and dry-run", () => {
     expect(result.status, result.stderr).toBe(0);
     expect(result.stderr).toContain("192.0.2.10:/export/rips /mnt/rips nfs nfsvers=4.1,_netdev,hard,noatime 0 0");
     expect(result.stderr).toContain("hdc-optical-DRIVE123");
+    expect(result.stderr).toContain('ATTRS{vendor}=="?*"');
+    expect(result.stderr).toContain('ATTRS{model}=="BD-ROM"');
+    expect(result.stderr).toContain("udevadm control --reload && udevadm trigger --subsystem-match=scsi_generic --action=add");
     expect(result.stderr).toContain("qm set 604 --args");
     expect(result.stderr).toContain("root@pam");
     expect(result.stderr).not.toMatch(/T-[A-Za-z0-9@]{20,}/);
