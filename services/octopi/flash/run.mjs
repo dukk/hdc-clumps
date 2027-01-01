@@ -30,6 +30,8 @@ if (helpRequested(process.argv.slice(2))) {
 
 const log = (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`);
 
+log("flash the pinned OctoPi image and write first-boot files");
+
 async function main() {
   const flags = parseArgvFlags(process.argv.slice(2));
   const dryRun = flagGet(flags, "dry-run", "dry_run") !== undefined;
@@ -55,7 +57,7 @@ async function main() {
   }
 
   let wifi = { ssid: "", psk: "" };
-  if (deployment.network === "wifi") {
+  if (deployment.wifi) {
     const vault = createPackageVaultAccess();
     log(`reading existing vault keys ${deployment.wifi.ssidVaultKey || "(literal ssid)"} and ${deployment.wifi.pskVaultKey}`);
     wifi = await resolveWifiSecrets(deployment, vault);

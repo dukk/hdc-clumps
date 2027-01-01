@@ -37,7 +37,7 @@ async function main() {
   const deployment = selectDeployment(loaded.data, flagGet(flags, "system-id", "system_id"));
   const vault = createPackageVaultAccess();
   const apiKey = await readExistingSecret(vault, deployment.octoprint.apiKeyEnv, "OctoPrint application key");
-  const base = `http://${deployment.ip}`;
+  const base = `http://${deployment.host}`;
   const headers = { "X-Api-Key": apiKey };
   const version = await octoRequest({ url: apiUrl(base, "/api/version"), headers });
   const connection = await octoRequest({ url: apiUrl(base, "/api/connection"), headers });

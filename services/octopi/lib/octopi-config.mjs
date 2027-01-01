@@ -36,10 +36,16 @@ export function selectDeployment(config, systemId) {
 export function normalizeDeployment(row) {
   const systemId = str(row.system_id);
   const hostname = str(row.hostname);
-  const ip = str(row.ip);
+  const host = str(row.host);
   if (!systemId) throw new Error("deployment.system_id is required");
   if (!hostname) throw new Error("deployment.hostname is required");
-  if (!ip) throw new Error("deployment.ip is required");
+  if (!host) throw new Error("deployment.host is required");
+  if (row.ip !== undefined || row.dns_name !== undefined) {
+    throw new Error("deployment.host is the SSH and API target; do not set ip or dns_name");
+  }
+  if (row.network !== undefined || row.wifi !== undefined) {
+    throw new Error("deployment.interfaces replaces network and wifi");
+  }
 
   const ssh = isObject(row.ssh) ? row.ssh : {};
   const user = str(ssh.user);
@@ -49,26 +55,8 @@ export function normalizeDeployment(row) {
     throw new Error("deployment.ssh.user must be a Raspberry Pi OS username: lowercase, start with a letter");
   }
 
-  const network = str(row.network) || "wifi";
-  if (network !== "wifi" && network !== "ethernet") {
-    throw new Error("deployment.network must be wifi or ethernet");
-  }
-
-  const wifiIn = isObject(row.wifi) ? row.wifi : {};
-  const ssid = str(wifiIn.ssid);
-  const ssidVaultKey = str(wifiIn.ssid_vault_key);
-  const pskVaultKey = str(wifiIn.psk_vault_key);
-  const country = str(wifiIn.country) || "US";
-  if (network === "wifi") {
-    if (!ssid && !ssidVaultKey) {
-      throw new Error("wifi requires ssid or ssid_vault_key");
-    }
-    if (ssid && ssidVaultKey) {
-      throw new Error("wifi accepts ssid or ssid_vault_key, not both");
-    }
-    if (!pskVaultKey) throw new Error("wifi.psk_vault_key is required and must name an existing vault key");
-    if (country !== "US") throw new Error("wifi.country must be US");
-  }
+  const interfaces = normalizeInterfaces(row.interfaces);
+  const wifiInterface = interfaces.find((iface) => iface.type === "wifi") ?? null;
 
   const flashIn = isObject(row.flash) ? row.flash : {};
   const imageIn = isObject(row.image) ? row.image : {};
@@ -88,16 +76,10 @@ export function normalizeDeployment(row) {
   return {
     systemId,
     hostname,
-    ip,
-    dnsName: str(row.dns_name),
+    host,
     ssh: { user, keyPath },
-    network,
-    wifi: {
-      ssid,
-      ssidVaultKey,
-      pskVaultKey,
-      country,
-    },
+    interfaces,
+    wifi: wifiInterface ? wifiInterface.wifi : null,
     timezone: str(row.timezone) || "America/New_York",
     image: {
       url: str(imageIn.url) || OCTOPI_IMAGE.url,
@@ -143,6 +125,52 @@ export function normalizeDeployment(row) {
       },
     },
   };
+}
+
+/**
+ * @param {unknown} value
+ */
+function normalizeInterfaces(value) {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new Error("deployment.interfaces must be a non-empty array");
+  }
+  const seen = new Set();
+  return value.map((entry, index) => {
+    if (!isObject(entry)) throw new Error(`interfaces[${index}] must be an object`);
+    const name = str(entry.name);
+    const type = str(entry.type);
+    if (!name) throw new Error(`interfaces[${index}].name is required`);
+    if (seen.has(name)) throw new Error(`duplicate interface ${name}`);
+    seen.add(name);
+    if (type !== "wifi" && type !== "ethernet") {
+      throw new Error(`interfaces[${index}].type must be wifi or ethernet`);
+    }
+    if (entry.address !== undefined || entry.ip !== undefined) {
+      throw new Error(`interface ${name} uses DHCP; do not set a static address`);
+    }
+    if (type === "ethernet") {
+      if (entry.wifi !== undefined) throw new Error(`ethernet interface ${name} must not include wifi`);
+      return { name, type, dhcp: true };
+    }
+    if (name !== "wlan0") {
+      throw new Error("the OctoPi image copies Wi-Fi from wlan0; name the wifi interface wlan0");
+    }
+    const wifiIn = isObject(entry.wifi) ? entry.wifi : {};
+    const ssid = str(wifiIn.ssid);
+    const ssidVaultKey = str(wifiIn.ssid_vault_key);
+    const pskVaultKey = str(wifiIn.psk_vault_key);
+    const country = str(wifiIn.country) || "US";
+    if (!ssid && !ssidVaultKey) throw new Error("wifi requires ssid or ssid_vault_key");
+    if (ssid && ssidVaultKey) throw new Error("wifi accepts ssid or ssid_vault_key, not both");
+    if (!pskVaultKey) throw new Error("wifi.psk_vault_key is required and must name an existing vault key");
+    if (country !== "US") throw new Error("wifi.country must be US");
+    return {
+      name,
+      type,
+      dhcp: true,
+      wifi: { ssid, ssidVaultKey, pskVaultKey, country },
+    };
+  });
 }
 
 /** @param {unknown} v */

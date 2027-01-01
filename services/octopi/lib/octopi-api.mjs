@@ -109,7 +109,7 @@ export function printerProfileBody(deployment) {
  * @param {ReturnType<import("./octopi-config.mjs").normalizeDeployment>} deployment
  */
 export function deployApiPlan(deployment) {
-  const base = `http://${deployment.ip}`;
+  const base = `http://${deployment.host}`;
   return [
     { method: "GET", url: apiUrl(base, "/api/version") },
     { method: "POST", url: apiUrl(base, "/plugin/corewizard/acl"), note: "first admin; password in body, not logged" },

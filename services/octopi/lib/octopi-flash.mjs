@@ -135,12 +135,12 @@ export async function planOrFlash(input) {
     passwordHash,
     sshPublicKey,
     timezone: deployment.timezone,
-    network: deployment.network,
+    network: deployment.wifi ? "wifi" : "ethernet",
     ssid: wifi.ssid,
     psk: wifi.psk,
-    country: deployment.wifi.country,
+    country: deployment.wifi?.country,
   });
-  const redacted = redactFirstBoot(files, [wifi.psk, password, wifi.ssid && deployment.network === "wifi" ? "" : ""]);
+  const redacted = redactFirstBoot(files, [wifi.psk, password]);
 
   const plan = {
     disk: summary,
@@ -153,8 +153,8 @@ export async function planOrFlash(input) {
     firstBoot: {
       hostname: deployment.hostname,
       user: deployment.ssh.user,
-      network: deployment.network,
-      country: deployment.network === "wifi" ? deployment.wifi.country : null,
+      interfaces: deployment.interfaces.map((iface) => ({ name: iface.name, type: iface.type, dhcp: true })),
+      country: deployment.wifi ? deployment.wifi.country : null,
       timezone: deployment.timezone,
       files: Object.keys(files),
       preview: redacted,

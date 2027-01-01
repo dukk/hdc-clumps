@@ -28,6 +28,8 @@ if (helpRequested(process.argv.slice(2))) {
 
 const log = (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`);
 
+log("finish OctoPrint first-run setup");
+
 async function main() {
   const flags = parseArgvFlags(process.argv.slice(2));
   const dryRun = flagGet(flags, "dry-run", "dry_run") !== undefined;
@@ -37,7 +39,7 @@ async function main() {
   if (!loaded.ok || !loaded.data) throw new Error("octopi config.json is missing");
   log("config loaded");
   const deployment = selectDeployment(loaded.data, flagGet(flags, "system-id", "system_id"));
-  const vault = dryRun ? { getSecret: async () => "" } : createPackageVaultAccess();
+  const vault = createPackageVaultAccess();
   const result = await deployOctopi({ deployment, vault, log, dryRun });
   if (!dryRun) {
     runOperationReportTail({

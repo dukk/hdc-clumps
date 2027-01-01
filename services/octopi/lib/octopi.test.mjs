@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -8,10 +8,11 @@ import { describe, expect, it } from "vitest";
 
 import { deployApiPlan, settingsPatch } from "./octopi-api.mjs";
 import { normalizeDeployment, selectDeployment } from "./octopi-config.mjs";
+import { deployOctopi } from "./octopi-deploy.mjs";
 import { evaluateDisk, normalizeDisk } from "./octopi-disk.mjs";
 import { redactFirstBoot, renderFirstBoot } from "./octopi-firstboot.mjs";
 import { deploySshPlan, sshArgv } from "./octopi-ssh.mjs";
-import { readExistingSecret, resolveWifiSecrets } from "./octopi-vault.mjs";
+import { readExistingSecret, resolveWifiSecrets, reuseOrCreateSecret } from "./octopi-vault.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const packageRoot = join(here, "..");
@@ -19,10 +20,16 @@ const packageRoot = join(here, "..");
 const example = {
   system_id: "octopi-mk3",
   hostname: "octopi-mk3",
-  ip: "192.0.2.80",
+  host: "192.0.2.80",
   ssh: { user: "octopi", key_path: "%USERPROFILE%\\.ssh\\id_ed25519.pub" },
-  network: "wifi",
-  wifi: { ssid: "example-iot", psk_vault_key: "HDC_UNIFI_SSID_EXAMPLE_A", country: "US" },
+  interfaces: [
+    {
+      name: "wlan0",
+      type: "wifi",
+      wifi: { ssid: "example-iot", psk_vault_key: "HDC_UNIFI_SSID_EXAMPLE_A", country: "US" },
+    },
+    { name: "eth0", type: "ethernet" },
+  ],
   timezone: "America/New_York",
   flash: {
     expected_model: "NORELSYS 1081CS0",
@@ -164,7 +171,13 @@ describe("vault reads", () => {
   it("resolves ssid_vault_key and fails clearly when the key is missing", async () => {
     const deployment = normalizeDeployment({
       ...example,
-      wifi: { ssid_vault_key: "HDC_UNIFI_SSID_NAME", psk_vault_key: "HDC_UNIFI_SSID_EXAMPLE_A", country: "US" },
+      interfaces: [
+        {
+          name: "wlan0",
+          type: "wifi",
+          wifi: { ssid_vault_key: "HDC_UNIFI_SSID_NAME", psk_vault_key: "HDC_UNIFI_SSID_EXAMPLE_A", country: "US" },
+        },
+      ],
     });
     const vault = {
       async getSecret(key, opts) {
@@ -186,7 +199,19 @@ describe("SSH and API plans", () => {
     expect(text).not.toContain("super-secret-psk");
     expect(text).not.toContain("admin-password");
     expect(plan.probe).toContain("-i");
+    expect(plan.probe.join(" ")).toContain("octopi@192.0.2.80");
     expect(sshArgv({ user: "octopi", host: "192.0.2.80", privateKey: "/tmp/id", remote: "uname -s" }).join(" ")).not.toMatch(/password|psk/i);
+  });
+
+  it("targets host even when eth0 is also listed", () => {
+    const deployment = normalizeDeployment({
+      ...example,
+      host: "octopi-mk3.example.invalid",
+    });
+    const plan = deploySshPlan(deployment);
+    expect(plan.probe.join(" ")).toContain("octopi@octopi-mk3.example.invalid");
+    expect(JSON.stringify(deployApiPlan(deployment))).toContain("octopi-mk3.example.invalid");
+    expect(JSON.stringify(plan)).not.toContain("wlan0");
   });
 
   it("plans OctoPrint 2.0.3 settings without embedding the API key", () => {
@@ -210,6 +235,166 @@ function hooksUrl() {
   }
   throw new Error("hdc package preload.mjs not found");
 }
+
+describe("interfaces and host", () => {
+  it("accepts wifi plus optional ethernet and rejects the old network fields", () => {
+    const deployment = normalizeDeployment(example);
+    expect(deployment.host).toBe("192.0.2.80");
+    expect(deployment.interfaces.map((iface) => iface.name)).toEqual(["wlan0", "eth0"]);
+    expect(deployment.wifi.pskVaultKey).toBe("HDC_UNIFI_SSID_EXAMPLE_A");
+    expect(() => normalizeDeployment({ ...example, network: "wifi" })).toThrow(/interfaces replaces network/);
+    expect(() => normalizeDeployment({ ...example, ip: "192.0.2.80" })).toThrow(/host is the SSH and API target/);
+  });
+
+  it("skips Wi-Fi when only ethernet is listed", async () => {
+    const deployment = normalizeDeployment({
+      ...example,
+      interfaces: [{ name: "eth0", type: "ethernet" }],
+    });
+    expect(deployment.wifi).toBeNull();
+    const wifi = await resolveWifiSecrets(deployment, {
+      async getSecret() {
+        throw new Error("ethernet-only flash must not read Wi-Fi secrets");
+      },
+    });
+    expect(wifi).toEqual({ ssid: "", psk: "" });
+    const files = renderFirstBoot({
+      hostname: "octopi-mk3",
+      user: "octopi",
+      passwordHash: "$6$testsalt$testhashvalue",
+      sshPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey hdc",
+      timezone: "America/New_York",
+      network: "ethernet",
+    });
+    expect(files["custom.toml"]).not.toContain("[wlan]");
+    expect(files["wifi.nmconnection"]).toContain("# psk=set your password here");
+    expect(files["wifi.nmconnection"]).not.toMatch(/^psk=/m);
+  });
+});
+
+describe("admin password vault", () => {
+  it("creates and stores a missing admin password before returning it", async () => {
+    const stored = [];
+    const vault = {
+      async getSecret() {
+        return "";
+      },
+      async setSecretConfirmed(key, value) {
+        stored.push({ key, value });
+      },
+    };
+    const logs = [];
+    const result = await reuseOrCreateSecret(vault, "HDC_OCTOPI_MK3_ADMIN_PASSWORD", "OctoPrint admin password", {
+      log: (line) => logs.push(line),
+      generate: () => "generated-admin-secret",
+    });
+    expect(stored).toEqual([{ key: "HDC_OCTOPI_MK3_ADMIN_PASSWORD", value: "generated-admin-secret" }]);
+    expect(result).toEqual({ value: "generated-admin-secret", created: true, wouldCreate: false });
+    expect(logs.join("\n")).not.toContain("generated-admin-secret");
+  });
+
+  it("reuses an existing admin password and does not write", async () => {
+    const vault = {
+      async getSecret(key, opts) {
+        expect(opts).toEqual({ optional: true });
+        expect(key).toBe("HDC_OCTOPI_MK3_ADMIN_PASSWORD");
+        return "existing-admin-secret";
+      },
+      async setSecretConfirmed() {
+        throw new Error("existing admin password must be reused");
+      },
+    };
+    const result = await reuseOrCreateSecret(vault, "HDC_OCTOPI_MK3_ADMIN_PASSWORD", "OctoPrint admin password", {
+      generate: () => "should-not-generate",
+    });
+    expect(result.value).toBe("existing-admin-secret");
+    expect(result.created).toBe(false);
+  });
+
+  it("dry-run reports which secrets would be created and writes nothing", async () => {
+    const deployment = normalizeDeployment(example);
+    const vault = {
+      async getSecret() {
+        return "";
+      },
+      async setSecretConfirmed() {
+        throw new Error("dry-run must not write vault secrets");
+      },
+    };
+    const logs = [];
+    const result = await deployOctopi({
+      deployment,
+      vault,
+      dryRun: true,
+      log: (line) => logs.push(line),
+    });
+    expect(result.plan.vault).toEqual({
+      admin_password_key: "HDC_OCTOPI_MK3_ADMIN_PASSWORD",
+      admin_password_would_create: true,
+      api_key: "HDC_OCTOPI_MK3_API_KEY",
+      api_key_would_create: true,
+    });
+    expect(result.plan.host).toBe("192.0.2.80");
+    expect(logs.join("\n")).toContain("would create vault key HDC_OCTOPI_MK3_ADMIN_PASSWORD");
+    expect(logs.join("\n")).toContain("would create vault key HDC_OCTOPI_MK3_API_KEY");
+    expect(JSON.stringify(result)).not.toMatch(/generated-admin|existing-admin/);
+  });
+
+  it("stores a generated admin password before the first OctoPrint call that uses it", async () => {
+    const deployment = normalizeDeployment(example);
+    const events = [];
+    let storedPassword = "";
+    const vault = {
+      async getSecret() {
+        return "";
+      },
+      async setSecretConfirmed(key, value) {
+        events.push(`store:${key}`);
+        if (key === "HDC_OCTOPI_MK3_ADMIN_PASSWORD") {
+          storedPassword = value;
+          expect(value.length).toBeGreaterThan(16);
+        }
+      },
+    };
+    const reply = (status, payload) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      text: async () => (payload == null ? "" : JSON.stringify(payload)),
+    });
+    const fetchImpl = async (url, init = {}) => {
+      events.push(`fetch:${String(url)}`);
+      const body = typeof init.body === "string" ? init.body : "";
+      if (String(url).endsWith("/api/version")) return reply(200, { server: "2.0.3" });
+      if (String(url).includes("/plugin/corewizard/acl")) {
+        expect(events[0]).toBe("store:HDC_OCTOPI_MK3_ADMIN_PASSWORD");
+        expect(storedPassword.length).toBeGreaterThan(16);
+        expect(body).toContain(storedPassword);
+        return reply(204, null);
+      }
+      if (String(url).includes("/api/plugin/appkeys") && init.method === "POST") {
+        return reply(200, { api_key: "app-key-value" });
+      }
+      if (String(url).includes("/api/plugin/appkeys")) return reply(404, null);
+      if (String(url).includes("/api/printerprofiles/") && (!init.method || init.method === "GET")) {
+        return reply(404, null);
+      }
+      return reply(200, {});
+    };
+    const logs = [];
+    const result = await deployOctopi({
+      deployment,
+      vault,
+      dryRun: false,
+      log: (line) => logs.push(line),
+      fetchImpl,
+    });
+    expect(result.ok).toBe(true);
+    expect(events[0]).toBe("store:HDC_OCTOPI_MK3_ADMIN_PASSWORD");
+    expect(events).toContain("store:HDC_OCTOPI_MK3_API_KEY");
+    expect(logs.join("\n")).not.toContain("app-key-value");
+    expect(JSON.stringify(result)).not.toContain("app-key-value");
+  });
+});
 
 describe("flash script refusals", () => {
   it("prints help before any config work", () => {
@@ -299,5 +484,24 @@ describe("flash script refusals", () => {
     expect(result.stdout).not.toContain("existing-passphrase");
     expect(result.stderr).not.toContain("existing-passphrase");
     expect(result.stdout).toContain("[redacted]");
+    expect(result.stdout).toContain("wlan0");
+    expect(result.stdout).toContain("eth0");
+  });
+
+  it("uses the same entrypoint shape as deploy", () => {
+    const flash = readFileSync(join(packageRoot, "flash", "run.mjs"), "utf8");
+    const deploy = readFileSync(join(packageRoot, "deploy", "run.mjs"), "utf8");
+    for (const needle of [
+      "parseArgvFlags",
+      "tryLoadClumpConfigFromClumpRoot",
+      "runOperationReportTail",
+      "process.stdout.write",
+      "helpRequested",
+    ]) {
+      expect(flash).toContain(needle);
+      expect(deploy).toContain(needle);
+    }
+    const manifest = JSON.parse(readFileSync(join(packageRoot, "manifest.json"), "utf8"));
+    expect(manifest.verbs.flash).toEqual({ script: "run.mjs" });
   });
 });

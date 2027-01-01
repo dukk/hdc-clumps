@@ -40,7 +40,7 @@ export function sshArgv(target) {
  */
 export function deploySshPlan(deployment) {
   const { privateKey } = resolveKeyPaths(deployment.ssh.keyPath);
-  const host = deployment.ip;
+  const host = deployment.host;
   const user = deployment.ssh.user;
   return {
     probe: sshArgv({ user, host, privateKey, remote: "uname -s" }),

@@ -4,18 +4,26 @@
     {
       "system_id": "octopi-mk3",
       "hostname": "octopi-mk3",
-      "ip": "192.0.2.80",
-      "dns_name": "octopi-mk3.example.invalid",
+      "host": "192.0.2.80",
       "ssh": {
         "user": "octopi",
         "key_path": "%USERPROFILE%\\.ssh\\id_ed25519.pub"
       },
-      "network": "wifi",
-      "wifi": {
-        "ssid": "example-iot",
-        "psk_vault_key": "HDC_UNIFI_SSID_EXAMPLE_A",
-        "country": "US"
-      },
+      "interfaces": [
+        {
+          "name": "wlan0",
+          "type": "wifi",
+          "wifi": {
+            "ssid": "example-iot",
+            "psk_vault_key": "HDC_UNIFI_SSID_EXAMPLE_A",
+            "country": "US"
+          }
+        },
+        {
+          "name": "eth0",
+          "type": "ethernet"
+        }
+      ],
       "timezone": "America/New_York",
       "image": {
         "url": "https://github.com/OctoPrint/OctoPi-UpToDate/releases/download/1.1.0-2.0.3-20261208112840/octopi-1.1.0-2.0.3-20261208112840.zip",

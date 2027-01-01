@@ -1,8 +1,9 @@
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 
 import { apiUrl, basicAuthHeader, deployApiPlan, octoRequest, printerProfileBody, settingsPatch } from "./octopi-api.mjs";
 import { deploySshPlan, resolveKeyPaths, sshArgv } from "./octopi-ssh.mjs";
-import { readExistingSecret } from "./octopi-vault.mjs";
+import { reuseOrCreateSecret } from "./octopi-vault.mjs";
 
 /**
  * @param {string[]} argv
@@ -16,7 +17,7 @@ function runSsh(argv, input) {
  * @param {ReturnType<import("./octopi-config.mjs").normalizeDeployment>} deployment
  */
 export function baseUrl(deployment) {
-  return `http://${deployment.ip}`;
+  return `http://${deployment.host}`;
 }
 
 /**
@@ -30,17 +31,38 @@ export function baseUrl(deployment) {
 export async function deployOctopi(opts) {
   const { deployment, vault, log, dryRun } = opts;
   const fetchImpl = opts.fetchImpl ?? fetch;
+  const admin = await reuseOrCreateSecret(
+    vault,
+    deployment.octoprint.adminPasswordKey,
+    "OctoPrint admin password",
+    {
+      dryRun,
+      log,
+      generate: () => randomBytes(24).toString("base64url"),
+    },
+  );
+  const existingKey = await vault.getSecret(deployment.octoprint.apiKeyEnv, { optional: true });
+  const apiKeyWouldCreate = !(typeof existingKey === "string" && existingKey.length > 0);
+  if (dryRun && apiKeyWouldCreate) log(`dry-run: would create vault key ${deployment.octoprint.apiKeyEnv}`);
+  if (dryRun && !apiKeyWouldCreate) log(`reusing vault key ${deployment.octoprint.apiKeyEnv}`);
+
   const plan = {
+    host: deployment.host,
     ssh: deploySshPlan(deployment),
     api: deployApiPlan(deployment),
+    vault: {
+      admin_password_key: deployment.octoprint.adminPasswordKey,
+      admin_password_would_create: admin.wouldCreate,
+      api_key: deployment.octoprint.apiKeyEnv,
+      api_key_would_create: apiKeyWouldCreate,
+    },
   };
   if (dryRun) {
     log("dry-run: no SSH or API calls");
     return { ok: true, dryRun: true, system_id: deployment.systemId, plan };
   }
 
-  const adminPassword = await readExistingSecret(vault, deployment.octoprint.adminPasswordKey, "OctoPrint admin password");
-  const existingKey = await vault.getSecret(deployment.octoprint.apiKeyEnv, { optional: true });
+  const adminPassword = admin.value;
   const base = baseUrl(deployment);
 
   const version = await waitForVersion(base, fetchImpl, log);
@@ -196,7 +218,7 @@ async function applySettings(base, apiKey, deployment, fetchImpl, log) {
  */
 export function sshProbe(deployment, remote) {
   const { privateKey } = resolveKeyPaths(deployment.ssh.keyPath);
-  return sshArgv({ user: deployment.ssh.user, host: deployment.ip, privateKey, remote });
+  return sshArgv({ user: deployment.ssh.user, host: deployment.host, privateKey, remote });
 }
 
 export { runSsh };

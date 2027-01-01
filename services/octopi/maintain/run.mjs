@@ -56,7 +56,7 @@ async function main() {
   const steps = remotePlan(deployment, update, osUpgrade);
   const { privateKey } = resolveKeyPaths(deployment.ssh.keyPath);
   const commands = steps.map((remote) =>
-    sshArgv({ user: deployment.ssh.user, host: deployment.ip, privateKey, remote }),
+    sshArgv({ user: deployment.ssh.user, host: deployment.host, privateKey, remote }),
   );
 
   if (dryRun) {
@@ -66,7 +66,7 @@ async function main() {
   }
 
   for (const argv of commands) {
-    log(`ssh ${deployment.ssh.user}@${deployment.ip}`);
+    log(`ssh ${deployment.ssh.user}@${deployment.host}`);
     const result = spawnSync("ssh", argv, { encoding: "utf8", timeout: 15 * 60 * 1000 });
     if (result.status !== 0) {
       throw new Error(`remote maintain failed: ${String(result.stderr || result.stdout || "").trim()}`);

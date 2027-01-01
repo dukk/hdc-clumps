@@ -8,15 +8,21 @@ The zip contains one file, `octopi-1.1.0-2.0.3-20261208112840.img`. After the zi
 
 The boot partition of that image contains `custom.toml` support in `/usr/lib/raspberrypi-sys-mods/firstboot`, `userconf.txt`, an empty `ssh` file, and `wifi.nmconnection`. `octopi-network.txt` says network setup through that file is no longer supported. Flash writes:
 
-- `custom.toml` for hostname, user, SSH public key, timezone, and Wi-Fi country
+- `custom.toml` for hostname, user, SSH public key, timezone, and Wi-Fi country when a wifi interface is listed
 - `userconf.txt` so the default `pi` password is replaced
-- `wifi.nmconnection` for the OctoPi NetworkManager copy service
+- `wifi.nmconnection` only when a wifi interface is listed
 
-Wi-Fi uses the existing IoT network. `wifi.ssid` may be a literal, or `wifi.ssid_vault_key` may name an existing vault key. `wifi.psk_vault_key` must name the existing UniFi passphrase key. Flash reads those keys and does not create them. The example key `HDC_UNIFI_SSID_EXAMPLE_A` is the public UniFi placeholder; replace it with the existing IoT passphrase key name. Country is `US`.
+Listed interfaces use DHCP. `eth0` is optional. Moving the Pi to Ethernet later is a config change: keep `host`, drop the wifi interface or leave both listed. Flash writes Wi-Fi credentials only when `interfaces` contains a wifi entry named `wlan0`.
+
+Wi-Fi uses the existing IoT network. `wifi.ssid` may be a literal, or `wifi.ssid_vault_key` may name an existing vault key. `wifi.psk_vault_key` must name the existing UniFi passphrase key. Flash reads those keys and does not create them. The example key in `config.example.json` is the public UniFi placeholder; replace it with the existing IoT passphrase key name. Country is `US`.
+
+## Host
+
+`host` is the only SSH and API target. It may be an IP address or a DNS name. SSH, deploy, query, health, and maintain never derive an address from an interface.
 
 ## Commands
 
-Current hdc accepts `deploy`, `maintain`, `query`, `health`, and `teardown`. The flash script is packaged as `flash/run.mjs`. Until the CLI verb list includes `flash`, run that script with the same Node preload hdc uses, or add the verb in hdc.
+The flash entrypoint is `services/octopi/flash/run.mjs`, declared in `manifest.json` the same way as `deploy` and `maintain`. Once hdc accepts the `flash` verb, this command runs that script:
 
 ```bash
 hdc run service octopi flash -- --disk 1 --dry-run
@@ -39,7 +45,9 @@ A `D:` volume on that card is erased by the image write. Flash still refuses a b
 
 ## OctoPrint
 
-Deploy creates the first admin through `POST /plugin/corewizard/acl`, generates an application key with `POST /api/plugin/appkeys` command `generate`, and stores that key with `setSecretConfirmed` under `octoprint.api_key_env_name`. The key is not printed. A valid key already in the vault is reused.
+Deploy reads `octoprint.admin_password_vault_key`. If that vault key already exists, the stored password is reused. If it does not exist, deploy generates a strong password and stores it with `setSecretConfirmed` in the HDC Vaultwarden collection, using that key name as `ENV_NAME`, before the password is used. The password is not printed. `--dry-run` reports whether the admin password key and the application-key vault entry would be created, and does not write either secret.
+
+Deploy creates the first admin through `POST /plugin/corewizard/acl`, generates an application key with `POST /api/plugin/appkeys` command `generate`, and stores that key with `setSecretConfirmed` under the vault name in `config.example.json`. The key is not printed. A valid key already in the vault is reused.
 
 The Prusa MK3 profile is 250 x 210 x 210, rectangular, origin lower left, heated bed, one 0.4 mm nozzle. Serial preference is `AUTO` at 115200. Webcam and tracking stay off unless the config enables them. The online connectivity check stays on unless `online_check` is false.
 
@@ -47,38 +55,6 @@ The Prusa MK3 profile is 250 x 210 x 210, rectangular, origin lower left, heated
 
 ## Config
 
-Live values belong in hdc-private `services/octopi/config.json`. The public example uses documentation addresses only.
+Live values belong in hdc-private `services/octopi/config.json`. Copy the shape from `config.example.json`. The public example uses documentation addresses only.
 
-```json
-{
-  "schema_version": 1,
-  "deployments": [
-    {
-      "system_id": "octopi-mk3",
-      "hostname": "octopi-mk3",
-      "ip": "192.0.2.80",
-      "dns_name": "octopi-mk3.example.invalid",
-      "ssh": { "user": "octopi", "key_path": "%USERPROFILE%\\.ssh\\id_ed25519.pub" },
-      "network": "wifi",
-      "wifi": {
-        "ssid": "example-iot",
-        "psk_vault_key": "HDC_UNIFI_SSID_EXAMPLE_A",
-        "country": "US"
-      },
-      "timezone": "America/New_York",
-      "flash": {
-        "expected_model": "NORELSYS 1081CS0",
-        "expected_size_bytes": 31200000000,
-        "size_tolerance_bytes": 1000000000
-      },
-      "octoprint": {
-        "admin_user": "admin",
-        "admin_password_vault_key": "HDC_OCTOPI_MK3_ADMIN_PASSWORD",
-        "api_key_env_name": "see config.example.json"
-      }
-    }
-  ]
-}
-```
-
-`wifi.ssid_vault_key` can replace the literal `ssid`. Do not set both. The application-key vault name is the `api_key_env_name` value in `config.example.json`.
+`host` is required. `interfaces` is a non-empty array. A wifi interface carries the `wifi` object. An ethernet interface has no `wifi` object. `wifi.ssid_vault_key` can replace the literal `ssid`. Do not set both. The admin password vault name and the application-key vault name are the `octoprint` fields in `config.example.json`.
