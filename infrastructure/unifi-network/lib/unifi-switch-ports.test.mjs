@@ -71,6 +71,7 @@ function switchDevice(overrides = {}) {
         op_mode: "switch",
         poe_mode: "off",
         port_poe: false,
+        mac_table: [{ mac: CONTROLLER_MAC }],
         lldp_table: [{ lldp_chassis_id: CONTROLLER_MAC, lldp_port_id: "2", lldp_system_name: "console-example" }],
       },
       {
@@ -238,6 +239,7 @@ function planFor(port, extra = {}) {
 describe("switch port query", () => {
   it("lists profile, native network, tagged state, and wired clients from realistic fixtures", () => {
     const live = snapshot();
+    expect(listSwitchPorts(live).map((row) => row.id)).toEqual([SWITCH_ID]);
     const rows = listSwitchPorts({ ...live, deviceFilter: SWITCH_ID });
     expect(rows).toHaveLength(1);
     const desk = rows[0].ports.find((port) => port.portIdx === 2);
@@ -268,7 +270,9 @@ describe("switch port query", () => {
       switch_ports: [{ device: SWITCH_MAC, port: 2, native_network: IOT, name: "Desk IoT" }],
       protected_clients: [LAP_MAC],
     });
-    expect(cfg.switchPorts).toEqual([{ device: SWITCH_MAC, port: 2, nativeNetwork: IOT, name: "Desk IoT" }]);
+    expect(cfg.switchPorts).toEqual([
+      { device: SWITCH_MAC, port: 2, nativeNetwork: IOT, name: "Desk IoT", allowConvertTrunk: false },
+    ]);
     expect(cfg.protectedClients).toEqual([LAP_MAC]);
   });
 });
@@ -287,17 +291,21 @@ describe("switch port maintain", () => {
     expect(plan.ok).toBe(true);
     expect(plan.writes).toHaveLength(1);
     expect(plan.writes[0].portOverrides.find((row) => row.port_idx === 8)).toEqual(device.port_overrides[0]);
-    expect(plan.diffs[0]).toMatch(/native aaaaaaaaaaaaaaaaaaaaaaaa -> bbbbbbbbbbbbbbbbbbbbbbbb/);
+    expect(plan.diffs[0]).toMatch(/before .* after /);
+    expect(plan.writes[0].portOverrides.find((row) => row.port_idx === 2)).toMatchObject({
+      setting_preference: "manual",
+      native_networkconf_id: IOT,
+      tagged_vlan_mgmt: "block_all",
+    });
   });
 
   it("refuses unsafe ports and writes nothing", async () => {
     const cases = [
       [1, /uplink/],
-      [3, /tagged|trunk/],
       [4, /more than one client/],
       [5, /controller uplink/],
       [6, /protected client/],
-      [7, /portconf_id-only/],
+      [7, /custom trunk/],
       [99, /out of range/],
     ];
     for (const [port, pattern] of cases) {
@@ -371,5 +379,261 @@ describe("switch port maintain", () => {
     expect(puts[0].id).toBe(SWITCH_ID);
     expect(puts[0].portOverrides.find((row) => row.port_idx === 8).poe_mode).toBe("off");
     expect(puts[0].portOverrides.find((row) => row.port_idx === 2).native_networkconf_id).toBe(IOT);
+  });
+
+  it("converts a default All edge port with one printer MAC into an access port", () => {
+    const printer = "02:00:00:00:00:50";
+    const device = switchDevice();
+    device.port_table = device.port_table.map((row) =>
+      row.port_idx === 3
+        ? {
+            ...row,
+            name: "Printer",
+            forward: "all",
+            excluded_networkconf_ids: [],
+            stp_port_mode: true,
+            stormctrl_bcast_enabled: false,
+            stormctrl_bcast_rate: 100,
+            lldpmed_enabled: true,
+            autoneg: true,
+            isolation: false,
+            mac_table: [{ mac: printer }],
+          }
+        : row,
+    );
+    const live = snapshot(device);
+    live.stations = [
+      ...live.stations,
+      { mac: printer, ip: "192.0.2.50", is_wired: true, sw_mac: SWITCH_MAC, sw_port: 3, hostname: "printer-example" },
+    ];
+    const plan = planSwitchPortSync({
+      desired: [{ device: SWITCH_MAC, port: 3, nativeNetwork: IOT, name: "Printer IoT", allowConvertTrunk: false }],
+      devices: live.devices,
+      profiles: live.profiles,
+      networks: live.networks,
+      stations: live.stations,
+      protectedClients: [LAP_MAC],
+      controllerAddress: "192.0.2.1",
+    });
+    expect(plan.ok).toBe(true);
+    const override = plan.writes[0].portOverrides.find((row) => row.port_idx === 3);
+    expect(override).toMatchObject({
+      port_idx: 3,
+      setting_preference: "manual",
+      native_networkconf_id: IOT,
+      tagged_vlan_mgmt: "block_all",
+      name: "Printer IoT",
+      forward: "all",
+      excluded_networkconf_ids: [],
+      stp_port_mode: true,
+      stormctrl_bcast_rate: 100,
+      lldpmed_enabled: true,
+      autoneg: true,
+      isolation: false,
+    });
+    expect(plan.diffs[0]).toContain("before null");
+    expect(plan.diffs[0]).toContain('"tagged_vlan_mgmt":"block_all"');
+  });
+
+  it("refuses an All port with an LLDP neighbor, two MACs, a custom trunk, or a voice VLAN", () => {
+    const printer = "02:00:00:00:00:50";
+    const withLldp = switchDevice();
+    withLldp.port_table = withLldp.port_table.map((row) =>
+      row.port_idx === 3 ? { ...row, mac_table: [{ mac: printer }], lldp_table: [{ lldp_chassis_id: "02:00:00:00:00:60" }] } : row,
+    );
+    const lldpPlan = planSwitchPortSync({
+      desired: [{ device: SWITCH_MAC, port: 3, nativeNetwork: IOT, name: "", allowConvertTrunk: false }],
+      ...snapshot(withLldp),
+      protectedClients: [],
+      controllerAddress: "192.0.2.1",
+    });
+    expect(lldpPlan.ok).toBe(false);
+    expect(lldpPlan.refusals.join(" ")).toMatch(/LLDP or UniFi device neighbor/);
+
+    const twoMacs = switchDevice();
+    twoMacs.port_table = twoMacs.port_table.map((row) =>
+      row.port_idx === 3 ? { ...row, mac_table: [{ mac: printer }, { mac: "02:00:00:00:00:51" }] } : row,
+    );
+    const twoPlan = planSwitchPortSync({
+      desired: [{ device: SWITCH_MAC, port: 3, nativeNetwork: IOT, name: "", allowConvertTrunk: false }],
+      ...snapshot(twoMacs),
+      protectedClients: [],
+      controllerAddress: "192.0.2.1",
+    });
+    expect(twoPlan.ok).toBe(false);
+    expect(twoPlan.refusals.join(" ")).toMatch(/more than one client/);
+
+    const trunk = switchDevice();
+    trunk.port_table = [
+      ...trunk.port_table,
+      {
+        port_idx: 9,
+        name: "Custom trunk",
+        portconf_id: "ffffffffffffffffffffffff",
+        is_uplink: false,
+        up: true,
+        speed: 1000,
+        op_mode: "switch",
+      },
+    ];
+    const trunkProfiles = [
+      ...profiles(),
+      {
+        _id: "ffffffffffffffffffffffff",
+        name: "IoT trunk",
+        forward: "customize",
+        native_networkconf_id: LAN,
+        tagged_networkconf_ids: [IOT],
+        tagged_vlan_mgmt: "custom",
+      },
+    ];
+    const trunkPlan = planSwitchPortSync({
+      desired: [{ device: SWITCH_MAC, port: 9, nativeNetwork: IOT, name: "", allowConvertTrunk: false }],
+      devices: [trunk, controller()],
+      profiles: trunkProfiles,
+      networks: networks(),
+      stations: stations(),
+      protectedClients: [],
+      controllerAddress: "192.0.2.1",
+    });
+    expect(trunkPlan.ok).toBe(false);
+    expect(trunkPlan.refusals.join(" ")).toMatch(/custom trunk/);
+
+    const voice = switchDevice();
+    voice.port_table = voice.port_table.map((row) =>
+      row.port_idx === 2 ? { ...row, voice_networkconf_id: IOT } : row,
+    );
+    const voicePlan = planSwitchPortSync({
+      desired: [{ device: SWITCH_MAC, port: 2, nativeNetwork: IOT, name: "", allowConvertTrunk: false }],
+      ...snapshot(voice),
+      protectedClients: [],
+      controllerAddress: "192.0.2.1",
+    });
+    expect(voicePlan.ok).toBe(false);
+    expect(voicePlan.refusals.join(" ")).toMatch(/custom trunk/);
+    const allowed = planSwitchPortSync({
+      desired: [{ device: SWITCH_MAC, port: 2, nativeNetwork: IOT, name: "", allowConvertTrunk: true }],
+      ...snapshot(voice),
+      protectedClients: [],
+      controllerAddress: "192.0.2.1",
+    });
+    expect(allowed.ok).toBe(true);
+    expect(allowed.writes[0].portOverrides.find((row) => row.port_idx === 2).voice_networkconf_id).toBe("");
+  });
+
+  it("uses forward native on an older controller payload and refuses when the access field is unknown", () => {
+    const olderProfiles = profiles().map((row) => {
+      const copy = { ...row };
+      delete copy.tagged_vlan_mgmt;
+      return copy;
+    });
+    const device = switchDevice();
+    device.port_overrides = device.port_overrides.map((row) => {
+      const copy = { ...row };
+      delete copy.tagged_vlan_mgmt;
+      return copy;
+    });
+    const plan = planSwitchPortSync({
+      desired: [{ device: SWITCH_MAC, port: 2, nativeNetwork: IOT, name: "Desk IoT", allowConvertTrunk: false }],
+      devices: [device, controller()],
+      profiles: olderProfiles,
+      networks: networks(),
+      stations: stations(),
+      protectedClients: [LAP_MAC],
+      controllerAddress: "192.0.2.1",
+    });
+    expect(plan.ok).toBe(true);
+    const override = plan.writes[0].portOverrides.find((row) => row.port_idx === 2);
+    expect(override.forward).toBe("native");
+    expect(override.setting_preference).toBe("manual");
+    expect(override.tagged_vlan_mgmt).toBeUndefined();
+
+    const unknown = switchDevice();
+    unknown.port_overrides = [];
+    unknown.port_table = unknown.port_table.map((row) => {
+      const copy = { ...row };
+      delete copy.forward;
+      return copy;
+    });
+    const unknownPlan = planSwitchPortSync({
+      desired: [{ device: SWITCH_MAC, port: 2, nativeNetwork: IOT, name: "", allowConvertTrunk: false }],
+      devices: [unknown, controller()],
+      profiles: olderProfiles.map((row) => {
+        const copy = { ...row };
+        delete copy.forward;
+        return copy;
+      }),
+      networks: networks(),
+      stations: stations(),
+      protectedClients: [LAP_MAC],
+      controllerAddress: "192.0.2.1",
+    });
+    expect(unknownPlan.ok).toBe(false);
+    expect(unknownPlan.refusals.join(" ")).toMatch(/tagged_vlan_mgmt or forward/);
+  });
+
+  it("prints already and writes nothing when the port is already access on the target network", async () => {
+    const device = switchDevice();
+    device.port_overrides = [
+      ...device.port_overrides,
+      {
+        port_idx: 2,
+        name: "Desk",
+        portconf_id: PROFILE_LAN,
+        setting_preference: "manual",
+        native_networkconf_id: IOT,
+        tagged_vlan_mgmt: "block_all",
+        forward: "native",
+      },
+    ];
+    const plan = planSwitchPortSync({
+      desired: [{ device: SWITCH_MAC, port: 2, nativeNetwork: IOT, name: "", allowConvertTrunk: false }],
+      ...snapshot(device),
+      protectedClients: [LAP_MAC],
+      controllerAddress: "192.0.2.1",
+    });
+    expect(plan.ok).toBe(true);
+    expect(plan.writes).toEqual([]);
+    expect(plan.diffs).toEqual(["switch-example-a port 2: already"]);
+    const calls = [];
+    const lines = [];
+    const result = await applySwitchPortSync(
+      {
+        async putPortOverrides() {
+          calls.push("put");
+        },
+        async listDevices() {
+          calls.push("list");
+          return [];
+        },
+      },
+      plan,
+      { dryRun: false, log: (line) => lines.push(line) },
+    );
+    expect(result.ok).toBe(true);
+    expect(calls).toEqual([]);
+    expect(lines).toEqual(["switch-example-a port 2: already"]);
+  });
+
+  it("accepts readback when override keys come back in a different order", async () => {
+    const device = switchDevice();
+    const plan = planFor(2, { name: "Desk IoT" });
+    const store = { device: structuredClone(device) };
+    const result = await applySwitchPortSync(
+      {
+        async putPortOverrides(id, portOverrides) {
+          store.device = {
+            ...store.device,
+            port_overrides: portOverrides.map((row) => Object.fromEntries(Object.entries(row).reverse())),
+          };
+        },
+        async listDevices() {
+          return [structuredClone(store.device), controller()];
+        },
+      },
+      plan,
+      { dryRun: false, log: () => {} },
+    );
+    expect(result.ok).toBe(true);
   });
 });

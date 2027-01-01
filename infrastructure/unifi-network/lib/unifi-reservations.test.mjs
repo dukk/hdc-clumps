@@ -298,6 +298,68 @@ describe("reservation writes", () => {
     expect(api.store.get("user-b").use_fixedip).toBe(false);
   });
 
+  it("does not prune a MAC that is declared on another configured network", () => {
+    const printer = user({
+      use_fixedip: true,
+      fixed_ip: "192.0.2.20",
+      network_id: LEGACY,
+    });
+    const stale = user({
+      _id: "user-b",
+      mac: "02:00:00:00:00:02",
+      fixed_ip: "192.0.2.22",
+      local_dns_record: "",
+      local_dns_record_enabled: false,
+    });
+    const plan = planReservationSync({
+      declared: [
+        {
+          id: NET,
+          name: "lan-example",
+          subnet: "192.0.2.0/24",
+          gateway: "192.0.2.1",
+          reservations: [{ mac: "02:00:00:00:00:03", ip: "192.0.2.23" }],
+        },
+        {
+          id: NET_B,
+          name: "iot-example",
+          subnet: "198.51.100.0/24",
+          gateway: "198.51.100.1",
+          reservations: [{ mac: "02:00:00:00:00:01", ip: "198.51.100.20" }],
+        },
+      ],
+      users: [
+        printer,
+        stale,
+        user({
+          _id: "user-c",
+          mac: "02:00:00:00:00:03",
+          fixed_ip: "192.0.2.23",
+          local_dns_record: "",
+          local_dns_record_enabled: false,
+        }),
+      ],
+      classicNetworks: [
+        classicNetwork(),
+        classicNetwork({
+          _id: "dddddddddddddddddddddddd",
+          name: "iot-example",
+          external_id: NET_B,
+          legacy_id: LEGACY_B,
+          ip_subnet: "198.51.100.0/24",
+        }),
+      ],
+      liveNetworks: [
+        { id: NET, name: "lan-example", subnet: "192.0.2.0/24", gateway: "192.0.2.1" },
+        { id: NET_B, name: "iot-example", subnet: "198.51.100.0/24", gateway: "198.51.100.1" },
+      ],
+      pruneReservations: true,
+    });
+    expect(plan.writes.filter((row) => row.action === "clear").map((row) => row.mac)).toEqual(["02:00:00:00:00:02"]);
+    expect(plan.writes.some((row) => row.action === "set" && row.mac === "02:00:00:00:00:01")).toBe(true);
+    expect(plan.notes.join(" ")).toMatch(/02:00:00:00:00:01/);
+  });
+
   it("warns when a connected client holds the IP and notes a local DNS IP change", () => {
     const plan = planReservationSync({
       declared: declared([{ mac: "02:00:00:00:00:01", ip: "192.0.2.30" }]),

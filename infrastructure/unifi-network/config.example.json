@@ -79,7 +79,8 @@
       "device": "02:00:00:00:00:10",
       "port": 2,
       "native_network": "aaaaaaaaaaaaaaaaaaaaaaaa",
-      "name": "example-access"
+      "name": "example-access",
+      "allow_convert_trunk": false
     }
   ],
   "port_forwards": [
