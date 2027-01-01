@@ -1,7 +1,10 @@
 import { inventoryIdToVaultSuffix } from "hdc/cli/lib/users-bootstrap-hdc.mjs";
 import {
+  buildSshArgv,
+  createSshAskpassHelper,
   remoteInstallAuthorizedKeysBash,
   sshBashLc,
+  sshBashLcRemoteArgv,
   sshReachableWithPubkey,
   sshSpawn,
 } from "hdc/cli/lib/ssh-host-access.mjs";
@@ -238,6 +241,59 @@ export function synologyRemoteExec(opts, innerCommand) {
     stdout: String(r.stdout ?? ""),
     stderr: String(r.stderr ?? ""),
   };
+}
+
+/**
+ * Run a remote command with `stdinText` on ssh stdin. The existing ssh helper
+ * ignores stdin, so password delivery cannot use it. The secret must not appear
+ * in `innerCommand`.
+ *
+ * @param {object} opts
+ * @param {{ id: string; user: string; host: string }} opts.target
+ * @param {object} opts.auth
+ * @param {"pubkey" | "password"} opts.auth.mode
+ * @param {string | null} opts.auth.password
+ * @param {typeof import("node:child_process").spawnSync} opts.spawnSync
+ * @param {NodeJS.ProcessEnv} opts.env
+ * @param {{ privateKey: string; certificateFile?: string }[]} opts.identities
+ * @param {number} [opts.timeoutMs]
+ * @param {string} innerCommand
+ * @param {string} stdinText
+ * @returns {SynologyExecResult}
+ */
+export function synologyRemoteExecStdin(opts, innerCommand, stdinText) {
+  const { target, auth, spawnSync, env, identities, timeoutMs = 120_000 } = opts;
+  let askpass = null;
+  /** @type {NodeJS.ProcessEnv} */
+  let childEnv = { ...env };
+  if (auth.mode === "password" && auth.password) {
+    askpass = createSshAskpassHelper(auth.password);
+    childEnv = { ...childEnv, ...askpass.env };
+  }
+  const { args, extraEnv } = buildSshArgv(target, {
+    mode: auth.mode,
+    identities,
+    batchMode: auth.mode === "pubkey",
+    extraEnv: askpass?.env,
+  });
+  const remoteArgv = sshBashLcRemoteArgv(innerCommand);
+  try {
+    const r = spawnSync("ssh", [...args, ...remoteArgv], {
+      input: stdinText,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...childEnv, ...extraEnv },
+      shell: false,
+      timeout: timeoutMs,
+      encoding: "utf8",
+    });
+    return {
+      status: r.status ?? 1,
+      stdout: String(r.stdout ?? ""),
+      stderr: String(r.stderr ?? ""),
+    };
+  } finally {
+    askpass?.cleanup();
+  }
 }
 
 /**
