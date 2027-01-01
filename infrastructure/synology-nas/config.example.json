@@ -33,7 +33,31 @@
       "hostname": "nas-b",
       "ssh": {
         "host": "192.0.2.10"
-      }
+      },
+      "users": [
+        {
+          "name": "dylan",
+          "email": "dylan@dukk.org",
+          "groups": ["users"],
+          "home": true,
+          "password_vault_key": "HDC_SYNOLOGY_USER_DYLAN_PASSWORD",
+          "shares": [{ "share": "Media", "access": "rw" }]
+        }
+      ],
+      "shares": [
+        {
+          "name": "rips",
+          "description": "ARM rips",
+          "nfs": [
+            {
+              "client": "192.0.2.70",
+              "access": "rw",
+              "squash": "root_squash",
+              "security": "sys"
+            }
+          ]
+        }
+      ]
     }
   ]
 }

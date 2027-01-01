@@ -2,8 +2,9 @@
 /**
  * Synology NAS health query (DSM version, volumes, RAID, disks).
  *
- * Usage: hdc run infrastructure synology-nas query -- [--instance a|b] [--system-id nas-a]
+ * Usage: hdc run infrastructure synology-nas query -- [--instance a|b] [--system-id nas-a] [--users] [--help]
  *        Includes docker ps container list under health.docker.containers when Docker CLI is present.
+ *        --users lists DSM users, groups, shares, share permissions, and whether user homes is on.
  */
 import { basename, dirname, join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
@@ -29,6 +30,7 @@ import { createNodeCliDeps } from "hdc/cli/lib/node-cli-deps.mjs";
 import { runOperationReportTail } from "hdc/package/operation-report.mjs";
 import { repoRoot } from "hdc/cli/paths.mjs";
 import { loadClumpConfigFromClumpRoot, tryLoadClumpConfigFromClumpRoot } from "hdc/package/clump-run-config.mjs";
+import { querySynologyUsers } from "../lib/synology-access-run.mjs";
 
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -53,10 +55,28 @@ function tryCfg() {
 
 const root = repoRoot();
 
-async function main() {
-  errout.write(`[hdc] ${target} ${verb}: Synology NAS health (stderr log; JSON on stdout).\n`);
+const QUERY_HELP = `Synology NAS query
 
+Usage: hdc run infrastructure synology-nas query -- [flags]
+
+  --instance a|b
+  --system-id nas-a
+  --users
+  --import-hardware --yes
+  --help
+
+Default query reports DSM health. --users is read-only and lists users,
+groups, shares, each share's user permissions, and whether user homes is on.
+`;
+
+async function main() {
   const argv = process.argv.slice(2);
+  if (argv.includes("--help") || argv.includes("-h")) {
+    process.stderr.write(QUERY_HELP);
+    process.exit(0);
+  }
+
+  errout.write(`[hdc] ${target} ${verb}: Synology NAS health (stderr log; JSON on stdout).\n`);
   const { maybeRunSynologyHardwareImport } = await import("../lib/synology-hardware-import.mjs");
   const hardwareImport = await maybeRunSynologyHardwareImport(argv, clumpRoot);
   if (hardwareImport) {
@@ -74,6 +94,7 @@ async function main() {
 
   const cfg = readCfg();
   const flags = parseArgvFlags(argv);
+  const usersOnly = flags.users !== undefined;
   let deployments;
   try {
     deployments = resolveSynologyDeployments(cfg, flags);
@@ -120,6 +141,25 @@ async function main() {
 
     if (!sshReachableWithPubkey(sshTarget, spawnSync, process.env, identities) && auth.mode === "password") {
       errout.write(`[hdc] ${target} ${verb}: using password auth for ${deployment.systemId}\n`);
+    }
+
+    if (usersOnly) {
+      errout.write(`[hdc] ${target} ${verb}: listing users and shares on ${deployment.systemId}\n`);
+      try {
+        const listed = querySynologyUsers({
+          execOpts: { target: sshTarget, auth, spawnSync, env: process.env, identities },
+        });
+        nodes.push({
+          system_id: deployment.systemId,
+          host: sshTarget.host,
+          ok: true,
+          ...listed,
+        });
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        nodes.push({ system_id: deployment.systemId, ok: false, message: msg });
+      }
+      continue;
     }
 
     const collected = collectSynologyHealth({

@@ -139,6 +139,10 @@ function finalizeDeployment(d) {
       typeof sshBlock.user_env === "string" && sshBlock.user_env.trim()
         ? sshBlock.user_env.trim()
         : "HDC_SYNOLOGY_SSH_USER",
+    users: Array.isArray(d.users) ? d.users : [],
+    shares: Array.isArray(d.shares) ? d.shares : [],
+    userHome: isObject(d.user_home) ? d.user_home : null,
+    passwordPolicy: isObject(d.password_policy) ? d.password_policy : null,
   };
 }
 
