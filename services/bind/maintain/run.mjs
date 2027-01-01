@@ -51,7 +51,7 @@ import {
   normalizeBindConfig,
   resolveBindDeployments,
 } from "hdc/package/deployments.mjs";
-import { createConfigureExec, syncNamedOptions, syncPrimaryZoneFiles } from "hdc/package/bind-configure.mjs";
+import { createConfigureExec, syncNamedLocal, syncNamedOptions, syncPrimaryZoneFiles } from "hdc/package/bind-configure.mjs";
 import { syncDnscryptProxyOdoh } from "hdc/package/bind-dnscrypt-configure.mjs";
 import { provisionLogFromConsole } from "hdc/package/host-provisioner.mjs";
 import { waitForSoaSerialMatch } from "hdc/package/bind-query-remote.mjs";
@@ -247,6 +247,37 @@ async function main() {
     } catch (e) {
       const msg = String(/** @type {Error} */ (e).message || e);
       errout.write(`[hdc] ${target} ${verb}: ${deployment.systemId} options sync failed: ${msg}\n`);
+      results.push({ ok: false, system_id: deployment.systemId, role: deployment.role, message: msg });
+    }
+  }
+
+  for (const deployment of deployments) {
+    const defaultHost = deployment.role === "primary" ? global.primaryIp : global.secondaryIp;
+    const { user, host } = sshTarget(deployment, defaultHost);
+    errout.write(`[hdc] ${target} ${verb}: syncing named.conf.local on ${deployment.systemId} (${user}@${host}) …\n`);
+    try {
+      const exec = createConfigureExec("ssh", { user, host });
+      const localSync = syncNamedLocal({
+        exec,
+        log,
+        role: deployment.role,
+        zoneIds: global.zoneIds,
+        primaryIp: global.primaryIp,
+        secondaryIp: global.secondaryIp,
+      });
+      const row = results.find((r) => r.system_id === deployment.systemId);
+      if (row) row.local_sync = localSync.details;
+      else {
+        results.push({
+          ok: true,
+          system_id: deployment.systemId,
+          role: deployment.role,
+          local_sync: localSync.details,
+        });
+      }
+    } catch (e) {
+      const msg = String(/** @type {Error} */ (e).message || e);
+      errout.write(`[hdc] ${target} ${verb}: ${deployment.systemId} local zone sync failed: ${msg}\n`);
       results.push({ ok: false, system_id: deployment.systemId, role: deployment.role, message: msg });
     }
   }
