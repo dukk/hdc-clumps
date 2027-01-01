@@ -4,6 +4,7 @@
  *
  * Usage: hdc run service bind maintain -- [--skip-admin-user] [--skip-clamav] [--skip-guest-agent] [--skip-apt] [--skip-disk-resize] [--skip-log-purge]
  *        hdc run service bind maintain -- --only record --zone <zone> --name <owner> [--dry-run]
+ *        hdc run service bind maintain -- --only zones [--zone <origin>]... [--dry-run]
  */
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +17,7 @@ import {
   parseBindMaintainArgv,
 } from "hdc/package/bind-maintain-argv.mjs";
 import { runBindRecordMaintain } from "hdc/package/bind-record-maintain.mjs";
+import { runBindZonesMaintain } from "hdc/package/bind-zones-maintain.mjs";
 import {
   preflightBindUpload,
   proveDnsUpdate,
@@ -127,6 +129,11 @@ async function main() {
 
   if (parsedArgv.onlyTsig) {
     await runTsigOnlyMaintain(parsedArgv);
+    return;
+  }
+
+  if (parsedArgv.onlyZones) {
+    await runZonesOnlyMaintain(parsedArgv);
     return;
   }
 
@@ -437,6 +444,76 @@ async function main() {
   });
   process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
   process.exitCode = ok ? 0 : 1;
+}
+
+/**
+ * @param {ReturnType<typeof parseBindMaintainArgv>} parsedArgv
+ */
+async function runZonesOnlyMaintain(parsedArgv) {
+  errout.write(
+    `[hdc] ${target} ${verb}: publish BIND zones` +
+      `${parsedArgv.dryRun ? " (dry-run, no writes)" : ""} (stderr log; JSON on stdout).\n`,
+  );
+  const cfg = ensurePackageConfig().data;
+  errout.write(`[hdc] ${target} ${verb}: config source ${ensurePackageConfig().source}\n`);
+  const normalized = normalizeBindConfig(cfg);
+  const global = bindGlobalSettings(normalized);
+  const deployments = resolveBindDeployments(cfg, parsedArgv.flags);
+  const apex =
+    typeof global.hostmaster === "string" && global.hostmaster.includes(".")
+      ? global.hostmaster.replace(/^[^.]+\./, "").replace(/\.$/, "")
+      : "hdc.example.invalid";
+  const ns = {
+    primaryNs: `bind-a.${apex}.`,
+    secondaryNs: `bind-b.${apex}.`,
+    primaryIp: global.primaryIp,
+    secondaryIp: global.secondaryIp,
+    hostmaster: global.hostmaster,
+  };
+  const servers = deployments.map((deployment) => {
+    const defaultHost = deployment.role === "primary" ? global.primaryIp : global.secondaryIp;
+    const { user, host } = sshTarget(deployment, defaultHost);
+    errout.write(
+      `[hdc] ${target} ${verb}: ${deployment.role} SSH ${user}@${host} (from config) for ${deployment.systemId}\n`,
+    );
+    return {
+      systemId: deployment.systemId,
+      role: deployment.role,
+      exec: createConfigureExec("ssh", { user, host }),
+    };
+  });
+  try {
+    const result = await runBindZonesMaintain({
+      servers,
+      zoneIds: global.zoneIds,
+      selectedZones: parsedArgv.zones,
+      zoneDefinitions: global.zoneDefinitions,
+      ns,
+      repoRoot: root,
+      dryRun: parsedArgv.dryRun,
+      log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+    });
+    const payload = { ok: true, target, verb, ...result };
+    if (!parsedArgv.dryRun) {
+      runOperationReportTail({
+        clumpRoot,
+        repoRoot: root,
+        verb,
+        argv: process.argv.slice(2),
+        payload,
+        ok: true,
+        log: (line) => errout.write(`[hdc] ${target} ${verb}: ${line}\n`),
+        extraSections: bindReportExtraSections,
+      });
+    }
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    process.exitCode = 0;
+  } catch (e) {
+    const msg = String(/** @type {Error} */ (e).message || e);
+    errout.write(`[hdc] ${target} ${verb}: ${msg}\n`);
+    process.stdout.write(`${JSON.stringify({ ok: false, target, verb, message: msg }, null, 2)}\n`);
+    process.exitCode = 1;
+  }
 }
 
 /**

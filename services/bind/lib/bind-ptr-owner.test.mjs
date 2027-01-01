@@ -13,7 +13,7 @@ import {
 describe("bind PTR owners", () => {
   it("writes only the labels left of a /24 reverse zone", () => {
     expect(ptrOwnerForIp("10.2.0.80", "0.2.10.in-addr.arpa")).toBe("80");
-    expect(ptrOwnerForIp("10.0.0.117", "0.0.10.in-addr.arpa")).toBe("117");
+    expect(ptrOwnerForIp("10.0.9.117", "9.0.10.in-addr.arpa")).toBe("117");
     expect(ptrOwnerForIp("192.0.2.2", "2.0.192.in-addr.arpa")).toBe("2");
     expect(ptrOwnerForIp("192.0.2.2", "0.192.in-addr.arpa")).toBe("2.2");
     expect(ptrOwnerForIp("192.0.2.2", "192.in-addr.arpa")).toBe("2.2.0");

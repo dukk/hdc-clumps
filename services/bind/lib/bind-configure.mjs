@@ -191,16 +191,39 @@ export function syncNamedOptions(opts) {
  * @param {string} opts.primaryIp
  * @param {string} opts.secondaryIp
  */
-export function syncNamedLocal(opts) {
-  const { exec, log, role, zoneIds, primaryIp, secondaryIp } = opts;
-  const current = exec.run("cat /etc/bind/hdc/local.conf", { capture: true });
-  const previous = current.status === 0 ? String(current.stdout ?? "") : "";
+/**
+ * Render named.conf.local and keep an in-progress TSIG overlap key.
+ * @param {string} previous
+ * @param {"primary" | "secondary"} role
+ * @param {string[]} zoneIds
+ * @param {string} primaryIp
+ * @param {string} secondaryIp
+ */
+export function plannedNamedLocal(previous, role, zoneIds, primaryIp, secondaryIp) {
   let local = renderNamedLocal({ role, zoneIds, primaryIp, secondaryIp });
-  if (previous.includes("hdc-bind-xfer-next")) {
+  if (String(previous ?? "").includes("hdc-bind-xfer-next")) {
     const secondaryUsesNext = /masters\s*\{[^}]*key\s+hdc-bind-xfer-next/.test(previous);
     const phase = role === "secondary" && !secondaryUsesNext ? "steady" : "overlap";
     local = rewriteLocalKeyRefs(local, role, phase);
   }
+  return local;
+}
+
+/**
+ * Rewrite named.conf.local from the current zone list. Keeps an in-progress TSIG overlap.
+ * @param {object} opts
+ * @param {ReturnType<typeof createConfigureExec>} opts.exec
+ * @param {import("../../../lib/host-provisioner.mjs").ProvisionLog} opts.log
+ * @param {"primary" | "secondary"} opts.role
+ * @param {string[]} opts.zoneIds
+ * @param {string} opts.primaryIp
+ * @param {string} opts.secondaryIp
+ */
+export function syncNamedLocal(opts) {
+  const { exec, log, role, zoneIds, primaryIp, secondaryIp } = opts;
+  const current = exec.run("cat /etc/bind/hdc/local.conf", { capture: true });
+  const previous = current.status === 0 ? String(current.stdout ?? "") : "";
+  const local = plannedNamedLocal(previous, role, zoneIds, primaryIp, secondaryIp);
   runChecked(exec, "mkdir -p /etc/bind/hdc", log);
   uploadFile(exec, "/etc/bind/hdc/local.conf", local, log);
   runChecked(
