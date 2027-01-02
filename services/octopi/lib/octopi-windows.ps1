@@ -309,6 +309,63 @@ function Clear-DiskEnds {
   }
 }
 
+function Write-AlignedBuffer {
+  param($Stream, [byte[]]$Buffer, [int]$Count)
+  $writeLen = $Count
+  if (($writeLen % 512) -ne 0) {
+    $writeLen = [int]([math]::Ceiling($Count / 512) * 512)
+    for ($i = $Count; $i -lt $writeLen; $i++) { $Buffer[$i] = 0 }
+  }
+  $Stream.Write($Buffer, 0, $writeLen)
+}
+
+function Write-ImageFirstBlockLast {
+  param([string]$ImagePath, [string]$DestPath)
+  $headCap = 4MB
+  $image = [System.IO.File]::Open($ImagePath, "Open", "Read", "Read")
+  $dest = New-Object System.IO.FileStream($DestPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+  $wroteAny = $false
+  try {
+    $head = New-Object byte[] $headCap
+    $headRead = 0
+    while ($headRead -lt $headCap) {
+      $got = $image.Read($head, $headRead, $headCap - $headRead)
+      if ($got -le 0) { break }
+      $headRead += $got
+    }
+    if ($headRead -le 0) { throw "image is empty" }
+
+    $zeroLen = $headCap
+    $zeros = New-Object byte[] $zeroLen
+    $dest.Write($zeros, 0, $zeroLen)
+    $wroteAny = $true
+
+    if ($headRead -eq $headCap) {
+      [void]$dest.Seek($headCap, [System.IO.SeekOrigin]::Begin)
+      $buffer = New-Object byte[] $headCap
+      while (($read = $image.Read($buffer, 0, $buffer.Length)) -gt 0) {
+        Write-AlignedBuffer -Stream $dest -Buffer $buffer -Count $read
+        $wroteAny = $true
+      }
+    }
+    $dest.Flush()
+
+    [void]$dest.Seek(0, [System.IO.SeekOrigin]::Begin)
+    Write-AlignedBuffer -Stream $dest -Buffer $head -Count $headRead
+    $wroteAny = $true
+    $dest.Flush()
+    return $wroteAny
+  } catch {
+    if ($wroteAny) {
+      $_.Exception.Data["wroteAny"] = $true
+    }
+    throw
+  } finally {
+    $dest.Close()
+    $image.Close()
+  }
+}
+
 if ($Action -eq "admin") {
   @{ admin = (Test-Admin) } | ConvertTo-Json -Compress
   exit 0
@@ -358,10 +415,13 @@ if ($Action -eq "write") {
     $volumeHandles = Lock-DiskVolumes -DiskNumber $Disk -Erased $false
 
     $cleared = $false
+    $clearDiskError = ""
     try {
       Clear-Disk -Number $Disk -RemoveData -Confirm:$false
       $cleared = $true
     } catch {
+      $clearDiskError = [string]$_.Exception.Message
+      [Console]::Error.WriteLine("Clear-Disk failed: $clearDiskError")
       Clear-DiskEnds -DiskNumber $Disk -Size ([int64]$snapshot.Size)
       $cleared = $true
     }
@@ -377,24 +437,12 @@ if ($Action -eq "write") {
       $tookOffline = $true
     }
 
-    $image = [System.IO.File]::Open($ImagePath, "Open", "Read", "Read")
     $destPath = "\\.\PhysicalDrive$Disk"
-    $dest = New-Object System.IO.FileStream($destPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
     try {
-      $buffer = New-Object byte[] (4MB)
-      while (($read = $image.Read($buffer, 0, $buffer.Length)) -gt 0) {
-        $writeLen = $read
-        if (($writeLen % 512) -ne 0) {
-          $writeLen = [int]([math]::Ceiling($read / 512) * 512)
-          for ($i = $read; $i -lt $writeLen; $i++) { $buffer[$i] = 0 }
-        }
-        $dest.Write($buffer, 0, $writeLen)
-        $wroteAny = $true
-      }
-      $dest.Flush()
-    } finally {
-      $dest.Close()
-      $image.Close()
+      $wroteAny = [bool](Write-ImageFirstBlockLast -ImagePath $ImagePath -DestPath $destPath)
+    } catch {
+      if ($_.Exception.Data["wroteAny"] -eq $true) { $wroteAny = $true }
+      throw
     }
 
     $imgLen = (Get-Item -LiteralPath $ImagePath).Length
@@ -427,7 +475,7 @@ if ($Action -eq "write") {
     $volumeHandles = $null
     if ($tookOffline) { Set-DiskOnlineSafe -DiskNumber $Disk }
     Update-HostStorageCache
-    @{ wrote = $true; disk = $Disk; readback_sha256 = $hash; bytes = $imgLen } | ConvertTo-Json -Compress
+    @{ wrote = $true; disk = $Disk; readback_sha256 = $hash; bytes = $imgLen; clear_disk_error = $clearDiskError } | ConvertTo-Json -Compress
     exit 0
   } catch {
     $message = $_.Exception.Message

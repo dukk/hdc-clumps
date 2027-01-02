@@ -93,6 +93,8 @@ function powershell(args) {
     const err = String(result.stderr || result.stdout || "powershell failed").trim();
     throw new Error(err);
   }
+  const err = String(result.stderr || "");
+  if (err) process.stderr.write(err.endsWith("\n") ? err : `${err}\n`);
   return String(result.stdout || "").trim();
 }
 
@@ -343,6 +345,10 @@ export async function planOrFlash(input) {
       JSON.stringify(expected),
     ]),
   );
+  const clearDiskError = String(written.clear_disk_error || "").trim();
+  if (clearDiskError) {
+    log(`Clear-Disk failed: ${clearDiskError}; zeroed the first and last 1 MB instead`);
+  }
   const readback = String(written.readback_sha256 || "").toLowerCase();
   if (readback !== deployment.image.imgSha256) {
     throw new Error(`card read-back sha256 mismatch: got ${readback || "(empty)"}; card partially written; reflash`);

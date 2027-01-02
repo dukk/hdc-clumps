@@ -1091,6 +1091,29 @@ describe("flash script refusals", () => {
     expect(script).toContain("Set-Disk -Number $Disk -IsOffline $true");
   });
 
+  it("writes the first 4 MB of the image last and logs a Clear-Disk fallback", () => {
+    const script = readFileSync(join(packageRoot, "lib", "octopi-windows.ps1"), "utf8");
+    expect(script).toContain("function Write-ImageFirstBlockLast");
+    expect(script).toContain("$headCap = 4MB");
+    expect(script).toContain("if ($headRead -le 0) { throw \"image is empty\" }");
+    expect(script).toContain("$dest.Write($zeros, 0, $zeroLen)");
+    expect(script).toContain("if ($headRead -eq $headCap)");
+    expect(script).toContain("[void]$dest.Seek($headCap, [System.IO.SeekOrigin]::Begin)");
+    expect(script).toContain("[void]$dest.Seek(0, [System.IO.SeekOrigin]::Begin)");
+    expect(script).toContain("Write-AlignedBuffer -Stream $dest -Buffer $head -Count $headRead");
+    const zeroAt = script.indexOf("$dest.Write($zeros, 0, $zeroLen)");
+    const restAt = script.indexOf("[void]$dest.Seek($headCap, [System.IO.SeekOrigin]::Begin)");
+    const headAt = script.indexOf("Write-AlignedBuffer -Stream $dest -Buffer $head -Count $headRead");
+    expect(zeroAt).toBeGreaterThan(-1);
+    expect(restAt).toBeGreaterThan(zeroAt);
+    expect(headAt).toBeGreaterThan(restAt);
+    expect(script).toContain("[Console]::Error.WriteLine(\"Clear-Disk failed: $clearDiskError\")");
+    expect(script).toContain("clear_disk_error = $clearDiskError");
+    const flash = readFileSync(join(packageRoot, "lib", "octopi-flash.mjs"), "utf8");
+    expect(flash).toContain("written.clear_disk_error");
+    expect(flash).toContain("Clear-Disk failed:");
+  });
+
   it("extracts a deflated zip member without PATH tar", async () => {
     const root = mkdtempSync(join(tmpdir(), "hdc-octopi-zip-"));
     const zipPath = join(root, "image.zip");
