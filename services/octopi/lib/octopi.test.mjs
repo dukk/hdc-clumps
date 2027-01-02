@@ -9,8 +9,9 @@ import { describe, expect, it } from "vitest";
 import { createOctoSession, deployApiPlan, settingsPatch } from "./octopi-api.mjs";
 import { normalizeDeployment, selectDeployment } from "./octopi-config.mjs";
 import { deployOctopi } from "./octopi-deploy.mjs";
-import { diskIdentityKey, diskSummary, evaluateDisk, normalizeDisk } from "./octopi-disk.mjs";
-import { opensslStatus } from "./octopi-flash.mjs";
+import { accessPathsToRemove, diskIdentityKey, diskSummary, evaluateDisk, normalizeDisk } from "./octopi-disk.mjs";
+import { hashLinuxPassword, opensslCandidates, opensslStatus, planOrFlash } from "./octopi-flash.mjs";
+import { extractZipEntry } from "./octopi-zip.mjs";
 import { redactFirstBoot, renderFirstBoot } from "./octopi-firstboot.mjs";
 import { deploySshPlan, sshArgv } from "./octopi-ssh.mjs";
 import { readExistingSecret, resolveWifiSecrets, reuseOrCreateSecret } from "./octopi-vault.mjs";
@@ -236,7 +237,7 @@ describe("vault reads", () => {
         return "";
       },
     };
-    await expect(resolveWifiSecrets(deployment, vault)).rejects.toThrow(/HDC_UNIFI_SSID_EXAMPLE_A is missing/);
+    await expect(resolveWifiSecrets(deployment, vault)).rejects.toThrow(/HDC_UNIFI_SSID_EXAMPLE_A is missing.*bw sync/);
     await expect(readExistingSecret(vault, "HDC_MISSING", "Wi-Fi")).rejects.toThrow(/does not create/);
   });
 });
@@ -664,7 +665,8 @@ describe("flash script refusals", () => {
     expect(result.stdout).not.toContain("dry-run-password");
     expect(result.stdout).not.toContain("existing-pi-password");
     expect(result.stderr).not.toContain("existing-pi-password");
-    expect(opensslStatus().present).toBe(true);
+    expect(result.stderr).toContain("elevation check skipped outside Windows");
+    expect(hashLinuxPassword("octopi-test-password")).toMatch(/^\$6\$/);
   });
 
   it("dry-run firstboot-only keeps the disk checks and does not claim an image write", () => {
@@ -708,6 +710,157 @@ describe("flash script refusals", () => {
     expect(result.stdout).toContain("\"isRemovable\": false");
     expect(result.stderr).not.toContain("existing-passphrase");
     expect(result.stdout).not.toContain("existing-pi-password");
+  });
+
+  it("probes Git openssl paths when openssl is not the only candidate", () => {
+    const candidates = opensslCandidates({
+      ProgramFiles: "C:\\Program Files",
+      LOCALAPPDATA: "C:\\Users\\ops\\AppData\\Local",
+    });
+    expect(candidates[0]).toBe("openssl");
+    expect(candidates.some((path) => path.includes("Git") && path.includes("usr") && path.endsWith("openssl.exe"))).toBe(true);
+    expect(candidates.some((path) => path.includes("Git") && path.includes("mingw64") && path.endsWith("openssl.exe"))).toBe(true);
+    expect(candidates.some((path) => path.includes("AppData") && path.includes("Programs") && path.endsWith("openssl.exe"))).toBe(true);
+    expect(opensslStatus().present).toBe(true);
+    expect(hashLinuxPassword("octopi-test-password")).toMatch(/^\$6\$/);
+  });
+
+  it("keeps D: and skips a volume GUID path when choosing paths to remove", () => {
+    const disk = readerDisk({
+      volumes: [
+        {
+          DriveLetter: "D",
+          FileSystemLabel: "boot",
+          Path: "D:\\",
+          AccessPaths: ["D:\\", "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\"],
+        },
+      ],
+    });
+    expect(
+      evaluateDisk(
+        disk,
+        { expectedModel: "NORELSYS 1081CS0", expectedSizeBytes: 31200000000, sizeToleranceBytes: 1000000000 },
+        { systemDrive: "C" },
+      ).ok,
+    ).toBe(true);
+    expect(accessPathsToRemove(disk.volumes[0].accessPaths)).toEqual(["D:\\"]);
+    const script = readFileSync(join(packageRoot, "lib", "octopi-windows.ps1"), "utf8");
+    expect(script).toContain('StartsWith("\\\\?\\Volume"');
+    expect(script).toContain("Set-Disk -Number $Disk -IsOffline $true");
+  });
+
+  it("extracts a deflated zip member without PATH tar", async () => {
+    const root = mkdtempSync(join(tmpdir(), "hdc-octopi-zip-"));
+    const zipPath = join(root, "image.zip");
+    const imgPath = join(root, "card.img");
+    const payload = Buffer.alloc(256 * 1024, 7);
+    writeFileSync(join(root, "card.img.src"), payload);
+    const zipped = spawnSync(
+      "python3",
+      [
+        "-c",
+        "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1],'w',compression=zipfile.ZIP_DEFLATED); z.write(sys.argv[2],'card.img'); z.close()",
+        zipPath,
+        join(root, "card.img.src"),
+      ],
+      { encoding: "utf8" },
+    );
+    expect(zipped.status).toBe(0);
+    await extractZipEntry(zipPath, "card.img", imgPath);
+    expect(readFileSync(imgPath).equals(payload)).toBe(true);
+    const flash = readFileSync(join(packageRoot, "lib", "octopi-flash.mjs"), "utf8");
+    expect(flash).toContain("extractZipEntry");
+    expect(flash).not.toMatch(/spawnSync\(\s*"tar"/);
+
+    const zip64Path = join(root, "image64.zip");
+    const zip64 = spawnSync(
+      "python3",
+      [
+        "-c",
+        "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1],'w',compression=zipfile.ZIP_DEFLATED); i=zipfile.ZipInfo('card.img'); i.compress_type=zipfile.ZIP_DEFLATED; z.open(i,'w',force_zip64=True).write(open(sys.argv[2],'rb').read()); z.close()",
+        zip64Path,
+        join(root, "card.img.src"),
+      ],
+      { encoding: "utf8" },
+    );
+    expect(zip64.status).toBe(0);
+    const img64 = join(root, "card64.img");
+    await extractZipEntry(zip64Path, "card.img", img64);
+    expect(readFileSync(img64).equals(payload)).toBe(true);
+  });
+
+  it("refuses a live flash before creating the Pi password when the shell is not elevated", async () => {
+    const writes = [];
+    const vault = {
+      async getSecret() {
+        return "";
+      },
+      async setSecretConfirmed(key, value) {
+        writes.push({ key, value });
+      },
+    };
+    await expect(
+      planOrFlash({
+        deployment: normalizeDeployment(example),
+        diskNumber: 1,
+        dryRun: false,
+        yes: true,
+        log: () => {},
+        wifi: { ssid: "example-iot", psk: "existing-passphrase" },
+        sshPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey hdc",
+        diskFixture: {
+          Number: 1,
+          SerialNumber: "",
+          Size: 31200000000,
+          BusType: "USB",
+          FriendlyName: "NORELSYS 1081CS0",
+          Model: "NORELSYS 1081CS0",
+          IsBoot: false,
+          IsSystem: false,
+          volumes: [{ DriveLetter: "D", FileSystemLabel: "boot" }],
+          systemDrive: "C",
+        },
+        vault,
+        platform: "win32",
+        isAdmin: () => false,
+      }),
+    ).rejects.toThrow(/elevated Administrator shell/);
+    expect(writes).toEqual([]);
+  });
+
+  it("dry-run reports a non-elevated shell without failing", async () => {
+    const logs = [];
+    const result = await planOrFlash({
+      deployment: normalizeDeployment(example),
+      diskNumber: 1,
+      dryRun: true,
+      yes: false,
+      log: (line) => logs.push(line),
+      wifi: { ssid: "example-iot", psk: "existing-passphrase" },
+      sshPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey hdc",
+      diskFixture: {
+        Number: 1,
+        SerialNumber: "",
+        Size: 31200000000,
+        BusType: "USB",
+        FriendlyName: "NORELSYS 1081CS0",
+        Model: "NORELSYS 1081CS0",
+        IsBoot: false,
+        IsSystem: false,
+        volumes: [{ DriveLetter: "D", FileSystemLabel: "boot" }],
+        systemDrive: "C",
+      },
+      vault: {
+        async getSecret() {
+          return "existing-pi-password";
+        },
+      },
+      platform: "win32",
+      isAdmin: () => false,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.elevated).toBe(false);
+    expect(logs.join("\n")).toContain("not an elevated Administrator shell");
   });
 
   it("uses the same entrypoint shape as deploy", () => {

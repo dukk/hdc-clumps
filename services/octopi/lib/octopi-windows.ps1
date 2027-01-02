@@ -182,7 +182,9 @@ if ($Action -eq "write") {
     foreach ($part in @($parts)) {
       foreach ($path in @($part.AccessPaths)) {
         if (-not $path) { continue }
-        Remove-PartitionAccessPath -DiskNumber $Disk -PartitionNumber $part.PartitionNumber -AccessPath $path
+        $text = [string]$path
+        if ($text.StartsWith("\\?\Volume", [StringComparison]::OrdinalIgnoreCase)) { continue }
+        Remove-PartitionAccessPath -DiskNumber $Disk -PartitionNumber $part.PartitionNumber -AccessPath $text
       }
     }
     Clear-Disk -Number $Disk -RemoveData -Confirm:$false

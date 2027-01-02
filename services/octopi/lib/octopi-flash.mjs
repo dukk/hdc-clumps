@@ -9,6 +9,7 @@ import { diskIdentityKey, diskSummary, evaluateDisk, normalizeDisk } from "./oct
 import { reuseOrCreateSecret } from "./octopi-vault.mjs";
 import { redactFirstBoot, renderFirstBoot } from "./octopi-firstboot.mjs";
 import { resolveKeyPaths } from "./octopi-ssh.mjs";
+import { extractZipEntry } from "./octopi-zip.mjs";
 
 /**
  * @param {string} file
@@ -28,21 +29,42 @@ export function imageCacheDir(env = process.env) {
 }
 
 /**
- * @param {string} password
+ * OpenSSL candidates. PATH first, then Git for Windows installs.
+ * @param {NodeJS.ProcessEnv} [env]
  */
-export function opensslStatus() {
-  const result = spawnSync("openssl", ["version"], { encoding: "utf8" });
-  const version = String(result.stdout || "").trim();
-  return {
-    present: result.status === 0 && version.length > 0,
-    version: result.status === 0 ? version : "",
-  };
+export function opensslCandidates(env = process.env) {
+  const candidates = ["openssl"];
+  const roots = [env.ProgramFiles, env.LOCALAPPDATA ? join(env.LOCALAPPDATA, "Programs") : ""].filter(Boolean);
+  for (const root of roots) {
+    candidates.push(join(root, "Git", "usr", "bin", "openssl.exe"));
+    candidates.push(join(root, "Git", "mingw64", "bin", "openssl.exe"));
+  }
+  return candidates;
 }
 
-export function hashLinuxPassword(password) {
-  const openssl = opensslStatus();
+/**
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+export function opensslStatus(env = process.env) {
+  for (const command of opensslCandidates(env)) {
+    if (command !== "openssl" && !existsSync(command)) continue;
+    const result = spawnSync(command, ["version"], { encoding: "utf8" });
+    const version = String(result.stdout || "").trim();
+    if (result.status === 0 && version.length > 0) {
+      return { present: true, version, command };
+    }
+  }
+  return { present: false, version: "", command: "" };
+}
+
+/**
+ * @param {string} password
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+export function hashLinuxPassword(password, env = process.env) {
+  const openssl = opensslStatus(env);
   if (!openssl.present) throw new Error("openssl is required to hash the Pi user password");
-  const result = spawnSync("openssl", ["passwd", "-6", "-stdin"], {
+  const result = spawnSync(openssl.command, ["passwd", "-6", "-stdin"], {
     input: `${password}\n`,
     encoding: "utf8",
   });
@@ -111,9 +133,12 @@ export function windowsIsAdmin() {
  * @param {Record<string, unknown>} [input.diskFixture]
  * @param {{ getSecret: Function, setSecretConfirmed?: Function }} [input.vault]
  * @param {boolean} [input.firstbootOnly]
+ * @param {string} [input.platform]
+ * @param {() => boolean} [input.isAdmin]
  */
 export async function planOrFlash(input) {
   const { deployment, diskNumber, dryRun, yes, log, wifi, sshPublicKey } = input;
+  const platform = input.platform ?? process.platform;
   const firstbootOnly = input.firstbootOnly === true;
   if (!Number.isInteger(diskNumber) || diskNumber < 0) {
     throw new Error("--disk <number> is required");
@@ -129,7 +154,7 @@ export async function planOrFlash(input) {
       oneDrivePath: String(input.diskFixture.oneDrivePath || ""),
     };
   } else {
-    if (process.platform !== "win32") {
+    if (platform !== "win32") {
       throw new Error("flash is Windows only");
     }
     const queried = queryWindowsDisk(diskNumber);
@@ -153,6 +178,20 @@ export async function planOrFlash(input) {
   const openssl = opensslStatus();
   log(openssl.present ? `openssl ${openssl.version}` : "openssl is missing");
   if (!dryRun && !openssl.present) throw new Error("openssl is required to hash the Pi user password");
+
+  let elevated = null;
+  if (platform === "win32") {
+    const checkAdmin = input.isAdmin ?? windowsIsAdmin;
+    elevated = checkAdmin() === true;
+    log(elevated ? "elevated Administrator shell" : "not an elevated Administrator shell");
+  } else {
+    log("elevation check skipped outside Windows");
+  }
+  if (!dryRun) {
+    if (!yes) throw new Error("live flash requires --yes");
+    if (platform !== "win32") throw new Error("flash is Windows only");
+    if (!elevated) throw new Error("flash needs an elevated Administrator shell");
+  }
 
   if (!input.vault) throw new Error("flash needs vault access for the Pi console password");
   const piPassword = await reuseOrCreateSecret(
@@ -185,6 +224,7 @@ export async function planOrFlash(input) {
     disk: summary,
     identity: verdict.identity,
     openssl,
+    elevated,
     firstbootOnly,
     vault: {
       pi_password_key: deployment.flash.piPasswordKey,
@@ -209,11 +249,6 @@ export async function planOrFlash(input) {
   if (dryRun) {
     log("dry-run: no disk was written");
     return { ok: true, dryRun: true, ...plan };
-  }
-  if (!yes) throw new Error("live flash requires --yes");
-  if (process.platform !== "win32") throw new Error("flash is Windows only");
-  if (!windowsIsAdmin()) {
-    throw new Error("flash needs an elevated Administrator shell");
   }
 
   const script = windowsScriptPath();
@@ -258,8 +293,7 @@ export async function planOrFlash(input) {
   log("zip sha256 matches the pinned digest");
   if (!existsSync(imgPath) || (await sha256File(imgPath)) !== deployment.image.imgSha256) {
     log("extracting image");
-    const extracted = spawnSync("tar", ["-xf", zipPath, "-C", cache], { encoding: "utf8" });
-    if (extracted.status !== 0) throw new Error(`extract failed: ${extracted.stderr || extracted.stdout}`);
+    await extractZipEntry(zipPath, deployment.image.imgName, imgPath);
   }
   const imgHash = await sha256File(imgPath);
   if (imgHash !== deployment.image.imgSha256) {
