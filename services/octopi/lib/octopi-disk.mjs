@@ -169,6 +169,20 @@ export function diskSummary(disk) {
 }
 
 /**
+ * Access paths that flash may remove before Clear-Disk.
+ * Volume GUID paths (`\\?\Volume{...}\`) cannot be removed and are skipped.
+ * Drive-letter and mount-folder paths stay, and a failure to remove one aborts.
+ * @param {string[]} paths
+ */
+export function accessPathsToRemove(paths) {
+  return (Array.isArray(paths) ? paths : []).filter((path) => {
+    const text = String(path || "");
+    if (!text) return false;
+    return !text.toLowerCase().startsWith("\\\\?\\volume");
+  });
+}
+
+/**
  * Identity fields that must stay the same between the first check and the write.
  * @param {ReturnType<typeof normalizeDisk>} disk
  */

@@ -16,7 +16,7 @@ Listed interfaces use DHCP. `eth0` is optional. Moving the Pi to Ethernet later 
 
 Wi-Fi uses the existing IoT network. `wifi.ssid` may be a literal, or `wifi.ssid_vault_key` may name an existing vault key. `wifi.psk_vault_key` must name the existing UniFi passphrase key. Flash reads those keys and does not create them. The example key in `config.example.json` is the public UniFi placeholder; replace it with the existing IoT passphrase key name. `wifi.country` is a two-letter uppercase country code. The public example uses `US`. A wifi interface must be named `wlan0`, because this image copies Wi-Fi from that interface.
 
-Flash stores the Pi console password in Vaultwarden with `setSecretConfirmed` under the vault key named in `config.example.json`, and reuses that key when it already exists. The password is not printed. Dry-run reports whether that key would be created, and reports whether `openssl` is present.
+Flash stores the Pi console password in Vaultwarden with `setSecretConfirmed` under the vault key named in `config.example.json`, and reuses that key when it already exists. The password is not printed. The `$6$` hash is produced with `openssl`. Flash uses `openssl` from `PATH`, and if that is missing it probes Git for Windows at `Git\usr\bin\openssl.exe` and `Git\mingw64\bin\openssl.exe` under Program Files and `%LOCALAPPDATA%\Programs`. Dry-run reports whether that key would be created and whether `openssl` was found. If a required vault key is missing, the error says to run `bw sync` when the key was added recently. hdc has no separate vault-sync helper for this read.
 
 ## Host
 
@@ -38,7 +38,7 @@ hdc run service octopi query --
 hdc run service octopi health --
 ```
 
-Flash is Windows only and needs an elevated shell. `--disk` is required. Live flash also requires `--yes`. `--dry-run` prints the disk identity, removable flag, media type, openssl status, and the first-boot files with secrets redacted. `--firstboot-only` rewrites only the boot-partition files on an already-flashed card, using the same disk identity checks.
+Flash is Windows only and needs an elevated shell. `--disk` is required. Live flash also requires `--yes`. A live run checks elevation before any vault write and before the image download. `--dry-run` prints the disk identity, removable flag, media type, elevation status, and the first-boot files with secrets redacted, and it does not fail when the shell is not elevated. `--firstboot-only` rewrites only the boot-partition files on an already-flashed card, using the same disk identity checks. The pinned zip is extracted with the Node zip reader, not `tar` from `PATH`, so Git's GNU tar cannot intercept the extract. The image SHA-256 is checked after extract.
 
 ## Disk checks
 
@@ -46,7 +46,7 @@ The confirmed reader is Windows Disk 1, USB, FriendlyName or Model `NORELSYS 108
 
 A `D:` volume on that card is erased by the image write. Flash still refuses a boot disk, a system disk, the Windows volume, a OneDrive volume, a bus other than USB or SD, and a disk larger than 256 GB. Volumes without drive letters are included in the system and OneDrive checks. USB readers may report as non-removable; that is recorded and allowed. A non-removable disk on any other bus is refused.
 
-Immediately before the write, flash re-queries the disk and repeats the identity and refusal checks. If anything differs from the first check, the write is aborted. The verified disk is cleared, dismounted, and taken offline. A lock or offline failure aborts the write. After the write, flash reads back the image-length bytes from the physical disk and compares SHA-256 to `img_sha256`. A mismatch fails. If `Clear-Disk` succeeded and the write has not started, flash reports that the card was erased but not written and must be reflashed. If a write fails after bytes were written, flash reports that the card was partially written and must be reflashed. In both cases flash tries to bring the disk back online.
+Immediately before the write, flash re-queries the disk and repeats the identity and refusal checks. If anything differs from the first check, the write is aborted. Drive-letter and mount-folder paths are removed before the clear. Volume GUID paths (`\\?\Volume{...}\`) are left in place because Windows refuses to remove them. The verified disk is then cleared and taken offline. A lock or offline failure aborts the write. After the write, flash reads back the image-length bytes from the physical disk and compares SHA-256 to `img_sha256`. A mismatch fails. If `Clear-Disk` succeeded and the write has not started, flash reports that the card was erased but not written and must be reflashed. If a write fails after bytes were written, flash reports that the card was partially written and must be reflashed. In both cases flash tries to bring the disk back online.
 
 ## OctoPrint
 

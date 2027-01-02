@@ -11,7 +11,9 @@ export async function readExistingSecret(vault, key, purpose) {
   if (!name) throw new Error(`${purpose}: vault key name is empty`);
   const value = await vault.getSecret(name, { optional: true });
   if (typeof value !== "string" || value.length === 0) {
-    throw new Error(`${purpose}: vault key ${name} is missing or empty. This clump does not create it.`);
+    throw new Error(
+      `${purpose}: vault key ${name} is missing or empty. This clump does not create it. If the key was recently added, run \`bw sync\`.`,
+    );
   }
   return value;
 }
@@ -55,7 +57,7 @@ export async function reuseOrCreateSecret(vault, key, purpose, opts = {}) {
     return { value: "", created: false, wouldCreate: true };
   }
   if (typeof opts.generate !== "function") {
-    throw new Error(`${purpose}: vault key ${name} is missing`);
+    throw new Error(`${purpose}: vault key ${name} is missing. If the key was recently added, run \`bw sync\`.`);
   }
   if (typeof vault.setSecretConfirmed !== "function") {
     throw new Error(`hdc needs updating: storing ${name} requires setSecretConfirmed`);

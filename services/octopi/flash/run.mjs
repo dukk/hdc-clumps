@@ -15,7 +15,7 @@ import { createPackageVaultAccess } from "hdc/package/package-vault-access.mjs";
 
 import { helpRequested, printUsage, OCTOPI_FLASH_USAGE } from "../lib/octopi-cli.mjs";
 import { applyFlashOverrides, selectDeployment } from "../lib/octopi-config.mjs";
-import { planOrFlash, readPublicKey } from "../lib/octopi-flash.mjs";
+import { planOrFlash, readPublicKey, windowsIsAdmin } from "../lib/octopi-flash.mjs";
 import { resolveWifiSecrets } from "../lib/octopi-vault.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -55,6 +55,16 @@ async function main() {
   if (fixturePath) {
     if (!dryRun) throw new Error("--disk-json is accepted only with --dry-run");
     diskFixture = JSON.parse(readFileSync(fixturePath, "utf8"));
+  }
+
+  if (!dryRun) {
+    if (process.platform !== "win32") throw new Error("flash is Windows only");
+    if (!windowsIsAdmin()) throw new Error("flash needs an elevated Administrator shell");
+    log("elevated Administrator shell");
+  } else if (process.platform === "win32") {
+    log(windowsIsAdmin() ? "elevated Administrator shell" : "not an elevated Administrator shell");
+  } else {
+    log("elevation check skipped outside Windows");
   }
 
   const vault = createPackageVaultAccess();
