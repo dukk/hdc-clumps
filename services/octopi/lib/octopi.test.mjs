@@ -417,7 +417,7 @@ describe("admin password vault", () => {
     expect(JSON.stringify(result)).not.toMatch(/generated-admin|existing-admin/);
   });
 
-  it("stores a generated admin password before the first OctoPrint call that uses it", async () => {
+  it("stores a generated admin password before the first-run access-control call that uses it", async () => {
     const deployment = normalizeDeployment(example);
     const events = [];
     let storedPassword = "";
@@ -447,11 +447,19 @@ describe("admin password vault", () => {
       }
       if (String(url).endsWith("/api/version")) return reply(200, { server: "2.0.3" });
       if (String(url).includes("/plugin/corewizard/acl")) {
-        expect(events[0]).toBe("store:HDC_OCTOPI_MK3_ADMIN_PASSWORD");
+        expect(events).toContain("store:HDC_OCTOPI_MK3_ADMIN_PASSWORD");
         expect(storedPassword.length).toBeGreaterThan(16);
         expect(body).toContain(storedPassword);
         expect(init.headers["X-CSRF-Token"]).toBe("csrf-test-token");
         return reply(204, null);
+      }
+      if (String(url).includes("/api/login") && init.method === "POST") {
+        const parsed = body ? JSON.parse(body) : {};
+        if (parsed.passive) return reply(200, { name: "_guest" });
+        expect(parsed.user).toBe("admin");
+        expect(parsed.pass).toBe(storedPassword);
+        expect(init.headers["X-CSRF-Token"]).toBe("csrf-test-token");
+        return reply(200, { name: "admin", admin: true });
       }
       if (String(url).includes("/api/plugin/appkeys") && init.method === "POST") {
         return reply(200, { api_key: "app-key-value" });
@@ -471,7 +479,10 @@ describe("admin password vault", () => {
       fetchImpl,
     });
     expect(result.ok).toBe(true);
-    expect(events[0]).toBe("store:HDC_OCTOPI_MK3_ADMIN_PASSWORD");
+    expect(events.indexOf("store:HDC_OCTOPI_MK3_ADMIN_PASSWORD")).toBeGreaterThan(-1);
+    expect(events.indexOf("store:HDC_OCTOPI_MK3_ADMIN_PASSWORD")).toBeLessThan(
+      events.findIndex((row) => row.includes("/plugin/corewizard/acl")),
+    );
     expect(events).toContain("store:HDC_OCTOPI_MK3_API_KEY");
     expect(logs.join("\n")).not.toContain("app-key-value");
     expect(JSON.stringify(result)).not.toContain("app-key-value");
@@ -542,6 +553,9 @@ describe("admin password vault", () => {
       if (String(url).includes("/plugin/corewizard/acl")) {
         return { ok: true, status: 204, headers: { getSetCookie: () => [] }, text: async () => "" };
       }
+      if (String(url).includes("/api/login") && method === "POST") {
+        return { ok: true, status: 200, headers: { getSetCookie: () => [] }, text: async () => JSON.stringify({ name: "admin", admin: true }) };
+      }
       if (String(url).includes("/api/plugin/appkeys") && method === "POST") {
         return { ok: true, status: 200, headers: { getSetCookie: () => [] }, text: async () => JSON.stringify({ api_key: "app-key-value" }) };
       }
@@ -566,6 +580,311 @@ describe("admin password vault", () => {
     expect(acl?.token).toBe("csrf-test-token");
     expect(acl?.cookie).toContain("csrf_token_P80=csrf-test-token");
     expect(appkeys?.token).toBe("csrf-test-token");
+    const login = seen.find((row) => row.url.includes("/api/login") && row.method === "POST");
+    expect(login?.token).toBe("csrf-test-token");
+  });
+
+  it("skips admin creation when firstRun is false and requires the existing admin password", async () => {
+    const deployment = normalizeDeployment({ ...example, octoprint: { ...example.octoprint, admin_user: "dukk" } });
+    const stored = [];
+    const vault = {
+      async getSecret(key) {
+        if (key === "HDC_OCTOPI_MK3_ADMIN_PASSWORD") return "configured-admin-secret";
+        return "";
+      },
+      async setSecretConfirmed(key, value) {
+        stored.push(key);
+        if (key === "HDC_OCTOPI_MK3_ADMIN_PASSWORD") {
+          throw new Error("already-configured deploy must not write a new admin password");
+        }
+        expect(key).toBe("HDC_OCTOPI_MK3_API_KEY");
+        expect(value).toBe("app-key-value");
+      },
+    };
+    const seen = [];
+    const fetchImpl = async (url, init = {}) => {
+      const method = String(init.method ?? "GET").toUpperCase();
+      const body = typeof init.body === "string" ? init.body : "";
+      seen.push({ url: String(url), method, body });
+      if (String(url) === "http://192.0.2.80/" && method === "GET") {
+        return {
+          ok: true,
+          status: 200,
+          headers: { getSetCookie: () => ["csrf_token_P80=csrf-test-token; Path=/"] },
+          text: async () => "",
+        };
+      }
+      if (String(url).endsWith("/api/version")) {
+        return { ok: true, status: 200, headers: { getSetCookie: () => [] }, text: async () => JSON.stringify({ server: "2.0.3" }) };
+      }
+      if (String(url).endsWith("/api/settings") && method === "GET") {
+        return { ok: true, status: 200, headers: { getSetCookie: () => [] }, text: async () => JSON.stringify({ firstRun: false }) };
+      }
+      if (String(url).includes("/plugin/corewizard/acl")) {
+        throw new Error("already-configured deploy must not create the first admin");
+      }
+      if (String(url).includes("/api/login") && method === "POST") {
+        const parsed = JSON.parse(body);
+        expect(parsed.user).toBe("dukk");
+        expect(parsed.pass).toBe("configured-admin-secret");
+        expect(init.headers["X-CSRF-Token"]).toBe("csrf-test-token");
+        return { ok: true, status: 200, headers: { getSetCookie: () => ["session=login; Path=/"] }, text: async () => JSON.stringify({ name: "dukk", admin: true }) };
+      }
+      if (String(url).includes("/api/plugin/appkeys") && method === "POST") {
+        return { ok: true, status: 200, headers: { getSetCookie: () => [] }, text: async () => JSON.stringify({ api_key: "app-key-value" }) };
+      }
+      if (String(url).includes("/api/plugin/appkeys")) {
+        return { ok: false, status: 404, headers: { getSetCookie: () => [] }, text: async () => "" };
+      }
+      if (String(url).includes("/api/printerprofiles/") && method === "GET") {
+        return { ok: false, status: 404, headers: { getSetCookie: () => [] }, text: async () => "" };
+      }
+      return { ok: true, status: 200, headers: { getSetCookie: () => [] }, text: async () => "{}" };
+    };
+    const logs = [];
+    const result = await deployOctopi({
+      deployment,
+      vault,
+      dryRun: false,
+      log: (line) => logs.push(line),
+      fetchImpl,
+    });
+    expect(result.ok).toBe(true);
+    expect(stored).toEqual(["HDC_OCTOPI_MK3_API_KEY"]);
+    expect(seen.some((row) => row.url.includes("/plugin/corewizard/acl"))).toBe(false);
+    expect(logs.join("\n")).toContain("firstRun false");
+    expect(logs.join("\n")).not.toContain("configured-admin-secret");
+    expect(JSON.stringify(result)).not.toContain("configured-admin-secret");
+  });
+
+  it("does not create an admin password when first-run is done and the vault key is missing", async () => {
+    const deployment = normalizeDeployment(example);
+    const vault = {
+      async getSecret() {
+        return "";
+      },
+      async setSecretConfirmed() {
+        throw new Error("missing configured admin password must not be generated");
+      },
+    };
+    const fetchImpl = async (url, init = {}) => {
+      const method = String(init.method ?? "GET").toUpperCase();
+      if (String(url) === "http://192.0.2.80/" && method === "GET") {
+        return {
+          ok: true,
+          status: 200,
+          headers: { getSetCookie: () => ["csrf_token_P80=csrf-test-token; Path=/"] },
+          text: async () => "",
+        };
+      }
+      if (String(url).endsWith("/api/version")) {
+        return { ok: false, status: 403, headers: { getSetCookie: () => [] }, text: async () => "" };
+      }
+      if (String(url).endsWith("/api/settings") && method === "GET") {
+        return { ok: false, status: 403, headers: { getSetCookie: () => [] }, text: async () => "" };
+      }
+      if (String(url).endsWith("/api/server")) {
+        return { ok: false, status: 403, headers: { getSetCookie: () => [] }, text: async () => "" };
+      }
+      if (String(url).includes("/api/login")) {
+        return { ok: false, status: 403, headers: { getSetCookie: () => [] }, text: async () => "" };
+      }
+      throw new Error(`unexpected ${method} ${url}`);
+    };
+    await expect(
+      deployOctopi({
+        deployment,
+        vault,
+        dryRun: false,
+        log: () => {},
+        fetchImpl,
+      }),
+    ).rejects.toThrow(/HDC_OCTOPI_MK3_ADMIN_PASSWORD is missing or empty[\s\S]*bw sync/);
+  });
+
+  it("treats corewizard acl 403 as already configured and logs in instead of failing", async () => {
+    const deployment = normalizeDeployment({ ...example, octoprint: { ...example.octoprint, admin_user: "dukk" } });
+    const vault = {
+      async getSecret(key) {
+        if (key === "HDC_OCTOPI_MK3_ADMIN_PASSWORD") return "configured-admin-secret";
+        return "";
+      },
+      async setSecretConfirmed(key) {
+        if (key === "HDC_OCTOPI_MK3_ADMIN_PASSWORD") {
+          throw new Error("403 first-run path must not write a new admin password");
+        }
+      },
+    };
+    const seen = [];
+    const fetchImpl = async (url, init = {}) => {
+      const method = String(init.method ?? "GET").toUpperCase();
+      seen.push({ url: String(url), method });
+      if (String(url) === "http://192.0.2.80/" && method === "GET") {
+        return {
+          ok: true,
+          status: 200,
+          headers: { getSetCookie: () => ["csrf_token_P80=csrf-test-token; Path=/"] },
+          text: async () => "",
+        };
+      }
+      if (String(url).endsWith("/api/version")) {
+        return { ok: true, status: 200, headers: { getSetCookie: () => [] }, text: async () => JSON.stringify({ server: "2.0.3" }) };
+      }
+      if (String(url).endsWith("/api/settings") && method === "GET") {
+        return { ok: true, status: 200, headers: { getSetCookie: () => [] }, text: async () => "{}" };
+      }
+      if (String(url).endsWith("/api/server")) {
+        return { ok: true, status: 200, headers: { getSetCookie: () => [] }, text: async () => "{}" };
+      }
+      if (String(url).includes("/plugin/corewizard/acl")) {
+        return { ok: false, status: 403, headers: { getSetCookie: () => [] }, text: async () => "Forbidden" };
+      }
+      if (String(url).includes("/api/login") && method === "POST") {
+        const parsed = typeof init.body === "string" ? JSON.parse(init.body) : {};
+        if (parsed.passive) {
+          return { ok: true, status: 200, headers: { getSetCookie: () => [] }, text: async () => JSON.stringify({ name: "_guest" }) };
+        }
+        expect(parsed.user).toBe("dukk");
+        return { ok: true, status: 200, headers: { getSetCookie: () => [] }, text: async () => JSON.stringify({ name: "dukk", admin: true }) };
+      }
+      if (String(url).includes("/api/plugin/appkeys") && method === "POST") {
+        return { ok: true, status: 200, headers: { getSetCookie: () => [] }, text: async () => JSON.stringify({ api_key: "app-key-value" }) };
+      }
+      if (String(url).includes("/api/plugin/appkeys")) {
+        return { ok: false, status: 404, headers: { getSetCookie: () => [] }, text: async () => "" };
+      }
+      if (String(url).includes("/api/printerprofiles/") && method === "GET") {
+        return { ok: false, status: 404, headers: { getSetCookie: () => [] }, text: async () => "" };
+      }
+      return { ok: true, status: 200, headers: { getSetCookie: () => [] }, text: async () => "{}" };
+    };
+    const result = await deployOctopi({
+      deployment,
+      vault,
+      dryRun: false,
+      log: () => {},
+      fetchImpl,
+    });
+    expect(result.ok).toBe(true);
+    expect(seen.some((row) => row.url.includes("/plugin/corewizard/acl"))).toBe(true);
+    expect(seen.some((row) => row.url.includes("/api/login") && row.method === "POST")).toBe(true);
+  });
+
+  it("stops before settings writes when the logged-in user is not an admin", async () => {
+    const deployment = normalizeDeployment({ ...example, octoprint: { ...example.octoprint, admin_user: "hdc" } });
+    const vault = {
+      async getSecret(key) {
+        if (key === "HDC_OCTOPI_MK3_ADMIN_PASSWORD") return "configured-admin-secret";
+        return "";
+      },
+      async setSecretConfirmed() {
+        throw new Error("non-admin deploy must not store an application key");
+      },
+    };
+    const seen = [];
+    const fetchImpl = async (url, init = {}) => {
+      const method = String(init.method ?? "GET").toUpperCase();
+      seen.push({ url: String(url), method });
+      if (String(url) === "http://192.0.2.80/" && method === "GET") {
+        return {
+          ok: true,
+          status: 200,
+          headers: { getSetCookie: () => ["csrf_token_P80=csrf-test-token; Path=/"] },
+          text: async () => "",
+        };
+      }
+      if (String(url).endsWith("/api/version")) {
+        return { ok: false, status: 403, headers: { getSetCookie: () => [] }, text: async () => "" };
+      }
+      if (String(url).endsWith("/api/settings") && method === "GET") {
+        return { ok: false, status: 403, headers: { getSetCookie: () => [] }, text: async () => "" };
+      }
+      if (String(url).endsWith("/api/server")) {
+        return { ok: false, status: 403, headers: { getSetCookie: () => [] }, text: async () => "" };
+      }
+      if (String(url).includes("/api/login") && method === "POST") {
+        const parsed = typeof init.body === "string" ? JSON.parse(init.body) : {};
+        if (parsed.passive) {
+          return { ok: false, status: 403, headers: { getSetCookie: () => [] }, text: async () => "" };
+        }
+        expect(parsed.user).toBe("hdc");
+        return {
+          ok: true,
+          status: 200,
+          headers: { getSetCookie: () => [] },
+          text: async () => JSON.stringify({ name: "hdc", admin: false }),
+        };
+      }
+      throw new Error(`unexpected ${method} ${url}`);
+    };
+    await expect(
+      deployOctopi({
+        deployment,
+        vault,
+        dryRun: false,
+        log: () => {},
+        fetchImpl,
+      }),
+    ).rejects.toThrow(/user hdc is not an admin[\s\S]*SETTINGS\/admin[\s\S]*Stopping before settings writes/);
+    expect(seen.some((row) => row.url.includes("/api/settings") && row.method === "POST")).toBe(false);
+    expect(seen.some((row) => row.url.includes("/api/plugin/appkeys"))).toBe(false);
+  });
+
+  it("reports a 403 application-key failure with the user and stops before settings writes", async () => {
+    const deployment = normalizeDeployment({ ...example, octoprint: { ...example.octoprint, admin_user: "hdc" } });
+    const vault = {
+      async getSecret(key) {
+        if (key === "HDC_OCTOPI_MK3_ADMIN_PASSWORD") return "configured-admin-secret";
+        return "";
+      },
+      async setSecretConfirmed() {
+        throw new Error("403 app-key path must not store a key");
+      },
+    };
+    const seen = [];
+    const fetchImpl = async (url, init = {}) => {
+      const method = String(init.method ?? "GET").toUpperCase();
+      seen.push({ url: String(url), method });
+      if (String(url) === "http://192.0.2.80/" && method === "GET") {
+        return {
+          ok: true,
+          status: 200,
+          headers: { getSetCookie: () => ["csrf_token_P80=csrf-test-token; Path=/"] },
+          text: async () => "",
+        };
+      }
+      if (String(url).endsWith("/api/version")) {
+        return { ok: false, status: 403, headers: { getSetCookie: () => [] }, text: async () => "" };
+      }
+      if (String(url).endsWith("/api/settings") && method === "GET") {
+        return { ok: false, status: 403, headers: { getSetCookie: () => [] }, text: async () => "" };
+      }
+      if (String(url).endsWith("/api/server")) {
+        return { ok: false, status: 403, headers: { getSetCookie: () => [] }, text: async () => "" };
+      }
+      if (String(url).includes("/api/login") && method === "POST") {
+        const parsed = typeof init.body === "string" ? JSON.parse(init.body) : {};
+        if (parsed.passive) {
+          return { ok: false, status: 403, headers: { getSetCookie: () => [] }, text: async () => "" };
+        }
+        return { ok: true, status: 200, headers: { getSetCookie: () => [] }, text: async () => JSON.stringify({ name: "hdc", admin: true }) };
+      }
+      if (String(url).includes("/api/plugin/appkeys")) {
+        return { ok: false, status: 403, headers: { getSetCookie: () => [] }, text: async () => "Forbidden" };
+      }
+      throw new Error(`unexpected ${method} ${url}`);
+    };
+    await expect(
+      deployOctopi({
+        deployment,
+        vault,
+        dryRun: false,
+        log: () => {},
+        fetchImpl,
+      }),
+    ).rejects.toThrow(/user hdc cannot read the hdc application key \(HTTP 403\)[\s\S]*Stopping before settings writes/);
+    expect(seen.some((row) => row.url.includes("/api/printerprofiles"))).toBe(false);
+    expect(seen.some((row) => row.method === "POST" && row.url.includes("/api/settings"))).toBe(false);
   });
 });
 
@@ -746,7 +1065,53 @@ describe("flash script refusals", () => {
     expect(accessPathsToRemove(disk.volumes[0].accessPaths)).toEqual(["D:\\"]);
     const script = readFileSync(join(packageRoot, "lib", "octopi-windows.ps1"), "utf8");
     expect(script).toContain('StartsWith("\\\\?\\Volume"');
+    expect(script).toContain("FSCTL_LOCK_VOLUME");
+    expect(script).toContain("0x00090018");
+    expect(script).toContain("FSCTL_DISMOUNT_VOLUME");
+    expect(script).toContain("0x00090020");
+    expect(script).toContain("DeviceIoControl");
+    expect(script).toContain("\\\\.\\");
+    expect(script).toContain("Volume");
+    expect(script).toContain("UniqueId");
+    expect(script).toContain("Lock-DiskVolumes");
+    expect(script).toContain("Unlock-DiskVolumes");
+    expect(script).toContain("Clear-DiskEnds");
+    expect(script).toContain("card was not erased");
+    expect(script).toContain("card was erased");
+    const lockAt = script.indexOf("Lock-DiskVolumes -DiskNumber $Disk");
+    const clearAt = script.indexOf("Clear-Disk -Number $Disk -RemoveData");
+    const writeAt = script.indexOf('$destPath = "\\\\.\\PhysicalDrive$Disk"', clearAt);
+    const unlockAt = script.lastIndexOf("Unlock-DiskVolumes -Handles $volumeHandles");
+    expect(lockAt).toBeGreaterThan(-1);
+    expect(clearAt).toBeGreaterThan(lockAt);
+    expect(writeAt).toBeGreaterThan(clearAt);
+    expect(unlockAt).toBeGreaterThan(writeAt);
+    expect(script).toContain("$skipOffline = [bool]$snapshot.IsRemovable -or $bus -eq \"USB\" -or $bus -eq \"SD\"");
+    expect(script).toContain("if (-not $skipOffline)");
     expect(script).toContain("Set-Disk -Number $Disk -IsOffline $true");
+  });
+
+  it("writes the first 4 MB of the image last and logs a Clear-Disk fallback", () => {
+    const script = readFileSync(join(packageRoot, "lib", "octopi-windows.ps1"), "utf8");
+    expect(script).toContain("function Write-ImageFirstBlockLast");
+    expect(script).toContain("$headCap = 4MB");
+    expect(script).toContain("if ($headRead -le 0) { throw \"image is empty\" }");
+    expect(script).toContain("$dest.Write($zeros, 0, $zeroLen)");
+    expect(script).toContain("if ($headRead -eq $headCap)");
+    expect(script).toContain("[void]$dest.Seek($headCap, [System.IO.SeekOrigin]::Begin)");
+    expect(script).toContain("[void]$dest.Seek(0, [System.IO.SeekOrigin]::Begin)");
+    expect(script).toContain("Write-AlignedBuffer -Stream $dest -Buffer $head -Count $headRead");
+    const zeroAt = script.indexOf("$dest.Write($zeros, 0, $zeroLen)");
+    const restAt = script.indexOf("[void]$dest.Seek($headCap, [System.IO.SeekOrigin]::Begin)");
+    const headAt = script.indexOf("Write-AlignedBuffer -Stream $dest -Buffer $head -Count $headRead");
+    expect(zeroAt).toBeGreaterThan(-1);
+    expect(restAt).toBeGreaterThan(zeroAt);
+    expect(headAt).toBeGreaterThan(restAt);
+    expect(script).toContain("[Console]::Error.WriteLine(\"Clear-Disk failed: $clearDiskError\")");
+    expect(script).toContain("clear_disk_error = $clearDiskError");
+    const flash = readFileSync(join(packageRoot, "lib", "octopi-flash.mjs"), "utf8");
+    expect(flash).toContain("written.clear_disk_error");
+    expect(flash).toContain("Clear-Disk failed:");
   });
 
   it("extracts a deflated zip member without PATH tar", async () => {

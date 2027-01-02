@@ -179,7 +179,9 @@ export function deployApiPlan(deployment) {
   return [
     { method: "GET", url: apiUrl(base, "/") , note: "session cookie and csrf_token" },
     { method: "GET", url: apiUrl(base, "/api/version") },
-    { method: "POST", url: apiUrl(base, "/plugin/corewizard/acl"), note: "first admin; password in body, not logged; X-CSRF-Token required" },
+    { method: "GET", url: apiUrl(base, "/api/settings"), note: "firstRun probe; 403 means access control is already on" },
+    { method: "POST", url: apiUrl(base, "/plugin/corewizard/acl"), note: "first admin only when first-run is still open; 403/404 means already configured" },
+    { method: "POST", url: apiUrl(base, "/api/login"), note: "session login as admin_user; password in body, not logged" },
     { method: "POST", url: apiUrl(base, "/api/plugin/appkeys"), note: "generate hdc application key" },
     { method: "POST", url: apiUrl(base, "/api/printerprofiles") },
     { method: "POST", url: apiUrl(base, "/api/settings") },
