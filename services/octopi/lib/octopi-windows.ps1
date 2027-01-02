@@ -38,11 +38,14 @@ function Get-DiskSnapshot {
     }
     $paths = @()
     if ($part.AccessPaths) { $paths = @($part.AccessPaths | ForEach-Object { [string]$_ }) }
+    $uniqueId = ""
+    if ($vol -and $vol.UniqueId) { $uniqueId = [string]$vol.UniqueId }
     $volumes += @{
       DriveLetter = $letter
       FileSystemLabel = if ($vol) { [string]$vol.FileSystemLabel } else { "" }
       Path = if ($paths.Count -gt 0) { [string]$paths[0] } else { "" }
       AccessPaths = @($paths)
+      UniqueId = $uniqueId
       IsSystem = [bool]$part.IsSystem
       IsBoot = [bool]$part.IsBoot
     }
@@ -144,6 +147,168 @@ function Set-DiskOnlineSafe {
   if ($after.IsOffline) { throw "disk $DiskNumber is still offline" }
 }
 
+function Initialize-VolumeLockType {
+  if ("HdcVolumeLock" -as [type]) { return }
+  Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class HdcVolumeLock {
+  public const uint GENERIC_READ = 0x80000000;
+  public const uint GENERIC_WRITE = 0x40000000;
+  public const uint FILE_SHARE_READ = 0x00000001;
+  public const uint FILE_SHARE_WRITE = 0x00000002;
+  public const uint OPEN_EXISTING = 3;
+  public const uint FSCTL_LOCK_VOLUME = 0x00090018;
+  public const uint FSCTL_UNLOCK_VOLUME = 0x0009001C;
+  public const uint FSCTL_DISMOUNT_VOLUME = 0x00090020;
+  public static readonly IntPtr InvalidHandle = new IntPtr(-1);
+
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  public static extern IntPtr CreateFile(
+    string lpFileName,
+    uint dwDesiredAccess,
+    uint dwShareMode,
+    IntPtr lpSecurityAttributes,
+    uint dwCreationDisposition,
+    uint dwFlagsAndAttributes,
+    IntPtr hTemplateFile);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool DeviceIoControl(
+    IntPtr hDevice,
+    uint dwIoControlCode,
+    IntPtr lpInBuffer,
+    uint nInBufferSize,
+    IntPtr lpOutBuffer,
+    uint nOutBufferSize,
+    out uint lpBytesReturned,
+    IntPtr lpOverlapped);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool CloseHandle(IntPtr hObject);
+
+  public static IntPtr OpenVolume(string path) {
+    return CreateFile(
+      path,
+      GENERIC_READ | GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE,
+      IntPtr.Zero,
+      OPEN_EXISTING,
+      0,
+      IntPtr.Zero);
+  }
+
+  public static bool Ioctl(IntPtr handle, uint code) {
+    uint returned;
+    return DeviceIoControl(handle, code, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero);
+  }
+}
+"@
+}
+
+function ConvertTo-VolumeDevicePath {
+  param([string]$UniqueId)
+  $text = [string]$UniqueId
+  if (-not $text) { return "" }
+  $text = $text.TrimEnd("\")
+  if ($text.StartsWith("\\?\Volume", [StringComparison]::OrdinalIgnoreCase)) {
+    return "\\.\" + $text.Substring(4)
+  }
+  if ($text.StartsWith("\\.\Volume", [StringComparison]::OrdinalIgnoreCase)) {
+    return $text
+  }
+  return ""
+}
+
+function Get-VolumeDevicePath {
+  param($Volume, $Partition)
+  $candidates = New-Object System.Collections.Generic.List[string]
+  if ($Volume -and $Volume.UniqueId) { [void]$candidates.Add([string]$Volume.UniqueId) }
+  if ($Partition -and $Partition.AccessPaths) {
+    foreach ($path in @($Partition.AccessPaths)) {
+      if ($path) { [void]$candidates.Add([string]$path) }
+    }
+  }
+  foreach ($candidate in $candidates) {
+    $device = ConvertTo-VolumeDevicePath -UniqueId $candidate
+    if ($device) { return $device }
+  }
+  return ""
+}
+
+function Unlock-DiskVolumes {
+  param($Handles)
+  if (-not $Handles) { return }
+  foreach ($handle in @($Handles)) {
+    if ($handle -eq [IntPtr]::Zero) { continue }
+    if ("HdcVolumeLock" -as [type]) {
+      if ($handle -eq [HdcVolumeLock]::InvalidHandle) { continue }
+      [void][HdcVolumeLock]::Ioctl($handle, [HdcVolumeLock]::FSCTL_UNLOCK_VOLUME)
+      [void][HdcVolumeLock]::CloseHandle($handle)
+    }
+  }
+  if ($Handles -is [System.Collections.IList]) { $Handles.Clear() }
+}
+
+function Lock-DiskVolumes {
+  param([int]$DiskNumber, [bool]$Erased)
+  Initialize-VolumeLockType
+  $handles = New-Object System.Collections.Generic.List[IntPtr]
+  $eraseNote = if ($Erased) { "card was erased" } else { "card was not erased" }
+  try {
+    $parts = @(Get-Partition -DiskNumber $DiskNumber -ErrorAction SilentlyContinue)
+    foreach ($part in $parts) {
+      $letter = ""
+      if ($part.DriveLetter) { $letter = [string]$part.DriveLetter }
+      $vol = $null
+      if ($letter) {
+        $vol = Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue
+      } else {
+        $vol = Get-Volume -Partition $part -ErrorAction SilentlyContinue
+      }
+      if (-not $vol -and -not $letter) { continue }
+      $device = Get-VolumeDevicePath -Volume $vol -Partition $part
+      if (-not $device) {
+        throw "failed to lock volume on disk ${DiskNumber}: no Volume GUID path; $eraseNote"
+      }
+      $handle = [HdcVolumeLock]::OpenVolume($device)
+      if ($handle -eq [HdcVolumeLock]::InvalidHandle -or $handle -eq [IntPtr]::Zero) {
+        throw "failed to open $device on disk ${DiskNumber}; $eraseNote"
+      }
+      [void]$handles.Add($handle)
+      if (-not [HdcVolumeLock]::Ioctl($handle, [HdcVolumeLock]::FSCTL_LOCK_VOLUME)) {
+        throw "failed to lock $device on disk ${DiskNumber}; $eraseNote"
+      }
+      if (-not [HdcVolumeLock]::Ioctl($handle, [HdcVolumeLock]::FSCTL_DISMOUNT_VOLUME)) {
+        throw "failed to dismount $device on disk ${DiskNumber}; $eraseNote"
+      }
+    }
+    return $handles
+  } catch {
+    Unlock-DiskVolumes -Handles $handles
+    throw
+  }
+}
+
+function Clear-DiskEnds {
+  param([int]$DiskNumber, [int64]$Size)
+  $destPath = "\\.\PhysicalDrive$DiskNumber"
+  $dest = New-Object System.IO.FileStream($destPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+  try {
+    $chunk = 1MB
+    if ($Size -lt $chunk) { $chunk = [int]$Size }
+    $zeros = New-Object byte[] $chunk
+    $dest.Write($zeros, 0, $chunk)
+    if ($Size -gt (2 * $chunk)) {
+      [void]$dest.Seek(($Size - $chunk), [System.IO.SeekOrigin]::Begin)
+      $dest.Write($zeros, 0, $chunk)
+    }
+    $dest.Flush()
+  } finally {
+    $dest.Close()
+  }
+}
+
 if ($Action -eq "admin") {
   @{ admin = (Test-Admin) } | ConvertTo-Json -Compress
   exit 0
@@ -176,6 +341,8 @@ if ($Action -eq "write") {
 
   $wroteAny = $false
   $erased = $false
+  $volumeHandles = $null
+  $tookOffline = $false
   try {
     Set-Disk -Number $Disk -IsReadOnly $false
     $parts = @(Get-Partition -DiskNumber $Disk)
@@ -187,11 +354,28 @@ if ($Action -eq "write") {
         Remove-PartitionAccessPath -DiskNumber $Disk -PartitionNumber $part.PartitionNumber -AccessPath $text
       }
     }
-    Clear-Disk -Number $Disk -RemoveData -Confirm:$false
+
+    $volumeHandles = Lock-DiskVolumes -DiskNumber $Disk -Erased $false
+
+    $cleared = $false
+    try {
+      Clear-Disk -Number $Disk -RemoveData -Confirm:$false
+      $cleared = $true
+    } catch {
+      Clear-DiskEnds -DiskNumber $Disk -Size ([int64]$snapshot.Size)
+      $cleared = $true
+    }
+    if (-not $cleared) { throw "failed to clear disk $Disk; card was not erased" }
     $erased = $true
-    Set-Disk -Number $Disk -IsOffline $true
-    $locked = Get-Disk -Number $Disk
-    if (-not $locked.IsOffline) { throw "failed to take disk $Disk offline" }
+
+    $bus = ([string]$snapshot.BusType).ToUpperInvariant()
+    $skipOffline = [bool]$snapshot.IsRemovable -or $bus -eq "USB" -or $bus -eq "SD"
+    if (-not $skipOffline) {
+      Set-Disk -Number $Disk -IsOffline $true
+      $locked = Get-Disk -Number $Disk
+      if (-not $locked.IsOffline) { throw "failed to take disk $Disk offline; card was erased" }
+      $tookOffline = $true
+    }
 
     $image = [System.IO.File]::Open($ImagePath, "Open", "Read", "Read")
     $destPath = "\\.\PhysicalDrive$Disk"
@@ -239,22 +423,30 @@ if ($Action -eq "write") {
       $reader.Close()
     }
 
-    Set-DiskOnlineSafe -DiskNumber $Disk
+    Unlock-DiskVolumes -Handles $volumeHandles
+    $volumeHandles = $null
+    if ($tookOffline) { Set-DiskOnlineSafe -DiskNumber $Disk }
     Update-HostStorageCache
     @{ wrote = $true; disk = $Disk; readback_sha256 = $hash; bytes = $imgLen } | ConvertTo-Json -Compress
     exit 0
   } catch {
     $message = $_.Exception.Message
+    try { Unlock-DiskVolumes -Handles $volumeHandles } catch { }
     $onlineNote = ""
-    try { Set-DiskOnlineSafe -DiskNumber $Disk } catch { $onlineNote = " Could not bring the disk back online." }
+    if ($tookOffline) {
+      try { Set-DiskOnlineSafe -DiskNumber $Disk } catch { $onlineNote = " Could not bring the disk back online." }
+    }
     if ($wroteAny) {
       throw "card partially written; reflash.$onlineNote $message"
     }
     if ($erased) {
       throw "card erased but not written; reflash.$onlineNote $message"
     }
+    if ($message -notmatch "card was not erased") {
+      $message = "$message; card was not erased"
+    }
     if ($onlineNote) { throw "$message$onlineNote" }
-    throw
+    throw $message
   }
 }
 
